@@ -106,7 +106,11 @@ impl Memory {
         if self.writable.lock().unwrap().contains(&id) {
             Ok(())
         } else {
-            Err(SourceError::new("outside_write_folder", "outside the write folder", false))
+            Err(SourceError::new(
+                "outside_write_folder",
+                "outside the write folder",
+                false,
+            ))
         }
     }
 
@@ -166,7 +170,9 @@ impl Source for Memory {
 
     fn move_item(&self, id: &str, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.allowed(id)?;
-        let mut entry = self.take(id).ok_or_else(|| SourceError::new("not_found", "unknown item", false))?;
+        let mut entry = self
+            .take(id)
+            .ok_or_else(|| SourceError::new("not_found", "unknown item", false))?;
         entry.name = name.to_owned();
         let mut children = self.children.lock().unwrap();
         let parent = children
@@ -226,11 +232,7 @@ impl Source for Memory {
         let mut children = self.children.lock().unwrap();
         let (parent_id, idx) = children
             .iter()
-            .find_map(|(&folder, list)| {
-                list.iter()
-                    .position(|e| e.id == id)
-                    .map(|idx| (folder, idx))
-            })
+            .find_map(|(&folder, list)| list.iter().position(|e| e.id == id).map(|idx| (folder, idx)))
             .ok_or_else(|| SourceError::new("not_found", "unknown item", false))?;
         if !version.is_empty() && children[parent_id][idx].version != version {
             let server = children[parent_id][idx].clone();
@@ -240,7 +242,10 @@ impl Source for Memory {
             children.get_mut(parent_id).unwrap().push(conflict.clone());
             self.contents.lock().unwrap().insert(conflict_id, bytes);
             self.writable.lock().unwrap().push(conflict_id);
-            self.log.lock().unwrap().push(format!("conflict {id} -> {conflict_name}"));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("conflict {id} -> {conflict_name}"));
             return Ok(ReplaceOutcome::Conflicted { server, conflict });
         }
         let entry = &mut children.get_mut(parent_id).unwrap()[idx];
@@ -616,8 +621,7 @@ fn a_folder_is_listed_downloaded_on_read_and_follows_the_source() {
         const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
         let local_path = root.join("Papers").join("local.txt");
-        let (ok, text) = act(
-            r#"
+        let (ok, text) = act(r#"
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -632,8 +636,7 @@ $p = Join-Path $env:BD_ROOT 'Papers\local.txt'
 $f = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
 try { [Runtime.InteropServices.Marshal]::ThrowExceptionForHR([CfPinTest]::CfSetPinState($f.SafeFileHandle.DangerousGetHandle(), 2, 0, [IntPtr]::Zero)) }
 finally { $f.Dispose() }
-"#,
-        );
+"#);
         assert!(ok, "setting unpinned state failed: {text}");
         let mut dehydrated = false;
         for _ in 0..40 {
@@ -654,9 +657,11 @@ finally { $f.Dispose() }
         // Re-hydrate and verify direct external CfDehydratePlaceholder succeeds
         // through SyncFilter::dehydrate without deadlocking or rejecting.
         let (ok, text) = act(&format!("[IO.File]::ReadAllText({})", at("Papers\\local.txt")));
-        assert!(ok && text.contains("made here"), "re-hydrating unpinned file failed: {text}");
-        let (ok, text) = act(
-            r#"
+        assert!(
+            ok && text.contains("made here"),
+            "re-hydrating unpinned file failed: {text}"
+        );
+        let (ok, text) = act(r#"
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -669,8 +674,7 @@ $p = Join-Path $env:BD_ROOT 'Papers\local.txt'
 $f = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
 try { [Runtime.InteropServices.Marshal]::ThrowExceptionForHR([CfDehydrateTest]::CfDehydratePlaceholder($f.SafeFileHandle.DangerousGetHandle(), 0, -1, 0, [IntPtr]::Zero)) }
 finally { $f.Dispose() }
-"#,
-        );
+"#);
         assert!(ok, "external CfDehydratePlaceholder failed: {text}");
         let attrs = std::fs::symlink_metadata(&local_path).unwrap().file_attributes();
         assert_ne!(
@@ -684,8 +688,7 @@ finally { $f.Dispose() }
         // appears alongside it, and `refresh()` reports `skipped == 0`.
         // Edit in-place with FileMode::Open (not CREATE_ALWAYS / WriteAllText)
         // so Windows preserves the Cloud Files placeholder mark holding "v1".
-        let (ok, text) = act(
-            r#"
+        let (ok, text) = act(r#"
 $p = Join-Path $env:BD_ROOT 'Papers\local.txt'
 $bytes = [Text.Encoding]::UTF8.GetBytes('local conflict edit')
 $f = [IO.File]::Open($p, [IO.FileMode]::Open, [IO.FileAccess]::Write)
@@ -696,8 +699,7 @@ try {
 } finally {
     $f.Dispose()
 }
-"#,
-        );
+"#);
         assert!(ok, "writing conflicting local edit failed: {text}");
         {
             let mut children = source.children.lock().unwrap();
@@ -717,7 +719,8 @@ try {
         std::thread::sleep(bd_cloudfiles::SETTLE + std::time::Duration::from_millis(400));
         let sent = mounted.send_local_changes();
         assert_eq!(
-            sent.replaced, 1,
+            sent.replaced,
+            1,
             "expected resolved conflict to count as replaced: {sent:?}; notes: {:?}",
             mounted.take_notes()
         );

@@ -201,13 +201,33 @@ pub(crate) struct ButtonFills {
 impl ButtonFills {
     pub(crate) fn for_mode(dark: bool) -> Self {
         Self {
-            primary: if dark { rgb(0x635BFF).into() } else { rgb(0x564CE6).into() },
-            primary_hover: if dark { rgb(0x5A51F5).into() } else { rgb(0x473DD4).into() },
-            primary_active: if dark { rgb(0x5249EA).into() } else { rgb(0x3B31BD).into() },
+            primary: if dark {
+                rgb(0x635BFF).into()
+            } else {
+                rgb(0x564CE6).into()
+            },
+            primary_hover: if dark {
+                rgb(0x5A51F5).into()
+            } else {
+                rgb(0x473DD4).into()
+            },
+            primary_active: if dark {
+                rgb(0x5249EA).into()
+            } else {
+                rgb(0x3B31BD).into()
+            },
             primary_foreground: gpui_kit::white(),
             danger: rgb(0xDC2626).into(),
-            danger_hover: if dark { rgb(0xC81E1E).into() } else { rgb(0xB91C1C).into() },
-            danger_active: if dark { rgb(0xB91C1C).into() } else { rgb(0x991B1B).into() },
+            danger_hover: if dark {
+                rgb(0xC81E1E).into()
+            } else {
+                rgb(0xB91C1C).into()
+            },
+            danger_active: if dark {
+                rgb(0xB91C1C).into()
+            } else {
+                rgb(0x991B1B).into()
+            },
             danger_foreground: gpui_kit::white(),
         }
     }
@@ -258,8 +278,16 @@ pub fn apply_theme(cx: &mut App) {
 
         // Default (secondary bordered) buttons.
         theme.button = if dark { rgb(0x211F33).into() } else { t.surface };
-        theme.button_hover = if dark { rgb(0x2B2840).into() } else { rgb(0xF2F0FA).into() };
-        theme.button_active = if dark { rgb(0x35314E).into() } else { rgb(0xE8E5F5).into() };
+        theme.button_hover = if dark {
+            rgb(0x2B2840).into()
+        } else {
+            rgb(0xF2F0FA).into()
+        };
+        theme.button_active = if dark {
+            rgb(0x35314E).into()
+        } else {
+            rgb(0xE8E5F5).into()
+        };
         theme.button_foreground = t.fg;
 
         // Secondary filled buttons.
@@ -274,8 +302,16 @@ pub fn apply_theme(cx: &mut App) {
 
         // Primary CTA buttons & Horizon Indigo brand accent.
         theme.primary = t.primary;
-        theme.primary_hover = if dark { rgb(0x9B95FF).into() } else { rgb(0x473DD4).into() };
-        theme.primary_active = if dark { rgb(0x635BFF).into() } else { rgb(0x3B31BD).into() };
+        theme.primary_hover = if dark {
+            rgb(0x9B95FF).into()
+        } else {
+            rgb(0x473DD4).into()
+        };
+        theme.primary_active = if dark {
+            rgb(0x635BFF).into()
+        } else {
+            rgb(0x3B31BD).into()
+        };
         theme.primary_foreground = gpui_kit::white();
         theme.button_primary = btns.primary;
         theme.button_primary_hover = btns.primary_hover;
@@ -336,8 +372,14 @@ mod tests {
                 t.hover_subtle, t.active_subtle,
                 "dark={dark}: active press state must differ from hover"
             );
-            assert_ne!(t.primary, t.orchid, "dark={dark}: primary and orchid accents must differ");
-            assert_ne!(t.orchid, t.apricot, "dark={dark}: orchid and apricot accents must differ");
+            assert_ne!(
+                t.primary, t.orchid,
+                "dark={dark}: primary and orchid accents must differ"
+            );
+            assert_ne!(
+                t.orchid, t.apricot,
+                "dark={dark}: orchid and apricot accents must differ"
+            );
         }
     }
 
@@ -345,10 +387,7 @@ mod tests {
     fn focus_ring_stays_distinct_from_surfaces_in_both_modes() {
         for dark in [false, true] {
             let t = Tokens::for_mode(dark);
-            assert_ne!(
-                t.ring, t.surface,
-                "dark={dark}: focus ring must stay visible on cards"
-            );
+            assert_ne!(t.ring, t.surface, "dark={dark}: focus ring must stay visible on cards");
             assert_ne!(
                 t.ring, t.row_hover,
                 "dark={dark}: focus ring must stay visible on hovered rows"
@@ -442,10 +481,7 @@ mod tests {
                 "{mode} white switch thumb on switch_off contrast {thumb_cr:.2}:1 < {MIN_NON_TEXT_CONTRAST:.1}:1"
             );
 
-            for (label, fg) in [
-                ("apricot 100%", t.apricot),
-                ("apricot 90%", t.apricot.opacity(0.90)),
-            ] {
+            for (label, fg) in [("apricot 100%", t.apricot), ("apricot 90%", t.apricot.opacity(0.90))] {
                 let sparkline_cr = contrast_over(fg, t.sidebar);
                 assert!(
                     sparkline_cr >= MIN_NON_TEXT_CONTRAST,

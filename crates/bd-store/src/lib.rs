@@ -19,21 +19,18 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 mod mounts;
 pub mod outbox;
 mod trees;
-pub use mounts::{
-    mount_item_id, MountSourceKind, MountSyncMode, SharedMountRow, SHARED_WITH_ME_ROOT_ID,
-};
+pub use mounts::{mount_item_id, MountSourceKind, MountSyncMode, SharedMountRow, SHARED_WITH_ME_ROOT_ID};
 pub use outbox::{
     is_provisional_id, provisional_seq, IdRemap, PendingOp, PendingOpKind, PendingOverlay, PROVISIONAL_PREFIX,
 };
 pub use trees::{clean_name, DrivePermsState, LocalRow, RemoteRow, SyncedRow};
 
-const APPLY_DELTA_UPSERT_SQL: &str =
-    "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
+const APPLY_DELTA_UPSERT_SQL: &str = "INSERT INTO items (drive_id, remote_id, remote_parent_id, name, is_folder,
                         remote_size, remote_etag, remote_ctag, remote_hash,
                         remote_modified, package, shared, checked_out_by, unique_id,
                         perms, read_only, remote_drive_id, remote_item_id,
@@ -215,10 +212,8 @@ impl Store {
     /// Opens a read-only SQLite WAL connection for concurrent metadata queries.
     /// The database must already exist and have been initialized in WAL mode by [`Store::open`].
     pub fn open_read_only(path: &Path) -> Result<Self> {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let conn =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         conn.busy_timeout(std::time::Duration::from_secs(15))?;
         conn.pragma_update(None, "query_only", true)?;
         conn.pragma_update(None, "cache_size", -1024)?;
@@ -244,7 +239,7 @@ impl Store {
         conn.pragma_update(None, "cache_size", -1024)?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // Migrations in order: a database at version N gets steps N.. .
-        let steps: [&str; 15] = [
+        let steps: [&str; 16] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -260,6 +255,7 @@ impl Store {
             trees::SCHEMA_V13,
             mounts::SCHEMA_V14,
             outbox::SCHEMA_V15,
+            trees::SCHEMA_V16,
         ];
         if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(StoreError::SchemaTooNew(version));
@@ -440,9 +436,8 @@ impl Store {
                     target_item_id = excluded.target_item_id,
                     name = excluded.name",
             )?;
-            let mut delete_mount = tx.prepare_cached(
-                "DELETE FROM shared_mounts WHERE drive_id = ?1 AND anchor_item_id = ?2",
-            )?;
+            let mut delete_mount =
+                tx.prepare_cached("DELETE FROM shared_mounts WHERE drive_id = ?1 AND anchor_item_id = ?2")?;
             let mut delete = tx.prepare_cached(
                 "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?3
                  WHERE drive_id = ?1 AND remote_id = ?2 AND remote_deleted = 0",
@@ -471,7 +466,8 @@ impl Store {
                                 if let Some(&cached) = parent_perms_cache.get(pid) {
                                     cached
                                 } else {
-                                    let resolved = trees::resolve_parent_perms(&tx, drive_id, Some(pid), default_perms)?;
+                                    let resolved =
+                                        trees::resolve_parent_perms(&tx, drive_id, Some(pid), default_perms)?;
                                     parent_perms_cache.insert(pid, resolved);
                                     resolved
                                 }
@@ -511,8 +507,7 @@ impl Store {
                             |r| r.get(0),
                         )?;
                         if it.is_folder && !it.package {
-                            if let (Some(rd), Some(ri)) =
-                                (it.remote_drive_id.as_deref(), it.remote_item_id.as_deref())
+                            if let (Some(rd), Some(ri)) = (it.remote_drive_id.as_deref(), it.remote_item_id.as_deref())
                             {
                                 if !rd.is_empty()
                                     && !ri.is_empty()
@@ -651,7 +646,9 @@ impl Store {
                     return Ok(0u64);
                 }
                 let mut seq: i64 =
-                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| r.get(0))?;
+                    conn.query_row("SELECT change_seq FROM drives WHERE drive_id = ?1", [drive_id], |r| {
+                        r.get(0)
+                    })?;
                 let mut mark_stale = conn.prepare_cached(
                     "UPDATE items SET remote_deleted = 1, dirty = 1, change_seq = ?2 WHERE local_id = ?1",
                 )?;
@@ -938,7 +935,10 @@ mod tests {
         let stats = s
             .apply_delta_page(
                 d,
-                &[item("root", None, "root", true), item("keep", Some("root"), "keep.txt", false)],
+                &[
+                    item("root", None, "root", true),
+                    item("keep", Some("root"), "keep.txt", false),
+                ],
                 None,
                 Some("d2"),
             )
@@ -1288,32 +1288,47 @@ mod tests {
 
         let mut s = Store::open_in_memory().unwrap();
         let d = drive(&s);
-        let mk_item = |id: &str, parent: Option<&str>, name: &str, is_folder: bool, etag: Option<&str>, co: Option<&str>| {
-            RemoteChange::Upsert(RemoteItem {
-                id: id.into(),
-                parent_id: parent.map(str::to_owned),
-                name: name.into(),
-                is_folder,
-                size: if is_folder { 0 } else { 42 },
-                etag: etag.map(str::to_owned),
-                ctag: Some("c1".into()),
-                quick_xor_hash: None,
-                modified: None,
-                package: false,
-                shared: false,
-                checked_out_by: co.map(str::to_owned),
-                remote_drive_id: None,
-                remote_item_id: None,
-            })
-        };
+        let mk_item =
+            |id: &str, parent: Option<&str>, name: &str, is_folder: bool, etag: Option<&str>, co: Option<&str>| {
+                RemoteChange::Upsert(RemoteItem {
+                    id: id.into(),
+                    parent_id: parent.map(str::to_owned),
+                    name: name.into(),
+                    is_folder,
+                    size: if is_folder { 0 } else { 42 },
+                    etag: etag.map(str::to_owned),
+                    ctag: Some("c1".into()),
+                    quick_xor_hash: None,
+                    modified: None,
+                    package: false,
+                    shared: false,
+                    checked_out_by: co.map(str::to_owned),
+                    remote_drive_id: None,
+                    remote_item_id: None,
+                })
+            };
 
         // Initial delta sync with SharePoint-style GUID eTags.
         s.apply_delta_page(
             d,
             &[
                 mk_item("root", None, "root", true, None, None),
-                mk_item("ro_dir", Some("root"), "Policies", true, Some("\"{AAAAAAAA-BBBB-CCCC-DDDD-111111111111},1\""), None),
-                mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},3\""), None),
+                mk_item(
+                    "ro_dir",
+                    Some("root"),
+                    "Policies",
+                    true,
+                    Some("\"{AAAAAAAA-BBBB-CCCC-DDDD-111111111111},1\""),
+                    None,
+                ),
+                mk_item(
+                    "doc",
+                    Some("ro_dir"),
+                    "Handbook.docx",
+                    false,
+                    Some("\"{22222222-3333-4444-5555-666666666666},3\""),
+                    None,
+                ),
             ],
             None,
             Some("d1"),
@@ -1362,8 +1377,22 @@ mod tests {
         s.apply_delta_page(
             d,
             &[
-                mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},4\""), Some("bob@contoso.com")),
-                mk_item("new_child", Some("ro_dir"), "NewPolicy.pdf", false, Some("\"{77777777-8888-9999-AAAA-BBBBBBBBBBBB},1\""), None),
+                mk_item(
+                    "doc",
+                    Some("ro_dir"),
+                    "Handbook.docx",
+                    false,
+                    Some("\"{22222222-3333-4444-5555-666666666666},4\""),
+                    Some("bob@contoso.com"),
+                ),
+                mk_item(
+                    "new_child",
+                    Some("ro_dir"),
+                    "NewPolicy.pdf",
+                    false,
+                    Some("\"{77777777-8888-9999-AAAA-BBBBBBBBBBBB},1\""),
+                    None,
+                ),
             ],
             None,
             Some("d2"),
@@ -1384,7 +1413,14 @@ mod tests {
         // Checking the file back in clears CHECKED_OUT_OTHER while still preserving non-delete rights.
         s.apply_delta_page(
             d,
-            &[mk_item("doc", Some("ro_dir"), "Handbook.docx", false, Some("\"{22222222-3333-4444-5555-666666666666},5\""), None)],
+            &[mk_item(
+                "doc",
+                Some("ro_dir"),
+                "Handbook.docx",
+                false,
+                Some("\"{22222222-3333-4444-5555-666666666666},5\""),
+                None,
+            )],
             None,
             Some("d3"),
         )
@@ -1399,10 +1435,7 @@ mod tests {
     #[test]
     fn fresh_migration_creates_full_schema_and_indexes() {
         let store = Store::open_in_memory().unwrap();
-        let version: i64 = store
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
+        let version: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
 
         let tables: Vec<String> = store
@@ -1414,7 +1447,10 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         for required in ["accounts", "drives", "items", "local_nodes", "synced"] {
-            assert!(tables.iter().any(|t| t == required), "missing table {required}: {tables:?}");
+            assert!(
+                tables.iter().any(|t| t == required),
+                "missing table {required}: {tables:?}"
+            );
         }
 
         let indexes: Vec<String> = store
@@ -1492,8 +1528,8 @@ mod tests {
     }
 
     #[test]
-    fn incremental_migrations_from_v1_through_v14_preserve_data_and_apply_side_effects() {
-        let steps: [&str; 14] = [
+    fn incremental_migrations_from_v1_through_v15_preserve_data_and_apply_side_effects() {
+        let steps: [&str; 15] = [
             SCHEMA_V1,
             trees::SCHEMA_V2,
             trees::SCHEMA_V3,
@@ -1508,6 +1544,7 @@ mod tests {
             trees::SCHEMA_V12,
             trees::SCHEMA_V13,
             mounts::SCHEMA_V14,
+            outbox::SCHEMA_V15,
         ];
 
         for start_ver in 1..SCHEMA_VERSION {
@@ -1558,10 +1595,7 @@ mod tests {
             }
 
             let store = Store::init(conn).unwrap();
-            let final_ver: i64 = store
-                .conn
-                .query_row("PRAGMA user_version", [], |r| r.get(0))
-                .unwrap();
+            let final_ver: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
             assert_eq!(final_ver, SCHEMA_VERSION, "upgrade from v{start_ver}");
 
             // V5, V9, and V14 reset delta_link and resume_link so existing shortcuts receive remoteItem metadata.
@@ -1613,7 +1647,16 @@ mod tests {
                                     remote_deleted, dirty, change_seq, remote_epoch)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8)",
             )?;
-            ins.execute(params![d, "root", Option::<&str>::None, "root", true, false, 1_i64, 1_i64])?;
+            ins.execute(params![
+                d,
+                "root",
+                Option::<&str>::None,
+                "root",
+                true,
+                false,
+                1_i64,
+                1_i64
+            ])?;
             for i in 0..1200_i64 {
                 ins.execute(params![
                     d,
@@ -1780,10 +1823,7 @@ mod tests {
         assert_eq!(resume_v11.as_deref(), Some("keep-resume"));
 
         let store = Store::init(conn).unwrap();
-        let version: i64 = store
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
+        let version: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
 
         let has_index_after: bool = store
@@ -1840,7 +1880,10 @@ mod tests {
             store.conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
             store.conn.pragma_update(None, "cache_size", -2048_i64).unwrap();
             if !with_index {
-                store.conn.execute("DROP INDEX IF EXISTS items_stale_epoch", []).unwrap();
+                store
+                    .conn
+                    .execute("DROP INDEX IF EXISTS items_stale_epoch", [])
+                    .unwrap();
             }
 
             let d = drive(&store);
@@ -2114,7 +2157,10 @@ mod tests {
         assert!(!normal.read_only);
 
         let locked = s.remote_get(d, "locked").unwrap().unwrap();
-        assert_eq!(locked.perms, ItemPermissions::FULL.with(ItemPermissions::CHECKED_OUT_OTHER));
+        assert_eq!(
+            locked.perms,
+            ItemPermissions::FULL.with(ItemPermissions::CHECKED_OUT_OTHER)
+        );
         assert!(locked.read_only);
 
         let mine = s.remote_get(d, "mine").unwrap().unwrap();
@@ -2297,14 +2343,18 @@ mod tests {
         let absent = s.local_finish_scan(d, scan2).unwrap();
         assert_eq!(absent, 0);
 
-        let dirty_ids: Vec<i64> = s.dirty_local(d, 0, 100).unwrap().into_iter().map(|n| n.node_id).collect();
+        let dirty_ids: Vec<i64> = s
+            .dirty_local(d, 0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|n| n.node_id)
+            .collect();
         assert_eq!(
             dirty_ids,
             vec![stranded_dir],
             "only the unlinked present non-root node should be marked dirty; root and synced nodes must stay clean"
         );
     }
-
 
     #[test]
     fn noop_upserts_and_duplicate_deletes_do_not_advance_change_anchor() {
@@ -2460,9 +2510,15 @@ mod tests {
 
         {
             let store = Store::open(&db_path).unwrap();
-            let _ = store.upsert_account(AccountKind::Personal, None, "a@example.com").unwrap();
+            let _ = store
+                .upsert_account(AccountKind::Personal, None, "a@example.com")
+                .unwrap();
             let db_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(db_mode & 0o077, 0, "state.db must not be group/world readable: {db_mode:o}");
+            assert_eq!(
+                db_mode & 0o077,
+                0,
+                "state.db must not be group/world readable: {db_mode:o}"
+            );
             for suffix in ["-wal", "-shm"] {
                 let mut p = db_path.as_os_str().to_os_string();
                 p.push(suffix);
@@ -2553,11 +2609,12 @@ mod tests {
         writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
         s.conn.busy_timeout(std::time::Duration::from_millis(20)).unwrap();
 
-        let (changed, select_queries) = s
-            .remote_apply_sharepoint_perms_page_inner(d, None, &page)
-            .unwrap();
+        let (changed, select_queries) = s.remote_apply_sharepoint_perms_page_inner(d, None, &page).unwrap();
         assert_eq!(changed, 0);
-        assert_eq!(select_queries, 1, "2,000-item page must execute 1 batched SELECT, not 2,000");
+        assert_eq!(
+            select_queries, 1,
+            "2,000-item page must execute 1 batched SELECT, not 2,000"
+        );
         assert_eq!(s.change_anchor(d).unwrap(), seq_before);
 
         writer.execute_batch("ROLLBACK;").unwrap();
@@ -2567,9 +2624,7 @@ mod tests {
         // Mutating 1 item out of 2,000 updates only that item and bumps change_seq by 1.
         let target_guid = bd_model::normalize_guid("00000000-0000-0000-0000-00000000002a").unwrap();
         page.insert(target_guid, ItemPermissions::READ_ONLY);
-        let (changed, select_queries) = s
-            .remote_apply_sharepoint_perms_page_inner(d, None, &page)
-            .unwrap();
+        let (changed, select_queries) = s.remote_apply_sharepoint_perms_page_inner(d, None, &page).unwrap();
         assert_eq!(changed, 1);
         assert_eq!(select_queries, 1);
         assert_eq!(s.change_anchor(d).unwrap(), seq_before + 1);
@@ -2616,10 +2671,7 @@ mod tests {
         .unwrap();
 
         let store = Store::init(conn).unwrap();
-        let ver: i64 = store
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
+        let ver: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
         assert_eq!(
             store.next_delta_request(1).unwrap(),
@@ -2681,8 +2733,7 @@ mod tests {
             remote_drive_id: Some("OWNER_DRV".into()),
             remote_item_id: Some("CHILD1".into()),
         });
-        s.apply_mount_delta_page(d, mid, &[child], None, Some("m-d1"))
-            .unwrap();
+        s.apply_mount_delta_page(d, mid, &[child], None, Some("m-d1")).unwrap();
         assert_eq!(s.path_of(d, &child_id).unwrap().as_deref(), Some("TeamDocs/plan.txt"));
 
         // Primary drive 410 Gone resync must NOT sweep mounted children.

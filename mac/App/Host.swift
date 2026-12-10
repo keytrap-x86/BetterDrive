@@ -5,17 +5,10 @@ import Sparkle
 import UniformTypeIdentifiers
 import UserNotifications
 
-typealias BDProgressCallback = @convention(c) (
-    UnsafeMutableRawPointer?,
-    UInt64,
-    UInt64,
-    UInt64,
-    UInt64,
-    UnsafePointer<CChar>?
-) -> Void
-
-typealias BDCancelCallback = @convention(c) (UnsafeMutableRawPointer?) -> Int32
-typealias BDBookmarkCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Int32
+/// Converts a C enum constant imported from `bd_app.h` to its `Int32` ABI value.
+private func cEnum<T: RawRepresentable>(_ value: T) -> Int32 where T.RawValue: BinaryInteger {
+    Int32(value.rawValue)
+}
 
 /// Collects a single page of items from `NSFileProviderManager.enumeratorForMaterializedItems()`.
 private final class MaterializedCollector: NSObject, NSFileProviderEnumerationObserver {
@@ -50,14 +43,14 @@ enum HostBytesResult {
 
 /// macOS services for the BetterDrive window (written in Rust, crates/bd-app):
 /// Finder folders (one File Provider domain per account), menu bar icon, updates, launch at login.
-/// The window calls them through the C functions `bd_host_*` at the end of this file.
+/// Registered with Rust once at process startup via `HostServices.registerHost()` (`BdHostVTable`).
 final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     static let shared = HostServices()
 
     private struct DomainEntry {
         var domain: NSFileProviderDomain?
-        /// 1: folder present in Finder, 0: absent, -1: not known yet.
-        var state: Int32 = -1
+        /// Folder state reported to Rust (`BdFolderState`).
+        var state: BdFolderState = cEnum(BdFolderState_Unknown)
         var cachedPath: String?
         /// Incremented whenever `setFolder` runs so stale XPC callbacks cannot overwrite it.
         var generation: UInt64 = 0
@@ -82,7 +75,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
 
     private let lock = NSLock()
     private var domains: [String: DomainEntry] = [
-        "onedrive": DomainEntry()
+        Engine.primaryDomainID: DomainEntry()
     ]
     private var knownDomainsLoaded = false
     private var checkingDomains = false
@@ -144,14 +137,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     // MARK: Finder folders (per-account File Provider domains)
 
     private static func defaultDisplayName(for domainID: String) -> String {
-        if domainID == "onedrive" {
-            return "OneDrive"
-        }
-        let prefix = "onedrive-"
-        if domainID.hasPrefix(prefix) {
-            return "OneDrive \(domainID.dropFirst(prefix.count))"
-        }
-        return "OneDrive"
+        Engine.defaultDisplayName(forDomainID: domainID)
     }
 
     private func resolvedDomain(for domainID: String, displayName: String? = nil) -> NSFileProviderDomain {
@@ -199,7 +185,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                     if curGen == prevGen {
                         var entry = self.domains[id] ?? DomainEntry()
                         entry.domain = dom
-                        entry.state = 1
+                        entry.state = cEnum(BdFolderState_Enabled)
                         self.domains[id] = entry
                         toRefreshPath.append((id, dom))
                     }
@@ -207,7 +193,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                 for id in Array(self.domains.keys) where presentByID[id] == nil {
                     let prevGen = capturedGens[id] ?? 0
                     if self.domains[id]?.generation == prevGen {
-                        self.domains[id]?.state = 0
+                        self.domains[id]?.state = cEnum(BdFolderState_Disabled)
                         self.domains[id]?.domain = nil
                         self.domains[id]?.cachedPath = nil
                     }
@@ -257,7 +243,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         lock.lock()
         let entry = domains[domainID]
         let path = entry?.cachedPath
-        let enabled = entry?.state == 1
+        let enabled = entry?.state == cEnum(BdFolderState_Enabled)
         let dom = entry?.domain
         lock.unlock()
         if path == nil && enabled {
@@ -267,13 +253,13 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// Last known state for `domainID`; refreshes from macOS asynchronously without flooding XPC.
-    func currentFolderState(domainID: String) -> Int32 {
+    func currentFolderState(domainID: String) -> BdFolderState {
         lock.lock()
-        let state: Int32
+        let state: BdFolderState
         if let entry = domains[domainID] {
             state = entry.state
         } else {
-            let initial: Int32 = knownDomainsLoaded ? 0 : -1
+            let initial: BdFolderState = knownDomainsLoaded ? cEnum(BdFolderState_Disabled) : cEnum(BdFolderState_Unknown)
             domains[domainID] = DomainEntry(state: initial)
             state = initial
         }
@@ -319,7 +305,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             }
             // If another domain or preserved folder already took this displayName, disambiguate once.
             if let nsErr = err,
-               domainID != "onedrive",
+               domainID != Engine.primaryDomainID,
                nsErr.domain == NSCocoaErrorDomain,
                nsErr.code == NSFileWriteFileExistsError {
                 target = NSFileProviderDomain(
@@ -355,7 +341,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             lock.lock()
             var updated = domains[domainID] ?? DomainEntry()
             updated.generation &+= 1
-            updated.state = enabled ? 1 : 0
+            updated.state = enabled ? cEnum(BdFolderState_Enabled) : cEnum(BdFolderState_Disabled)
             updated.domain = activeDomain
             if !enabled { updated.cachedPath = nil }
             domains[domainID] = updated
@@ -383,21 +369,21 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             while let line = Swift.readLine(strippingNewline: true) {
                 switch line {
                 case "show":
-                    bd_app_command(0)
+                    bd_app_command(cEnum(BdAppCommand_ShowWindow))
                     onMain { NSApp.activate(ignoringOtherApps: true) }
                 case "refresh":
-                    bd_app_command(1)
+                    bd_app_command(cEnum(BdAppCommand_Refresh))
                 case "open_folder":
-                    bd_app_command(2)
+                    bd_app_command(cEnum(BdAppCommand_OpenFolder))
                 case "quit":
-                    bd_app_command(3)
+                    bd_app_command(cEnum(BdAppCommand_Quit))
                     return
                 default:
                     break
                 }
             }
             // Parent exited (stdin EOF): exit cleanly so an orphaned UI child never lingers.
-            bd_app_command(3)
+            bd_app_command(cEnum(BdAppCommand_Quit))
         }
     }
 
@@ -424,7 +410,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     /// Spawns `--ui-window` on demand, or activates the existing UI child if already open.
     func openUIWindow() {
         guard !isUIChild else {
-            bd_app_command(0)
+            bd_app_command(cEnum(BdAppCommand_ShowWindow))
             onMain { NSApp.activate(ignoringOtherApps: true) }
             return
         }
@@ -480,12 +466,12 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             }
             self.uiProcessLock.unlock()
             if wasCurrent {
-                bd_app_daemon_set_ui_open(0)
+                bd_app_daemon_set_ui_open(false)
             }
         }
 
         do {
-            bd_app_daemon_set_ui_open(1)
+            bd_app_daemon_set_ui_open(true)
             try proc.run()
             uiProcess = proc
             uiStdinPipe = inPipe
@@ -493,7 +479,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             uiProcessLock.unlock()
         } catch {
             uiProcessLock.unlock()
-            bd_app_daemon_set_ui_open(0)
+            bd_app_daemon_set_ui_open(false)
         }
     }
 
@@ -656,7 +642,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
 
     @objc private func openFolderFromMenu() {
         if isUIChild {
-            bd_app_command(2)
+            bd_app_command(cEnum(BdAppCommand_OpenFolder))
             return
         }
         uiProcessLock.lock()
@@ -666,13 +652,13 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         if running {
             sendCommandLine("open_folder", via: pipe)
         } else {
-            openFolder(domainID: "onedrive")
+            openFolder(domainID: Engine.primaryDomainID)
         }
     }
 
     @objc private func refreshNow() {
         if isUIChild {
-            bd_app_command(1)
+            bd_app_command(cEnum(BdAppCommand_Refresh))
             return
         }
         uiProcessLock.lock()
@@ -1136,7 +1122,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     /// Runs `callback` while holding the user-consented read-only CloudStorage security-scoped
     /// bookmark, and immediately calls `stopAccessingSecurityScopedResource()` when it returns.
     func withCloudStorageAccessForRust(
-        callback: BDBookmarkCallback,
+        callback: BdBookmarkCallback,
         ctx: UnsafeMutableRawPointer?
     ) -> Int32 {
         return withCloudStorageAccess { url in
@@ -1647,16 +1633,234 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: Launch at login
 
-    /// -1: read only; 0 or 1: set. Returns the state in force, or -2 if macOS refuses.
-    func loginItem(_ action: Int32) -> Int32 {
-        if action >= 0 {
+    /// Queries or updates `SMAppService.mainApp` according to `BdLoginItemAction`.
+    func loginItem(_ action: BdLoginItemAction) -> BdLoginItemStatus {
+        switch action {
+        case cEnum(BdLoginItemAction_Enable):
             do {
-                if action == 1 { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                try SMAppService.mainApp.register()
             } catch {
-                return -2
+                return cEnum(BdLoginItemStatus_Refused)
             }
+        case cEnum(BdLoginItemAction_Disable):
+            do {
+                try SMAppService.mainApp.unregister()
+            } catch {
+                return cEnum(BdLoginItemStatus_Refused)
+            }
+        default:
+            break
         }
-        return SMAppService.mainApp.status == .enabled ? 1 : 0
+        return SMAppService.mainApp.status == .enabled
+            ? cEnum(BdLoginItemStatus_Enabled)
+            : cEnum(BdLoginItemStatus_Disabled)
+    }
+
+    // MARK: Host callback vtable registration (crates/bd-app/include/bd_app.h)
+
+    /// Builds the `BdHostVTable` defined in `bd_app.h` and registers it with Rust once at startup.
+    /// Returned strings are allocated with `strdup` and freed by Rust with `free`.
+    static func registerHost() {
+        var vtable = BdHostVTable(
+            data_dir: {
+                guard let url = try? Engine.dataDirectory() else { return nil }
+                return strdup(url.path)
+            },
+            info: { key in
+                guard let key else { return nil }
+                let host = HostServices.shared
+                switch String(cString: key) {
+                case "client_id": return strdup(host.clientID)
+                case "version": return strdup(host.version)
+                case "updates": return strdup(host.updatesAvailable ? "1" : "0")
+                default: return nil
+                }
+            },
+            folder_state: { domainID in
+                HostServices.shared.currentFolderState(domainID: domainIDString(domainID))
+            },
+            folder_path: { domainID in
+                HostServices.shared.currentFolderPath(domainID: domainIDString(domainID)).flatMap { strdup($0) }
+            },
+            set_folder: { domainID, displayName, enabled in
+                let name = displayName.map { String(cString: $0) } ?? ""
+                return HostServices.shared
+                    .setFolder(domainID: domainIDString(domainID), displayName: name, enabled: enabled)
+                    .flatMap { strdup($0) }
+            },
+            signal: { domainID in
+                HostServices.shared.signal(domainID: domainIDString(domainID))
+            },
+            check_updates: {
+                onMain { HostServices.shared.checkUpdates() }
+            },
+            login_item: { action in
+                HostServices.shared.loginItem(action)
+            },
+            launched_at_login: {
+                HostServices.shared.launchedAsLoginItem()
+            },
+            request_quit_all: {
+                HostServices.shared.requestQuitAll()
+            },
+            window_visible: { visible in
+                HostServices.shared.setWindowVisible(visible)
+            },
+            menu: { summary, alert in
+                guard let summary else { return }
+                let text = String(cString: summary)
+                onMain { HostServices.shared.setMenu(summary: text, alert: alert) }
+            },
+            menu_labels: { show, folder, refresh, updates, quit in
+                guard let show, let folder, let refresh, let updates, let quit else { return }
+                let titles = [show, folder, refresh, updates, quit].map { String(cString: $0) }
+                onMain { HostServices.shared.setMenuLabels(titles) }
+            },
+            ready: {
+                onMain { HostServices.shared.ready() }
+            },
+            onedrive: { action in
+                switch action {
+                case cEnum(BdOneDriveAction_Quit):
+                    return HostServices.shared.quitOneDrive() ? 1 : 0
+                case cEnum(BdOneDriveAction_Launch):
+                    return HostServices.shared.launchOneDrive() ? 1 : 0
+                case cEnum(BdOneDriveAction_OpenLoginItems):
+                    onMain { HostServices.shared.openLoginItems() }
+                    return 1
+                default:
+                    return HostServices.shared.oneDriveState()
+                }
+            },
+            take_sync_links: {
+                HostServices.shared.takeSyncLinks()
+            },
+            restore_sync_links: {
+                HostServices.shared.restoreSyncLinksToOneDrive()
+            },
+            request_cloud_storage_access: { prompt, message in
+                let promptStr = prompt.map { String(cString: $0) }
+                let messageStr = message.map { String(cString: $0) }
+                return HostServices.shared.requestCloudStorageAccess(prompt: promptStr, message: messageStr)
+            },
+            onedrive_inventory: {
+                strdup(HostServices.shared.scanCloudStorageInventory())
+            },
+            with_cloud_storage_access: { callback, ctx in
+                guard let callback else { return -1 }
+                return HostServices.shared.withCloudStorageAccessForRust(callback: callback, ctx: ctx)
+            },
+            copy_unsynced_files: { sourceRoot, domainID, relPathsJson in
+                guard let sourceRoot, let relPathsJson else { return -1 }
+                let root = String(cString: sourceRoot)
+                let json = String(cString: relPathsJson)
+                guard let data = json.data(using: .utf8),
+                      let relPaths = try? JSONDecoder().decode([String].self, from: data)
+                else {
+                    return -1
+                }
+                return HostServices.shared.copyUnsyncedFiles(
+                    sourceRoot: root,
+                    domainID: domainIDString(domainID),
+                    relativePaths: relPaths
+                )
+            },
+            notify: { title, body in
+                guard let title, let body else { return }
+                HostServices.shared.notify(title: String(cString: title), body: String(cString: body))
+            },
+            open_folder: { domainID in
+                HostServices.shared.openFolder(domainID: domainIDString(domainID))
+            },
+            open_item: { domainID, relPath in
+                guard let relPath else { return false }
+                return HostServices.shared.openOrRevealItem(
+                    domainID: domainIDString(domainID),
+                    relativePath: String(cString: relPath),
+                    reveal: false
+                )
+            },
+            open_office_item: { domainID, relPath, officeURI, webURL in
+                guard let relPath, let officeURI else { return false }
+                return HostServices.shared.openOrRevealItem(
+                    domainID: domainIDString(domainID),
+                    relativePath: String(cString: relPath),
+                    reveal: false,
+                    officeURI: String(cString: officeURI),
+                    webURL: webURL.map { String(cString: $0) }
+                )
+            },
+            reveal_item: { domainID, relPath in
+                guard let relPath else { return false }
+                return HostServices.shared.openOrRevealItem(
+                    domainID: domainIDString(domainID),
+                    relativePath: String(cString: relPath),
+                    reveal: true
+                )
+            },
+            disk_usage: { domainID, files, bytes in
+                guard let (f, b) = HostServices.shared.diskUsage(domainID: domainIDString(domainID)) else { return false }
+                files?.pointee = f
+                bytes?.pointee = b
+                return true
+            },
+            available_disk_space: {
+                HostServices.shared.availableDiskSpace()
+            },
+            free_space: { domainID, progressFn, progressCtx, bytesOut in
+                let result = HostServices.shared.freeSpace(domainID: domainIDString(domainID)) { files, bytes, totalFiles, totalBytes, name in
+                    guard let progressFn else { return }
+                    name.withCString { cName in
+                        progressFn(progressCtx, files, bytes, totalFiles, totalBytes, cName)
+                    }
+                }
+                switch result {
+                case .success(let freed):
+                    bytesOut?.pointee = freed
+                    return nil
+                case .failure(let message):
+                    return strdup(message)
+                }
+            },
+            free_file: { domainID, relPath, bytesOut in
+                guard let relPath else {
+                    bytesOut?.pointee = 0
+                    return nil
+                }
+                switch HostServices.shared.freeFile(domainID: domainIDString(domainID), relativePath: String(cString: relPath)) {
+                case .success(let freed):
+                    bytesOut?.pointee = freed
+                    return nil
+                case .failure(let message):
+                    return strdup(message)
+                }
+            },
+            download_all: { domainID, cancelFn, cancelCtx, progressFn, progressCtx, bytesOut in
+                let shouldCancel: () -> Bool = {
+                    guard let cancelFn else { return false }
+                    return cancelFn(cancelCtx) != 0
+                }
+                let result = HostServices.shared.downloadAll(
+                    domainID: domainIDString(domainID),
+                    shouldCancel: shouldCancel
+                ) { files, bytes, name in
+                    guard let progressFn else { return }
+                    name.withCString { cName in
+                        progressFn(progressCtx, files, bytes, 0, 0, cName)
+                    }
+                }
+                switch result {
+                case .success(let downloaded):
+                    bytesOut?.pointee = downloaded
+                    return nil
+                case .failure(let message):
+                    return strdup(message)
+                }
+            }
+        )
+        withUnsafePointer(to: &vtable) { ptr in
+            bd_app_register_host(ptr)
+        }
     }
 }
 
@@ -1665,302 +1869,7 @@ private func onMain(_ work: @escaping () -> Void) {
 }
 
 private func domainIDString(_ raw: UnsafePointer<CChar>?) -> String {
-    guard let raw else { return "onedrive" }
+    guard let raw else { return Engine.primaryDomainID }
     let s = String(cString: raw)
-    return s.isEmpty ? "onedrive" : s
-}
-
-// MARK: C functions called by the window (crates/bd-app/src/mac.rs)
-// Returned strings are allocated with strdup: the window frees them.
-
-@_cdecl("bd_host_data_dir")
-func bd_host_data_dir() -> UnsafeMutablePointer<CChar>? {
-    guard let url = try? Engine.dataDirectory() else { return nil }
-    return strdup(url.path)
-}
-
-@_cdecl("bd_host_info")
-func bd_host_info(_ key: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
-    guard let key else { return nil }
-    let host = HostServices.shared
-    switch String(cString: key) {
-    case "client_id": return strdup(host.clientID)
-    case "client_id_managed": return strdup(host.managedClientID)
-    case "tenant_id": return strdup(host.tenantID)
-    case "cloud": return strdup(host.cloud)
-    case "authority_url": return strdup(host.authorityURL)
-    case "graph_base_url": return strdup(host.graphBaseURL)
-    case "version": return strdup(host.version)
-    case "updates": return strdup(host.updatesAvailable ? "1" : "0")
-    default: return nil
-    }
-}
-
-@_cdecl("bd_host_folder_state")
-func bd_host_folder_state(_ domainID: UnsafePointer<CChar>?) -> Int32 {
-    HostServices.shared.currentFolderState(domainID: domainIDString(domainID))
-}
-
-@_cdecl("bd_host_folder_path")
-func bd_host_folder_path(_ domainID: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
-    HostServices.shared.currentFolderPath(domainID: domainIDString(domainID)).flatMap { strdup($0) }
-}
-
-@_cdecl("bd_host_set_folder")
-func bd_host_set_folder(
-    _ domainID: UnsafePointer<CChar>?,
-    _ displayName: UnsafePointer<CChar>?,
-    _ enabled: Int32
-) -> UnsafeMutablePointer<CChar>? {
-    let name = displayName.map { String(cString: $0) } ?? ""
-    return HostServices.shared
-        .setFolder(domainID: domainIDString(domainID), displayName: name, enabled: enabled != 0)
-        .flatMap { strdup($0) }
-}
-
-@_cdecl("bd_host_signal")
-func bd_host_signal(_ domainID: UnsafePointer<CChar>?) {
-    HostServices.shared.signal(domainID: domainIDString(domainID))
-}
-
-@_cdecl("bd_host_check_updates")
-func bd_host_check_updates() { onMain { HostServices.shared.checkUpdates() } }
-
-@_cdecl("bd_host_login_item")
-func bd_host_login_item(_ action: Int32) -> Int32 { HostServices.shared.loginItem(action) }
-
-@_cdecl("bd_host_launched_at_login")
-func bd_host_launched_at_login() -> Int32 { HostServices.shared.launchedAsLoginItem() ? 1 : 0 }
-
-@_cdecl("bd_host_request_quit_all")
-func bd_host_request_quit_all() { HostServices.shared.requestQuitAll() }
-
-@_cdecl("bd_host_window_visible")
-func bd_host_window_visible(_ visible: Int32) { HostServices.shared.setWindowVisible(visible != 0) }
-
-@_cdecl("bd_host_menu")
-func bd_host_menu(_ summary: UnsafePointer<CChar>?, _ alert: Int32) {
-    guard let summary else { return }
-    let text = String(cString: summary)
-    onMain { HostServices.shared.setMenu(summary: text, alert: alert != 0) }
-}
-
-@_cdecl("bd_host_menu_labels")
-func bd_host_menu_labels(
-    _ show: UnsafePointer<CChar>?, _ folder: UnsafePointer<CChar>?,
-    _ refresh: UnsafePointer<CChar>?, _ updates: UnsafePointer<CChar>?,
-    _ quit: UnsafePointer<CChar>?
-) {
-    guard let show, let folder, let refresh, let updates, let quit else { return }
-    let titles = [show, folder, refresh, updates, quit].map { String(cString: $0) }
-    onMain { HostServices.shared.setMenuLabels(titles) }
-}
-
-@_cdecl("bd_host_ready")
-func bd_host_ready() { onMain { HostServices.shared.ready() } }
-
-/// 0: state (bit 0 installed, bit 1 running). 1: quit, returns 1 when it no
-/// longer runs. 2: launch, returns 1 when found. 3: show the login items.
-@_cdecl("bd_host_onedrive")
-func bd_host_onedrive(_ action: Int32) -> Int32 {
-    switch action {
-    case 1: return HostServices.shared.quitOneDrive() ? 1 : 0
-    case 2: return HostServices.shared.launchOneDrive() ? 1 : 0
-    case 3:
-        onMain { HostServices.shared.openLoginItems() }
-        return 1
-    default: return HostServices.shared.oneDriveState()
-    }
-}
-
-@_cdecl("bd_host_take_sync_links")
-func bd_host_take_sync_links() -> Int32 {
-    HostServices.shared.takeSyncLinks() ? 1 : 0
-}
-
-@_cdecl("bd_host_restore_sync_links")
-func bd_host_restore_sync_links() -> Int32 {
-    HostServices.shared.restoreSyncLinksToOneDrive() ? 1 : 0
-}
-
-@_cdecl("bd_host_request_cloud_storage_access")
-func bd_host_request_cloud_storage_access(
-    _ prompt: UnsafePointer<CChar>?,
-    _ message: UnsafePointer<CChar>?
-) -> Int32 {
-    let promptStr = prompt.map { String(cString: $0) }
-    let messageStr = message.map { String(cString: $0) }
-    return HostServices.shared.requestCloudStorageAccess(prompt: promptStr, message: messageStr) ? 1 : 0
-}
-
-@_cdecl("bd_host_onedrive_inventory")
-func bd_host_onedrive_inventory() -> UnsafeMutablePointer<CChar>? {
-    strdup(HostServices.shared.scanCloudStorageInventory())
-}
-
-@_cdecl("bd_host_with_cloud_storage_access")
-func bd_host_with_cloud_storage_access(
-    _ callback: BDBookmarkCallback?,
-    _ ctx: UnsafeMutableRawPointer?
-) -> Int32 {
-    guard let callback else { return -1 }
-    return HostServices.shared.withCloudStorageAccessForRust(callback: callback, ctx: ctx)
-}
-
-@_cdecl("bd_host_copy_unsynced_files")
-func bd_host_copy_unsynced_files(
-    _ sourceRoot: UnsafePointer<CChar>?,
-    _ domainID: UnsafePointer<CChar>?,
-    _ relPathsJson: UnsafePointer<CChar>?
-) -> Int64 {
-    guard let sourceRoot, let relPathsJson else { return -1 }
-    let root = String(cString: sourceRoot)
-    let json = String(cString: relPathsJson)
-    guard let data = json.data(using: .utf8),
-          let relPaths = try? JSONDecoder().decode([String].self, from: data)
-    else {
-        return -1
-    }
-    return HostServices.shared.copyUnsyncedFiles(
-        sourceRoot: root,
-        domainID: domainIDString(domainID),
-        relativePaths: relPaths
-    )
-}
-
-@_cdecl("bd_host_notify")
-func bd_host_notify(_ title: UnsafePointer<CChar>?, _ body: UnsafePointer<CChar>?) {
-    guard let title, let body else { return }
-    HostServices.shared.notify(title: String(cString: title), body: String(cString: body))
-}
-
-@_cdecl("bd_host_open_folder")
-func bd_host_open_folder(_ domainID: UnsafePointer<CChar>?) {
-    HostServices.shared.openFolder(domainID: domainIDString(domainID))
-}
-
-@_cdecl("bd_host_open_item")
-func bd_host_open_item(_ domainID: UnsafePointer<CChar>?, _ relPath: UnsafePointer<CChar>?) -> Int32 {
-    guard let relPath else { return 0 }
-    return HostServices.shared.openOrRevealItem(
-        domainID: domainIDString(domainID),
-        relativePath: String(cString: relPath),
-        reveal: false
-    ) ? 1 : 0
-}
-
-@_cdecl("bd_host_open_office_item")
-func bd_host_open_office_item(
-    _ domainID: UnsafePointer<CChar>?,
-    _ relPath: UnsafePointer<CChar>?,
-    _ officeURI: UnsafePointer<CChar>?,
-    _ webURL: UnsafePointer<CChar>?
-) -> Int32 {
-    guard let relPath, let officeURI else { return 0 }
-    return HostServices.shared.openOrRevealItem(
-        domainID: domainIDString(domainID),
-        relativePath: String(cString: relPath),
-        reveal: false,
-        officeURI: String(cString: officeURI),
-        webURL: webURL.map { String(cString: $0) }
-    ) ? 1 : 0
-}
-
-@_cdecl("bd_host_reveal_item")
-func bd_host_reveal_item(_ domainID: UnsafePointer<CChar>?, _ relPath: UnsafePointer<CChar>?) -> Int32 {
-    guard let relPath else { return 0 }
-    return HostServices.shared.openOrRevealItem(
-        domainID: domainIDString(domainID),
-        relativePath: String(cString: relPath),
-        reveal: true
-    ) ? 1 : 0
-}
-
-@_cdecl("bd_host_disk_usage")
-func bd_host_disk_usage(
-    _ domainID: UnsafePointer<CChar>?,
-    _ files: UnsafeMutablePointer<UInt64>?,
-    _ bytes: UnsafeMutablePointer<UInt64>?
-) -> Int32 {
-    guard let (f, b) = HostServices.shared.diskUsage(domainID: domainIDString(domainID)) else { return 0 }
-    files?.pointee = f
-    bytes?.pointee = b
-    return 1
-}
-
-@_cdecl("bd_host_available_disk_space")
-func bd_host_available_disk_space() -> UInt64 {
-    HostServices.shared.availableDiskSpace()
-}
-
-@_cdecl("bd_host_free_space")
-func bd_host_free_space(
-    _ domainID: UnsafePointer<CChar>?,
-    _ progressFn: BDProgressCallback?,
-    _ progressCtx: UnsafeMutableRawPointer?,
-    _ bytesOut: UnsafeMutablePointer<UInt64>?
-) -> UnsafeMutablePointer<CChar>? {
-    let result = HostServices.shared.freeSpace(domainID: domainIDString(domainID)) { files, bytes, totalFiles, totalBytes, name in
-        guard let progressFn else { return }
-        name.withCString { cName in
-            progressFn(progressCtx, files, bytes, totalFiles, totalBytes, cName)
-        }
-    }
-    switch result {
-    case .success(let freed):
-        bytesOut?.pointee = freed
-        return nil
-    case .failure(let message):
-        return strdup(message)
-    }
-}
-
-@_cdecl("bd_host_free_file")
-func bd_host_free_file(
-    _ domainID: UnsafePointer<CChar>?,
-    _ relPath: UnsafePointer<CChar>?,
-    _ bytesOut: UnsafeMutablePointer<UInt64>?
-) -> UnsafeMutablePointer<CChar>? {
-    guard let relPath else {
-        bytesOut?.pointee = 0
-        return nil
-    }
-    switch HostServices.shared.freeFile(domainID: domainIDString(domainID), relativePath: String(cString: relPath)) {
-    case .success(let freed):
-        bytesOut?.pointee = freed
-        return nil
-    case .failure(let message):
-        return strdup(message)
-    }
-}
-
-@_cdecl("bd_host_download_all")
-func bd_host_download_all(
-    _ domainID: UnsafePointer<CChar>?,
-    _ cancelFn: BDCancelCallback?,
-    _ cancelCtx: UnsafeMutableRawPointer?,
-    _ progressFn: BDProgressCallback?,
-    _ progressCtx: UnsafeMutableRawPointer?,
-    _ bytesOut: UnsafeMutablePointer<UInt64>?
-) -> UnsafeMutablePointer<CChar>? {
-    let shouldCancel: () -> Bool = {
-        guard let cancelFn else { return false }
-        return cancelFn(cancelCtx) != 0
-    }
-    let result = HostServices.shared.downloadAll(
-        domainID: domainIDString(domainID),
-        shouldCancel: shouldCancel
-    ) { files, bytes, name in
-        guard let progressFn else { return }
-        name.withCString { cName in
-            progressFn(progressCtx, files, bytes, 0, 0, cName)
-        }
-    }
-    switch result {
-    case .success(let downloaded):
-        bytesOut?.pointee = downloaded
-        return nil
-    case .failure(let message):
-        return strdup(message)
-    }
+    return s.isEmpty ? Engine.primaryDomainID : s
 }

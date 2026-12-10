@@ -149,7 +149,11 @@ fn mirror_past_to_log(past: &Past) {
         Outcome::Refused => LogLevel::Warn,
         Outcome::Failed => LogLevel::Error,
     };
-    let area = if past.kind == Kind::Throttled { "network" } else { "sync" };
+    let area = if past.kind == Kind::Throttled {
+        "network"
+    } else {
+        "sync"
+    };
     let msg = match (past.kind, past.outcome) {
         (Kind::Download, Outcome::Done) => format!("Downloaded {} ({})", past.what, format_bytes_short(past.amount)),
         (Kind::Upload, Outcome::Done) => format!("Uploaded {} ({})", past.what, format_bytes_short(past.amount)),
@@ -482,7 +486,11 @@ impl JournalWorker {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) => {
-                log_warn("activity", "", format!("Could not read activity journal for compaction: {e}"));
+                log_warn(
+                    "activity",
+                    "",
+                    format!("Could not read activity journal for compaction: {e}"),
+                );
                 return;
             }
         };
@@ -531,7 +539,11 @@ impl JournalWorker {
         let lock = match lock_journal(&path) {
             Ok(lock) => lock,
             Err(e) => {
-                log_warn("activity", "", format!("Could not lock activity journal for reload: {e}"));
+                log_warn(
+                    "activity",
+                    "",
+                    format!("Could not lock activity journal for reload: {e}"),
+                );
                 return;
             }
         };
@@ -869,10 +881,7 @@ impl ActivityTracker {
         };
         let mut effects = PendingSideEffects::default();
         let network_warn = if why == Wait::Network {
-            Some(format!(
-                "OneDrive unreachable — retrying in {}s",
-                wait.as_secs().max(1)
-            ))
+            Some(format!("OneDrive unreachable — retrying in {}s", wait.as_secs().max(1)))
         } else {
             None
         };
@@ -1323,10 +1332,7 @@ mod tests {
         let snap = tracker.snapshot();
         assert_eq!(snap.recent.len(), RECENT);
         assert_eq!(snap.recent[0].what, format!("file-{}.txt", total - 1));
-        assert_eq!(
-            snap.recent[RECENT - 1].what,
-            format!("file-{}.txt", total - RECENT)
-        );
+        assert_eq!(snap.recent[RECENT - 1].what, format!("file-{}.txt", total - RECENT));
 
         // Re-opening in a fresh tracker reads the compacted journal cleanly.
         let reader = ActivityTracker::new();
@@ -1373,9 +1379,7 @@ mod tests {
         tracker.flush();
         assert_eq!(std::fs::read_to_string(&journal_path).unwrap(), before_disk);
         assert!(logs().iter().any(|e| {
-            e.level == LogLevel::Warn
-                && e.area == "activity"
-                && e.message.contains("Could not lock activity journal")
+            e.level == LogLevel::Warn && e.area == "activity" && e.message.contains("Could not lock activity journal")
         }));
 
         // Reload while locked aborts safely and preserves in-memory recent entries.
@@ -1419,9 +1423,7 @@ mod tests {
         assert_eq!(snap.recent.len(), 1);
         assert_eq!(snap.recent[0].what, "cannot-write.txt");
         assert!(logs().iter().any(|e| {
-            e.level == LogLevel::Warn
-                && e.area == "activity"
-                && e.message.contains("Could not open activity journal")
+            e.level == LogLevel::Warn && e.area == "activity" && e.message.contains("Could not open activity journal")
         }));
 
         // Clear also handles write_atomic errors without panicking and logs a warning.
@@ -1430,9 +1432,7 @@ mod tests {
         assert!(tracker.snapshot().recent.is_empty());
         assert!(journal_path.is_dir());
         assert!(logs().iter().any(|e| {
-            e.level == LogLevel::Warn
-                && e.area == "activity"
-                && e.message.contains("Could not clear activity journal")
+            e.level == LogLevel::Warn && e.area == "activity" && e.message.contains("Could not clear activity journal")
         }));
 
         // Remove the directory obstacle and verify recovery works cleanly.
@@ -1527,11 +1527,22 @@ mod tests {
 
         let tracker = ActivityTracker::new();
         tracker.open(&data_dir);
-        tracker.note("alice@example.com", Kind::Remote, "Private.docx", Outcome::Done, 128, "");
+        tracker.note(
+            "alice@example.com",
+            Kind::Remote,
+            "Private.docx",
+            Outcome::Done,
+            128,
+            "",
+        );
         tracker.flush();
 
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(parent.path()), 0o755, "parent dir above data_dir must not be modified");
+        assert_eq!(
+            mode(parent.path()),
+            0o755,
+            "parent dir above data_dir must not be modified"
+        );
         assert_eq!(mode(&data_dir) & 0o077, 0);
         assert_eq!(mode(&journal) & 0o077, 0);
         assert_eq!(mode(&journal.with_extension("jsonl.lock")) & 0o077, 0);

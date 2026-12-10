@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "windows-*", "linux-*"]
+    branches: [main, "windows-*", "linux-*", "mac-*", "macos-*"]
     # A version tag also prepares the release (see the `release` job).
     tags: ["v*"]
   pull_request:
@@ -16,25 +16,40 @@ permissions:
   contents: read
 
 jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Workspace dependency inheritance
+        run: python3 .github/check-workspace-deps.py
+      - name: Security & license audit
+        run: cargo deny check advisories licenses bans sources
+
   # Windows Intel/AMD (x64) builds first so the primary Windows installer is
   # never queued behind ARM64 and is published to the draft release immediately.
   windows-x64:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: app-x64
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: App and command-line tool
         run: cargo build --release --target x86_64-pc-windows-msvc -p bd-app -p betterdrive
-      - name: Lint bd-app
-        run: cargo clippy --target x86_64-pc-windows-msvc -p bd-app --all-targets -- -D warnings
-      - name: Lint bd-cloudfiles
-        run: cargo clippy --target x86_64-pc-windows-msvc -p bd-cloudfiles --all-targets -- -D warnings
       - name: Tests of the app
         run: cargo test --target x86_64-pc-windows-msvc -p bd-app
       - name: Installer
@@ -46,11 +61,11 @@ jobs:
           if (-not (Test-Path $iscc)) { choco install innosetup --version 6.7.1 --no-progress -y }
           & $iscc "/DAppVersion=$version" "/DBinDir=..\target\x86_64-pc-windows-msvc\release" windows\installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: BetterDrive-windows-x64-setup
           path: target/installer/*.exe
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: BetterDrive-windows-x64-app
           path: target/x86_64-pc-windows-msvc/release/betterdrive-app.exe
@@ -62,8 +77,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: BetterDrive-windows-x64-setup
           path: dist
@@ -86,35 +101,33 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The Linux folder is tested on a real mount: it needs FUSE.
       - name: FUSE
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y fuse3
-      - name: Lint
+      - name: Check C headers (cbindgen)
         if: runner.os == 'Linux'
-        run: cargo clippy --workspace --exclude bd-app --all-targets -- -D warnings
-      - name: Lint (Windows)
-        if: runner.os == 'Windows'
-        run: cargo clippy -p bd-cloudfiles --all-targets -- -D warnings
-      - name: Workspace dependency inheritance
-        if: runner.os == 'Linux'
-        run: python3 .github/check-workspace-deps.py
-      - name: Dependency audit (cargo-deny)
-        if: runner.os == 'Linux'
-        uses: EmbarkStudios/cargo-deny-action@v2
-      # The window (bd-app, GPUI) needs graphics libraries: it is built with
-      # the app, not here.
+        run: |
+          if ! command -v cbindgen >/dev/null 2>&1; then
+            cargo install cbindgen --version 0.28.0 --locked
+          fi
+          cbindgen --config crates/bd-ffi/cbindgen.toml --crate bd-ffi --output crates/bd-ffi/include/betterdrive.h
+          cbindgen --config crates/bd-app/cbindgen.toml --crate bd-app --output crates/bd-app/include/bd_app.h
+          git diff --exit-code crates/bd-ffi/include/betterdrive.h crates/bd-app/include/bd_app.h
+      # The window (bd-app, GPUI) needs graphics libraries: it is built and
+      # linted with the app, not here.
       - run: cargo test --workspace --exclude bd-app
         env:
           BD_FUSE_REQUIRED: ${{ runner.os == 'Linux' && '1' || '' }}
       - name: Command-line binary
         run: cargo build --release -p betterdrive
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: betterdrive-${{ matrix.os }}
           path: |
@@ -128,11 +141,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           targets: aarch64-pc-windows-msvc
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: app-arm64
@@ -156,15 +170,15 @@ jobs:
           $built = Get-ChildItem target\aarch64-pc-windows-msvc\release -Recurse -Filter mount-*.exe | Select-Object -First 1
           New-Item -ItemType Directory -Force target\arm-test | Out-Null
           Copy-Item $built.FullName target\arm-test\bd-cloudfiles-test-arm64.exe
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bd-cloudfiles-test-arm64
           path: target/arm-test/*.exe
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: BetterDrive-windows-arm64-setup
           path: target/installer/*.exe
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: BetterDrive-windows-arm64-app
           path: target/aarch64-pc-windows-msvc/release/betterdrive-app.exe
@@ -185,10 +199,11 @@ jobs:
             deb_arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: linux-app-${{ matrix.arch }}
@@ -198,10 +213,10 @@ jobs:
           sudo apt-get install -y fuse3 pkg-config clang libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libxcb1-dev libfontconfig1-dev libfreetype6-dev libvulkan-dev \
             libssl-dev libzstd-dev libasound2-dev libdbus-1-dev
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: App and command-line tool
         run: cargo build --release -p bd-app -p betterdrive
-      - name: Lint bd-app
-        run: cargo clippy -p bd-app --all-targets -- -D warnings
       - name: Tests of the app
         run: cargo test -p bd-app
       - name: Debian package
@@ -220,27 +235,49 @@ jobs:
           strip target/archive/BetterDrive/betterdrive-app target/archive/BetterDrive/betterdrive
           tar -C target/archive -czf "target/dist/BetterDrive-$version-linux-${{ matrix.arch }}.tar.gz" BetterDrive
           cp target/debian/*.deb "target/dist/BetterDrive-$version-linux-${{ matrix.deb_arch }}.deb"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: BetterDrive-linux-${{ matrix.arch }}-deb
           path: target/dist/*.deb
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: BetterDrive-linux-${{ matrix.arch }}-archive
           path: target/dist/*.tar.gz
+
+  macos-check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-check
+      - name: Lint workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Lint mac-host FFI bindings
+        run: cargo clippy -p bd-app --lib --features mac-host -- -D warnings
+      - name: Build bd-ffi and bd-app (mac-host)
+        run: |
+          cargo build -p bd-ffi
+          cargo build -p bd-app --lib --features mac-host
+      - name: Tests
+        run: cargo test --workspace --exclude bd-app
 
   # On a version tag: a draft release with the Windows and Linux files and
   # the notes of that version from CHANGELOG.md. The Mac files are signed
   # and notarised on a Mac (mac/release.sh), which then publishes the draft.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, windows-x64, publish-windows-x64, windows-arm64, linux-app]
+    needs: [quality, test, windows-x64, publish-windows-x64, windows-arm64, linux-app, macos-check]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: "BetterDrive-{windows-x64-setup,windows-arm64-setup,linux-*-deb,linux-*-archive}"

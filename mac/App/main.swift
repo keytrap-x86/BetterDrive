@@ -34,6 +34,8 @@ private final class HostAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+HostServices.registerHost()
+
 if CommandLine.arguments.contains("--ui-window") {
     // Ephemeral UI child process: owns the GPUI window and exits when it closes.
     HostServices.shared.configureAsUIChild()

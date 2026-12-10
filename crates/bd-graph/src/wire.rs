@@ -115,32 +115,32 @@ fn to_item(it: WireItem) -> RemoteItem {
             None
         }
     });
-    let (remote_drive_id, remote_item_id, remote_is_folder, remote_size, remote_hash, remote_package, remote_shared, remote_name) =
-        match it.remote_item {
-            Some(ri) => (
-                ri.parent.and_then(|p| p.drive_id).filter(|s| !s.is_empty()),
-                ri.id.filter(|s| !s.is_empty()),
-                ri.folder.is_some(),
-                ri.size,
-                ri.file.and_then(|f| f.hashes).and_then(|h| h.quick_xor),
-                ri.package.is_some(),
-                ri.shared.is_some(),
-                ri.name.filter(|s| !s.is_empty()),
-            ),
-            None => (None, None, false, None, None, false, false, None),
-        };
+    let (
+        remote_drive_id,
+        remote_item_id,
+        remote_is_folder,
+        remote_size,
+        remote_hash,
+        remote_package,
+        remote_shared,
+        remote_name,
+    ) = match it.remote_item {
+        Some(ri) => (
+            ri.parent.and_then(|p| p.drive_id).filter(|s| !s.is_empty()),
+            ri.id.filter(|s| !s.is_empty()),
+            ri.folder.is_some(),
+            ri.size,
+            ri.file.and_then(|f| f.hashes).and_then(|h| h.quick_xor),
+            ri.package.is_some(),
+            ri.shared.is_some(),
+            ri.name.filter(|s| !s.is_empty()),
+        ),
+        None => (None, None, false, None, None, false, false, None),
+    };
     let is_folder = it.folder.is_some() || is_root || remote_is_folder;
     let size = it.size.filter(|&s| s > 0).or(remote_size).unwrap_or(0);
-    let name = it
-        .name
-        .filter(|s| !s.is_empty())
-        .or(remote_name)
-        .unwrap_or_default();
-    let quick_xor_hash = it
-        .file
-        .and_then(|f| f.hashes)
-        .and_then(|h| h.quick_xor)
-        .or(remote_hash);
+    let name = it.name.filter(|s| !s.is_empty()).or(remote_name).unwrap_or_default();
+    let quick_xor_hash = it.file.and_then(|f| f.hashes).and_then(|h| h.quick_xor).or(remote_hash);
     RemoteItem {
         // The root has no parent in our tree, even if Graph gives one.
         parent_id: if is_root { None } else { it.parent.and_then(|p| p.id) },

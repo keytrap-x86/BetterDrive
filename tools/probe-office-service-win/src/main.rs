@@ -37,7 +37,7 @@ mod win_probe {
 
     use base64::Engine as _;
     use sha2::{Digest, Sha256, Sha512};
-    use winreg::enums::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegType};
+    use winreg::enums::{RegType, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
     use winreg::{RegKey, RegValue};
 
     // ----- Minimal Win32 / COM FFI definitions (zero external feature fragility) -----
@@ -214,8 +214,7 @@ mod win_probe {
     #[repr(C)]
     struct IStorageProviderPropertyHandlerVtbl {
         base: IUnknownVtbl,
-        retrieve_properties:
-            unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, u32, *mut *mut c_void) -> i32,
+        retrieve_properties: unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, u32, *mut *mut c_void) -> i32,
         save_properties: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
     }
 
@@ -321,8 +320,15 @@ mod win_probe {
     fn dump_clsid_info(clsid: &str) {
         println!("  CLSID registration for {clsid}:");
         for (hive_name, root) in [
-            ("HKCU\\Software\\Classes\\CLSID", RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(format!("Software\\Classes\\CLSID\\{clsid}"), KEY_READ)),
-            ("HKCR\\CLSID", RegKey::predef(HKEY_CLASSES_ROOT).open_subkey_with_flags(format!("CLSID\\{clsid}"), KEY_READ)),
+            (
+                "HKCU\\Software\\Classes\\CLSID",
+                RegKey::predef(HKEY_CURRENT_USER)
+                    .open_subkey_with_flags(format!("Software\\Classes\\CLSID\\{clsid}"), KEY_READ),
+            ),
+            (
+                "HKCR\\CLSID",
+                RegKey::predef(HKEY_CLASSES_ROOT).open_subkey_with_flags(format!("CLSID\\{clsid}"), KEY_READ),
+            ),
         ] {
             if let Ok(key) = root {
                 dump_reg_tree(&key, &format!("{hive_name}\\{clsid}"), 4);
@@ -332,8 +338,8 @@ mod win_probe {
 
     fn collect_providers() -> Vec<ProviderEntry> {
         let mut out = Vec::new();
-        let Ok(providers_key) = RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey_with_flags(r"SOFTWARE\SyncEngines\Providers", KEY_READ)
+        let Ok(providers_key) =
+            RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(r"SOFTWARE\SyncEngines\Providers", KEY_READ)
         else {
             return out;
         };
@@ -489,7 +495,10 @@ mod win_probe {
             &mut handler,
         );
         if hr < 0 || handler.is_null() {
-            println!("  CoCreateInstance(IStorageProviderHandler) failed: 0x{:08X}", hr as u32);
+            println!(
+                "  CoCreateInstance(IStorageProviderHandler) failed: 0x{:08X}",
+                hr as u32
+            );
             return;
         }
         let h_vtbl = &*(*(handler as *const *const IStorageProviderHandlerVtbl));
@@ -504,12 +513,7 @@ mod win_probe {
         let ph_vtbl = &*(*(prop_handler as *const *const IStorageProviderPropertyHandlerVtbl));
         let keys: Vec<PROPERTYKEY> = KNOWN_PKEYS.iter().map(|(_, k)| *k).collect();
         let mut prop_store: *mut c_void = std::ptr::null_mut();
-        let hr = (ph_vtbl.retrieve_properties)(
-            prop_handler,
-            keys.as_ptr(),
-            keys.len() as u32,
-            &mut prop_store,
-        );
+        let hr = (ph_vtbl.retrieve_properties)(prop_handler, keys.as_ptr(), keys.len() as u32, &mut prop_store);
         if hr < 0 || prop_store.is_null() {
             println!("  RetrieveProperties failed: 0x{:08X}", hr as u32);
         } else {

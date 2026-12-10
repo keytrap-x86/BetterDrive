@@ -1,0 +1,6 @@
+[package]
+name = "bd-adapter-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Platform-neutral adapter contracts shared by Windows (Cloud Files), Linux (FUSE), and mount engines"

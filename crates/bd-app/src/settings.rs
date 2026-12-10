@@ -91,7 +91,9 @@ impl Settings {
     /// Saving is best effort, written atomically via a temporary file.
     pub fn save(&self) {
         let Some(path) = &self.path else { return };
-        let Ok(text) = serde_json::to_vec_pretty(self) else { return };
+        let Ok(text) = serde_json::to_vec_pretty(self) else {
+            return;
+        };
         let _ = bd_model::private_fs::write_private_atomic(path, &text);
     }
 }

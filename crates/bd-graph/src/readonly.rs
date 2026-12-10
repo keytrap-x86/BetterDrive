@@ -39,7 +39,9 @@ impl<R: DeltaSource> DeltaSource for ReadOnly<R> {
         remote_item_id: &str,
         next_link: Option<&str>,
     ) -> Result<(Vec<RemoteItem>, Option<String>)> {
-        self.0.list_children_page(remote_drive_id, remote_item_id, next_link).await
+        self.0
+            .list_children_page(remote_drive_id, remote_item_id, next_link)
+            .await
     }
 
     async fn shared_with_me(&mut self) -> Result<Vec<RemoteItem>> {
@@ -91,14 +93,7 @@ impl<R: DeltaSource> RemoteDrive for ReadOnly<R> {
     async fn create_folder_in_drive(&mut self, _: &str, _: &str, _: &str) -> Result<RemoteItem> {
         refused("folder creation")
     }
-    async fn move_item_in_drive(
-        &mut self,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: &str,
-        _: Option<&str>,
-    ) -> Result<RemoteItem> {
+    async fn move_item_in_drive(&mut self, _: &str, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<RemoteItem> {
         refused("move")
     }
     async fn delete_in_drive(&mut self, _: &str, _: &str, _: Option<&str>) -> Result<()> {

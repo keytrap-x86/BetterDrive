@@ -177,7 +177,12 @@ pub fn parse_library_scope_ini(content: &str) -> Vec<LibraryScopeEntry> {
         let (scope_id, site_id, web_id, list_id) = match guids.len() {
             0 => continue,
             1 => (guids[0].clone(), None, None, None),
-            3 => (String::new(), Some(guids[0].clone()), Some(guids[1].clone()), Some(guids[2].clone())),
+            3 => (
+                String::new(),
+                Some(guids[0].clone()),
+                Some(guids[1].clone()),
+                Some(guids[2].clone()),
+            ),
             _ => (
                 guids[0].clone(),
                 guids.get(1).cloned(),
@@ -267,9 +272,18 @@ libraryScope = 2 aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee bbbbbbbb-cccc-dddd-eeee-ff
         assert_eq!(entries.len(), 2);
 
         assert_eq!(entries[0].scope_id, "00000000-0000-0000-0000-000000000001");
-        assert_eq!(entries[0].site_id.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
-        assert_eq!(entries[0].web_id.as_deref(), Some("22222222-3333-4444-5555-666666666666"));
-        assert_eq!(entries[0].list_id.as_deref(), Some("33333333-4444-5555-6666-777777777777"));
+        assert_eq!(
+            entries[0].site_id.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            entries[0].web_id.as_deref(),
+            Some("22222222-3333-4444-5555-666666666666")
+        );
+        assert_eq!(
+            entries[0].list_id.as_deref(),
+            Some("33333333-4444-5555-6666-777777777777")
+        );
         assert_eq!(
             entries[0].url_namespace.as_deref(),
             Some("https://contoso.sharepoint.com/sites/Engineering/Shared Documents")
@@ -291,9 +305,6 @@ libraryScope = 2 aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee bbbbbbbb-cccc-dddd-eeee-ff
             parse_site_and_library_title("Contoso Engineering - Design Docs"),
             ("Contoso Engineering".into(), Some("Design Docs".into()))
         );
-        assert_eq!(
-            parse_site_and_library_title("Documents"),
-            ("Documents".into(), None)
-        );
+        assert_eq!(parse_site_and_library_title("Documents"), ("Documents".into(), None));
     }
 }

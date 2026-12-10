@@ -12,7 +12,7 @@ use bd_ffi::prefs::Prefs;
 use gpui_kit::{AppContext, Context, Entity, EntityId, Subscription};
 
 use crate::host::{DetectedDrive, DetectedDriveKind, Host, OneDriveFound, TakeoverSummary};
-use crate::state::{activity_changed, task_belongs_to_account, AppState, SharedGlobalSnapshot, Status};
+use crate::state::{activity_changed, task_belongs_to_account, AppState, EngineClient, SharedGlobalSnapshot, Status};
 
 /// Normalizes a folder path into a comparable key for selection tracking.
 pub(crate) fn folder_key(path: &Path) -> String {
@@ -125,11 +125,7 @@ impl MigrationOrchestrator {
     }
 
     pub fn selected_drives(&self, drives: &[DetectedDrive]) -> Vec<DetectedDrive> {
-        drives
-            .iter()
-            .filter(|d| self.is_selected(&d.folder))
-            .cloned()
-            .collect()
+        drives.iter().filter(|d| self.is_selected(&d.folder)).cloned().collect()
     }
 
     pub fn all_selected(&self, drives: &[DetectedDrive]) -> bool {
@@ -147,7 +143,7 @@ pub struct PendingLibraryLink {
     pub account_idx: usize,
     pub source: std::path::PathBuf,
     pub account_email: String,
-    pub bridge: Arc<bd_ffi::Bridge>,
+    pub bridge: Arc<dyn EngineClient>,
 }
 
 /// Returns true if `snapshot` has at least one running task belonging to `data_path`
@@ -400,8 +396,8 @@ impl Accounts {
         // accounts share the exact same canonical `Arc<Prefs>` immediately.
         {
             let first_state = first.read(cx);
-            global.prefs = Arc::clone(&first_state.prefs);
-            global.register_account(first.entity_id(), first_state.data_path.as_ref());
+            global.prefs = Arc::clone(&first_state.transfers.prefs);
+            global.register_account(first.entity_id(), first_state.auth.data_path.as_ref());
         }
         let mut watchers = vec![Self::watch_account(&first, cx)];
         let mut list = vec![first];
@@ -422,7 +418,7 @@ impl Accounts {
                     account.clone().ready();
                     let shared = global.shared_snapshot();
                     let entity = cx.new(|cx| AppState::new(account, shared, cx));
-                    global.register_account(entity.entity_id(), entity.read(cx).data_path.as_ref());
+                    global.register_account(entity.entity_id(), entity.read(cx).auth.data_path.as_ref());
                     watchers.push(Self::watch_account(&entity, cx));
                     list.push(entity);
                 }
@@ -512,28 +508,26 @@ impl Accounts {
             .iter()
             .map(|entity| (entity.entity_id(), entity.clone()))
             .collect();
-        let outcome = self.global.apply_poll_update(
-            update,
-            accounts.iter().map(|(id, _)| *id),
-            |key, apply| {
+        let outcome = self
+            .global
+            .apply_poll_update(update, accounts.iter().map(|(id, _)| *id), |key, apply| {
                 if let Some((_, entity)) = accounts.iter().find(|(id, _)| *id == key) {
                     entity.update(cx, |state, cx| {
                         let needs_disk_refresh = apply(AccountPollState {
-                            data_path: state.data_path.as_ref(),
-                            folder_enabled: state.folder_enabled,
+                            data_path: state.auth.data_path.as_ref(),
+                            folder_enabled: state.sync.folder_enabled,
                             can_accept_polled_prefs: state.can_accept_polled_prefs(),
-                            activity: &mut state.activity,
-                            logs: &mut state.logs,
-                            log_seq: &mut state.log_seq,
-                            prefs: &mut state.prefs,
+                            activity: &mut state.sync.activity,
+                            logs: &mut state.sync.logs,
+                            log_seq: &mut state.sync.log_seq,
+                            prefs: &mut state.transfers.prefs,
                         });
                         if needs_disk_refresh {
                             state.refresh_disk_usage(cx);
                         }
                     });
                 }
-            },
-        );
+            });
         if outcome.should_sync_tray {
             self.sync_tray(cx);
         }
@@ -552,7 +546,7 @@ impl Accounts {
         for acc in &self.list {
             let shared = Arc::clone(&self.global.activity);
             acc.update(cx, |state, _| {
-                state.activity = shared;
+                state.sync.activity = shared;
             });
         }
         cx.notify();
@@ -568,8 +562,8 @@ impl Accounts {
             let shared = Arc::clone(&self.global.logs);
             let seq = self.global.log_seq;
             acc.update(cx, |state, _| {
-                state.logs = shared;
-                state.log_seq = seq;
+                state.sync.logs = shared;
+                state.sync.log_seq = seq;
             });
         }
         cx.notify();
@@ -577,7 +571,7 @@ impl Accounts {
 
     /// Drops UI-only buffers (activity history, live logs, per-account caches)
     /// once across all accounts when the main window closes into the tray.
-    pub fn trim_for_background(&mut self, cx: &mut Context<Self>) -> Vec<Arc<bd_ffi::Bridge>> {
+    pub fn trim_for_background(&mut self, cx: &mut Context<Self>) -> Vec<Arc<dyn EngineClient>> {
         self.global.logs = Arc::new(Vec::new());
         self.global.log_seq = 0;
         let mut next = (*self.global.activity).clone();
@@ -588,9 +582,9 @@ impl Accounts {
             let activity = Arc::clone(&self.global.activity);
             let logs = Arc::clone(&self.global.logs);
             acc.update(cx, |state, _| {
-                state.activity = activity;
-                state.logs = logs;
-                state.log_seq = 0;
+                state.sync.activity = activity;
+                state.sync.logs = logs;
+                state.sync.log_seq = 0;
                 state.trim_per_account_caches();
                 if let Some(b) = state.bridge() {
                     bridges.push(b);
@@ -610,9 +604,9 @@ impl Accounts {
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
                 let (activity, log_seq, logs) = cx
-                    .background_spawn(async move {
-                        (bd_activity::snapshot(), bd_activity::log_seq(), bd_activity::logs())
-                    })
+                    .background_spawn(
+                        async move { (bd_activity::snapshot(), bd_activity::log_seq(), bd_activity::logs()) },
+                    )
                     .await;
                 let _ = this.update(cx, |this, cx| {
                     this.global.activity = Arc::new(activity);
@@ -623,10 +617,10 @@ impl Accounts {
                         let logs = Arc::clone(&this.global.logs);
                         let seq = this.global.log_seq;
                         let data_path = acc.update(cx, |state, _| {
-                            state.activity = activity;
-                            state.logs = logs;
-                            state.log_seq = seq;
-                            state.data_path.clone()
+                            state.sync.activity = activity;
+                            state.sync.logs = logs;
+                            state.sync.log_seq = seq;
+                            state.auth.data_path.clone()
                         });
                         this.global.register_account(acc.entity_id(), data_path.as_ref());
                     }
@@ -638,20 +632,16 @@ impl Accounts {
     }
 
     fn watch_account(entity: &Entity<AppState>, cx: &mut Context<Self>) -> Subscription {
-        let mut seen_sign_in_seq = entity.read(cx).sign_in_seq;
+        let mut seen_sign_in_seq = entity.read(cx).auth.sign_in_seq;
         cx.observe(entity, move |this, state, cx| {
             let (gone, new_seq) = {
                 let s = state.read(cx);
-                (s.secondary && s.unlinked && !s.busy, s.sign_in_seq)
+                (s.auth.secondary && s.auth.unlinked && !s.busy, s.auth.sign_in_seq)
             };
             if new_seq != seen_sign_in_seq {
                 seen_sign_in_seq = new_seq;
-                let others: Vec<Entity<AppState>> = this
-                    .list
-                    .iter()
-                    .filter(|other| *other != &state)
-                    .cloned()
-                    .collect();
+                let others: Vec<Entity<AppState>> =
+                    this.list.iter().filter(|other| *other != &state).cloned().collect();
                 for other in others {
                     other.update(cx, |s, cx| s.check_recovered_auth(cx));
                 }
@@ -695,7 +685,7 @@ impl Accounts {
         for acc in &self.list {
             let s = acc.read(cx);
             let (status, alert) = s.tray_status();
-            if alert || s.activity.waiting.is_some() {
+            if alert || s.sync.activity.waiting.is_some() {
                 let summary = match s.tray_label().filter(|_| multiple) {
                     Some(label) => format!("{label} — {status}"),
                     None => status,
@@ -716,10 +706,10 @@ impl Accounts {
         let global = {
             let s = first.read(cx);
             GlobalPollState::from_parts(
-                Arc::clone(&s.activity),
-                Arc::clone(&s.logs),
-                s.log_seq,
-                Arc::clone(&s.prefs),
+                Arc::clone(&s.sync.activity),
+                Arc::clone(&s.sync.logs),
+                s.sync.log_seq,
+                Arc::clone(&s.transfers.prefs),
             )
         };
         let mut list = vec![first];
@@ -766,7 +756,7 @@ impl Accounts {
         // One addition at a time: a non-library secondary account still in setup is shown again.
         if let Some(waiting) = self.list.iter().enumerate().skip(1).find_map(|(idx, state)| {
             let s = state.read(cx);
-            (!s.library && !s.settings.onboarded).then_some(idx)
+            (!s.auth.library && !s.settings.onboarded).then_some(idx)
         }) {
             self.current = waiting;
             self.first().update(cx, |s, cx| s.refresh_onedrive(cx));
@@ -790,12 +780,12 @@ impl Accounts {
         let entity = cx.new(|cx| {
             let mut state = AppState::new(account, shared, cx);
             if next_hint.is_some() {
-                state.login_hint = next_hint;
+                state.auth.login_hint = next_hint;
             }
             state
         });
         self.global
-            .register_account(entity.entity_id(), entity.read(cx).data_path.as_ref());
+            .register_account(entity.entity_id(), entity.read(cx).auth.data_path.as_ref());
         self._watchers.push(Self::watch_account(&entity, cx));
         self.list.push(entity);
         self.current = self.list.len() - 1;
@@ -807,11 +797,11 @@ impl Accounts {
 
     /// Returns the next detected OneDrive email that is not yet signed in on any account.
     fn next_unmigrated_account_email(&self, cx: &gpui_kit::App) -> Option<String> {
-        let found = self.list.first()?.read(cx).onedrive.as_ref()?;
+        let found = self.list.first()?.read(cx).migration.onedrive.as_ref()?;
         let signed_emails: HashSet<String> = self
             .list
             .iter()
-            .filter_map(|e| e.read(cx).account.as_ref().map(|a| a.email.to_lowercase()))
+            .filter_map(|e| e.read(cx).auth.account.as_ref().map(|a| a.email.to_lowercase()))
             .filter(|e| !e.is_empty())
             .collect();
         found
@@ -826,7 +816,7 @@ impl Accounts {
         let mounted: Vec<PathBuf> = self
             .list
             .iter()
-            .filter(|e| e.read(cx).folder_enabled == Some(true))
+            .filter(|e| e.read(cx).sync.folder_enabled == Some(true))
             .filter_map(|e| e.read(cx).host.folder_path())
             .collect();
         filter_unmigrated_drives(&found.drives, &mounted)
@@ -849,9 +839,10 @@ impl Accounts {
     pub fn is_email_signed_in(&self, email: &str, cx: &gpui_kit::App) -> bool {
         self.list.iter().any(|e| {
             let s = e.read(cx);
-            s.signed_in
-                && !s.library
-                && s.account
+            s.auth.signed_in
+                && !s.auth.library
+                && s.auth
+                    .account
                     .as_ref()
                     .is_some_and(|a| a.email.eq_ignore_ascii_case(email))
         })
@@ -874,17 +865,12 @@ impl Accounts {
 
     /// Starts OAuth sign-in for a specific detected account email during multi-drive migration,
     /// reusing an unsigned profile or creating a secondary account profile as needed.
-    pub fn sign_in_for_migration(
-        &mut self,
-        email: Option<String>,
-        needs_sharepoint: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn sign_in_for_migration(&mut self, email: Option<String>, needs_sharepoint: bool, cx: &mut Context<Self>) {
         let scopes = needs_sharepoint.then_some(bd_ffi::SHAREPOINT_SCOPES);
         // Reuse an existing unsigned non-library account if available.
         let target_idx = self.list.iter().position(|e| {
             let s = e.read(cx);
-            !s.signed_in && !s.library
+            !s.auth.signed_in && !s.auth.library
         });
         let idx = if let Some(i) = target_idx {
             i
@@ -907,7 +893,7 @@ impl Accounts {
             let shared = self.global.shared_snapshot();
             let entity = cx.new(|cx| AppState::new(account, shared, cx));
             self.global
-                .register_account(entity.entity_id(), entity.read(cx).data_path.as_ref());
+                .register_account(entity.entity_id(), entity.read(cx).auth.data_path.as_ref());
             self._watchers.push(Self::watch_account(&entity, cx));
             self.list.push(entity);
             self.list.len() - 1
@@ -915,7 +901,7 @@ impl Accounts {
         let target = self.list[idx].clone();
         target.update(cx, |s, cx| {
             if email.is_some() {
-                s.login_hint = email.clone();
+                s.auth.login_hint = email.clone();
             }
             s.sign_in_with_hint(scopes, email.as_deref(), cx);
         });
@@ -925,7 +911,7 @@ impl Accounts {
     /// Returns true if any account in this workspace has an active in-place takeover
     /// or if the shared multi-root takeover journal records any taken-over roots.
     pub fn any_takeover_active(&self, cx: &gpui_kit::App) -> bool {
-        if self.list.iter().any(|e| e.read(cx).takeover_active) {
+        if self.list.iter().any(|e| e.read(cx).migration.takeover_active) {
             return true;
         }
         self.root()
@@ -949,10 +935,13 @@ impl Accounts {
         let (found_opt, choices, is_secondary, supports_takeover) = {
             let s = shown.read(cx);
             (
-                s.onedrive.clone().or_else(|| primary.read(cx).onedrive.clone()),
-                s.setup,
-                s.secondary,
-                s.supports_in_place_takeover,
+                s.migration
+                    .onedrive
+                    .clone()
+                    .or_else(|| primary.read(cx).migration.onedrive.clone()),
+                s.migration.setup,
+                s.auth.secondary,
+                s.migration.supports_in_place_takeover,
             )
         };
         let Some(found) = found_opt else {
@@ -978,8 +967,8 @@ impl Accounts {
                 s.settings.onboarded = true;
                 s.settings.save();
                 if choices.take_over_in_place && supports_takeover {
-                    s.takeover_active = true;
-                    s.onedrive_stopped = true;
+                    s.migration.takeover_active = true;
+                    s.migration.onedrive_stopped = true;
                 }
                 s.tell(Status::info(t!("wizard.batch_done", count = count).into_owned()), cx);
             });
@@ -992,9 +981,7 @@ impl Accounts {
         if let Some(next_email) = unsigned.first().cloned() {
             let needs_sp = selected.iter().any(|d| {
                 d.kind == Some(DetectedDriveKind::SharePointLibrary)
-                    && d.email
-                        .as_deref()
-                        .is_some_and(|e| e.eq_ignore_ascii_case(&next_email))
+                    && d.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&next_email))
             });
             let msg = t!("wizard.batch_sign_in_required", email = next_email.clone()).into_owned();
             shown.update(cx, |s, cx| s.report(Ok(msg), cx));
@@ -1006,11 +993,8 @@ impl Accounts {
         let all_selected = self.migration.all_selected(&available);
         let confirm_stop = self.migration.confirm_stop_with_unselected;
         let want_in_place = choices.folder && choices.take_over_in_place && supports_takeover;
-        let allow_stop_onedrive = should_stop_onedrive(
-            all_selected,
-            confirm_stop,
-            want_in_place || choices.stop_onedrive,
-        );
+        let allow_stop_onedrive =
+            should_stop_onedrive(all_selected, confirm_stop, want_in_place || choices.stop_onedrive);
         let do_in_place = want_in_place && allow_stop_onedrive;
 
         // Snapshot signed-in non-library accounts for matching drives & resolving SharePoint libraries.
@@ -1019,7 +1003,7 @@ impl Accounts {
             data_dir: PathBuf,
             email: String,
             personal: bool,
-            bridge: Arc<bd_ffi::Bridge>,
+            bridge: Arc<dyn EngineClient>,
             host: Arc<dyn Host>,
         }
         let signed_accounts: Vec<SignedAccount> = self
@@ -1027,17 +1011,13 @@ impl Accounts {
             .iter()
             .filter_map(|entity| {
                 let s = entity.read(cx);
-                if !s.signed_in || s.library {
+                if !s.auth.signed_in || s.auth.library {
                     return None;
                 }
                 let bridge = s.bridge()?;
                 let data_dir = s.host.data_dir().ok()?;
-                let email = s
-                    .account
-                    .as_ref()
-                    .map(|a| a.email.to_string())
-                    .unwrap_or_default();
-                let personal = s.account.as_ref().is_some_and(|a| a.personal);
+                let email = s.auth.account.as_ref().map(|a| a.email.to_string()).unwrap_or_default();
+                let personal = s.auth.account.as_ref().is_some_and(|a| a.personal);
                 Some(SignedAccount {
                     entity: entity.clone(),
                     data_dir,
@@ -1055,7 +1035,7 @@ impl Accounts {
             .iter()
             .filter_map(|entity| {
                 let s = entity.read(cx);
-                if !s.library {
+                if !s.auth.library {
                     return None;
                 }
                 let dir = s.host.data_dir().ok()?;
@@ -1065,7 +1045,7 @@ impl Accounts {
             .collect();
 
         let primary_host = self.host.clone();
-        let primary_prefs = (*primary.read(cx).prefs).clone();
+        let primary_prefs = (*primary.read(cx).transfers.prefs).clone();
         let import_found = (!is_secondary && choices.import_settings).then_some(found.clone());
         let set_launch = !is_secondary && choices.launch_at_login;
 
@@ -1091,393 +1071,389 @@ impl Accounts {
             .collect();
 
         // Build owner lookup data for background resolution.
-        let owners_for_bg: Vec<(PathBuf, String, bool, Arc<bd_ffi::Bridge>)> = signed_accounts
+        let owners_for_bg: Vec<(PathBuf, String, bool, Arc<dyn EngineClient>)> = signed_accounts
             .iter()
             .map(|a| (a.data_dir.clone(), a.email.clone(), a.personal, a.bridge.clone()))
             .collect();
 
-        cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
-            // Step 1: Resolve all selected SharePoint libraries via Microsoft Graph.
-            enum ResolveStep {
-                NeedsConsent { owner_email: String },
-                Resolved(Vec<(DetectedDrive, bd_ffi::library::Library, PathBuf)>),
-                Err(String),
-            }
-            let root_for_resolve = root.clone();
-            let resolved_step = cx
-                .background_spawn(async move {
-                    let mut out = Vec::new();
-                    for drive in sp_drives {
-                        let owner = drive
-                            .email
-                            .as_deref()
-                            .and_then(|e| {
-                                owners_for_bg
-                                    .iter()
-                                    .find(|(_, em, _, _)| em.eq_ignore_ascii_case(e))
-                            })
-                            .or_else(|| owners_for_bg.iter().find(|(_, _, personal, _)| !*personal))
-                            .or_else(|| owners_for_bg.first());
-                        let Some((owner_dir, owner_email, _, bridge)) = owner else {
-                            return ResolveStep::Err(
-                                t!("library.no_account", account = drive.label.clone()).into_owned(),
-                            );
-                        };
-                        let mut params = serde_json::json!({});
-                        if let Some(ref u) = drive.web_url {
-                            params["web_url"] = serde_json::json!(u);
-                        }
-                        if let Some(ref s) = drive.site_id {
-                            params["site_id"] = serde_json::json!(s);
-                        }
-                        if let Some(ref w) = drive.web_id {
-                            params["web_id"] = serde_json::json!(w);
-                        }
-                        if let Some(ref l) = drive.list_id {
-                            params["list_id"] = serde_json::json!(l);
-                        }
-                        if let Some(ref st) = drive.site_title {
-                            params["site_title"] = serde_json::json!(st);
-                        }
-                        if let Some(ref lt) = drive.library_title {
-                            params["library_title"] = serde_json::json!(lt);
-                        }
-                        match crate::state::call_detailed(bridge, "resolve_library", params) {
-                            Ok(reply) => {
-                                let drive_id = reply["driveId"].as_str().unwrap_or_default().to_owned();
-                                if drive_id.is_empty() {
-                                    return ResolveStep::Err(t!("library.not_found").into_owned());
-                                }
-                                let list_id = reply["listId"]
-                                    .as_str()
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned)
-                                    .or_else(|| drive.list_id.clone())
-                                    .unwrap_or_else(|| drive_id.clone());
-                                let title = reply["title"]
-                                    .as_str()
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| drive.label.clone());
-                                let web_url = reply["webUrl"]
-                                    .as_str()
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned)
-                                    .or_else(|| drive.web_url.clone())
-                                    .unwrap_or_default();
-                                let lib = bd_ffi::library::Library {
-                                    drive_id,
-                                    list_id,
-                                    title,
-                                    web_url,
-                                    email: owner_email.clone(),
-                                    account_profile: None,
-                                };
-                                out.push((drive, lib, owner_dir.clone()));
-                            }
-                            Err((code, _)) if code == "needs_sharepoint_consent" => {
-                                return ResolveStep::NeedsConsent {
-                                    owner_email: owner_email.clone(),
-                                };
-                            }
-                            Err((_, msg)) => {
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                // Step 1: Resolve all selected SharePoint libraries via Microsoft Graph.
+                enum ResolveStep {
+                    NeedsConsent { owner_email: String },
+                    Resolved(Vec<(DetectedDrive, bd_ffi::library::Library, PathBuf)>),
+                    Err(String),
+                }
+                let root_for_resolve = root.clone();
+                let resolved_step = cx
+                    .background_spawn(async move {
+                        let mut out = Vec::new();
+                        for drive in sp_drives {
+                            let owner = drive
+                                .email
+                                .as_deref()
+                                .and_then(|e| owners_for_bg.iter().find(|(_, em, _, _)| em.eq_ignore_ascii_case(e)))
+                                .or_else(|| owners_for_bg.iter().find(|(_, _, personal, _)| !*personal))
+                                .or_else(|| owners_for_bg.first());
+                            let Some((owner_dir, owner_email, _, bridge)) = owner else {
                                 return ResolveStep::Err(
-                                    t!(
-                                        "library.no_access",
-                                        account = owner_email.clone(),
-                                        reason = msg
-                                    )
-                                    .into_owned(),
+                                    t!("library.no_account", account = drive.label.clone()).into_owned(),
                                 );
+                            };
+                            let mut params = serde_json::json!({});
+                            if let Some(ref u) = drive.web_url {
+                                params["web_url"] = serde_json::json!(u);
                             }
-                        }
-                    }
-                    let _ = root_for_resolve;
-                    ResolveStep::Resolved(out)
-                })
-                .await;
-
-            // Step 2: On UI thread, handle incremental SharePoint consent or create library profiles.
-            struct MigrationTarget {
-                entity: Entity<AppState>,
-                data_dir: PathBuf,
-                bridge: Arc<bd_ffi::Bridge>,
-                host: Arc<dyn Host>,
-                drive: DetectedDrive,
-            }
-            let targets_res: Result<Vec<MigrationTarget>, Option<String>> = this
-                .update(cx, |this, cx| {
-                    let resolved_libs = match resolved_step {
-                        ResolveStep::NeedsConsent { owner_email } => {
-                            this.migration.running = false;
-                            this.migration.phase_status = None;
-                            this.shown().update(cx, |s, cx| {
-                                s.busy = false;
-                                let msg = t!("library.needs_consent", account = owner_email.clone()).into_owned();
-                                s.report(Ok(msg), cx);
-                            });
-                            if let Some(owner_entity) = this.list.iter().find(|e| {
-                                let s = e.read(cx);
-                                !s.library
-                                    && s.account
-                                        .as_ref()
-                                        .is_some_and(|a| a.email.eq_ignore_ascii_case(&owner_email))
-                            }) {
-                                owner_entity.update(cx, |s, cx| {
-                                    s.sign_in_with_hint(
-                                        Some(bd_ffi::SHAREPOINT_SCOPES),
-                                        Some(&owner_email),
-                                        cx,
+                            if let Some(ref s) = drive.site_id {
+                                params["site_id"] = serde_json::json!(s);
+                            }
+                            if let Some(ref w) = drive.web_id {
+                                params["web_id"] = serde_json::json!(w);
+                            }
+                            if let Some(ref l) = drive.list_id {
+                                params["list_id"] = serde_json::json!(l);
+                            }
+                            if let Some(ref st) = drive.site_title {
+                                params["site_title"] = serde_json::json!(st);
+                            }
+                            if let Some(ref lt) = drive.library_title {
+                                params["library_title"] = serde_json::json!(lt);
+                            }
+                            match crate::state::call_detailed(bridge.as_ref(), "resolve_library", params) {
+                                Ok(reply) => {
+                                    let drive_id = reply["driveId"].as_str().unwrap_or_default().to_owned();
+                                    if drive_id.is_empty() {
+                                        return ResolveStep::Err(t!("library.not_found").into_owned());
+                                    }
+                                    let list_id = reply["listId"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                        .or_else(|| drive.list_id.clone())
+                                        .unwrap_or_else(|| drive_id.clone());
+                                    let title = reply["title"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| drive.label.clone());
+                                    let web_url = reply["webUrl"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                        .or_else(|| drive.web_url.clone())
+                                        .unwrap_or_default();
+                                    let lib = bd_ffi::library::Library {
+                                        drive_id,
+                                        list_id,
+                                        title,
+                                        web_url,
+                                        email: owner_email.clone(),
+                                        account_profile: None,
+                                    };
+                                    out.push((drive, lib, owner_dir.clone()));
+                                }
+                                Err((code, _)) if code == "needs_sharepoint_consent" => {
+                                    return ResolveStep::NeedsConsent {
+                                        owner_email: owner_email.clone(),
+                                    };
+                                }
+                                Err((_, msg)) => {
+                                    return ResolveStep::Err(
+                                        t!("library.no_access", account = owner_email.clone(), reason = msg)
+                                            .into_owned(),
                                     );
-                                });
+                                }
                             }
-                            cx.notify();
-                            return Err(None);
                         }
-                        ResolveStep::Err(msg) => {
-                            this.migration.running = false;
-                            this.migration.phase_status = None;
-                            this.shown().update(cx, |s, cx| {
-                                s.busy = false;
-                                s.report(Err(msg.clone()), cx);
-                            });
-                            cx.notify();
-                            return Err(Some(msg));
-                        }
-                        ResolveStep::Resolved(v) => v,
-                    };
+                        let _ = root_for_resolve;
+                        ResolveStep::Resolved(out)
+                    })
+                    .await;
 
-                    let mut targets: Vec<MigrationTarget> = Vec::new();
-                    // Match Personal/Business drives to their signed-in accounts.
-                    for drive in &od_drives {
-                        let matched = drive
-                            .email
-                            .as_deref()
-                            .and_then(|e| signed_accounts.iter().find(|a| a.email.eq_ignore_ascii_case(e)))
-                            .or_else(|| {
-                                let want_personal = drive.kind == Some(DetectedDriveKind::Personal);
-                                signed_accounts.iter().find(|a| a.personal == want_personal)
-                            })
-                            .or_else(|| signed_accounts.first());
-                        if let Some(acc) = matched {
-                            if !targets.iter().any(|t| t.data_dir == acc.data_dir) {
-                                targets.push(MigrationTarget {
-                                    entity: acc.entity.clone(),
-                                    data_dir: acc.data_dir.clone(),
-                                    bridge: acc.bridge.clone(),
-                                    host: acc.host.clone(),
-                                    drive: drive.clone(),
-                                });
-                            }
-                        }
-                    }
-
-                    // Create or reuse SharePoint library profiles (sharing owning account's token.json).
-                    for (drive, lib, owner_dir) in resolved_libs {
-                        let existing_dir = bd_ffi::library::find(&root, &lib.list_id);
-                        if let Some(dir) = existing_dir {
-                            if let Some((_, entity, bridge, host)) =
-                                existing_libraries.iter().find(|(d, _, _, _)| d == &dir)
-                            {
-                                targets.push(MigrationTarget {
-                                    entity: entity.clone(),
-                                    data_dir: dir,
-                                    bridge: bridge.clone(),
-                                    host: host.clone(),
-                                    drive,
-                                });
-                                continue;
-                            }
-                        }
-                        let dir = match bd_ffi::library::create(&root, &owner_dir, &lib) {
-                            Ok(d) => d,
-                            Err(e) => {
+                // Step 2: On UI thread, handle incremental SharePoint consent or create library profiles.
+                struct MigrationTarget {
+                    entity: Entity<AppState>,
+                    data_dir: PathBuf,
+                    bridge: Arc<dyn EngineClient>,
+                    host: Arc<dyn Host>,
+                    drive: DetectedDrive,
+                }
+                let targets_res: Result<Vec<MigrationTarget>, Option<String>> = this
+                    .update(cx, |this, cx| {
+                        let resolved_libs = match resolved_step {
+                            ResolveStep::NeedsConsent { owner_email } => {
                                 this.migration.running = false;
                                 this.migration.phase_status = None;
                                 this.shown().update(cx, |s, cx| {
                                     s.busy = false;
-                                    s.report(Err(e.clone()), cx);
+                                    let msg = t!("library.needs_consent", account = owner_email.clone()).into_owned();
+                                    s.report(Ok(msg), cx);
+                                });
+                                if let Some(owner_entity) = this.list.iter().find(|e| {
+                                    let s = e.read(cx);
+                                    !s.auth.library
+                                        && s.auth
+                                            .account
+                                            .as_ref()
+                                            .is_some_and(|a| a.email.eq_ignore_ascii_case(&owner_email))
+                                }) {
+                                    owner_entity.update(cx, |s, cx| {
+                                        s.sign_in_with_hint(Some(bd_ffi::SHAREPOINT_SCOPES), Some(&owner_email), cx);
+                                    });
+                                }
+                                cx.notify();
+                                return Err(None);
+                            }
+                            ResolveStep::Err(msg) => {
+                                this.migration.running = false;
+                                this.migration.phase_status = None;
+                                this.shown().update(cx, |s, cx| {
+                                    s.busy = false;
+                                    s.report(Err(msg.clone()), cx);
                                 });
                                 cx.notify();
-                                return Err(Some(e));
+                                return Err(Some(msg));
                             }
+                            ResolveStep::Resolved(v) => v,
                         };
-                        let Some(lib_host) = this.host.for_account(&dir) else {
-                            let _ = bd_ffi::profiles::remove(&dir);
-                            let err = t!("error.not_on_this_system").into_owned();
-                            this.migration.running = false;
-                            this.migration.phase_status = None;
-                            this.shown().update(cx, |s, cx| {
-                                s.busy = false;
-                                s.report(Err(err.clone()), cx);
-                            });
+
+                        let mut targets: Vec<MigrationTarget> = Vec::new();
+                        // Match Personal/Business drives to their signed-in accounts.
+                        for drive in &od_drives {
+                            let matched = drive
+                                .email
+                                .as_deref()
+                                .and_then(|e| signed_accounts.iter().find(|a| a.email.eq_ignore_ascii_case(e)))
+                                .or_else(|| {
+                                    let want_personal = drive.kind == Some(DetectedDriveKind::Personal);
+                                    signed_accounts.iter().find(|a| a.personal == want_personal)
+                                })
+                                .or_else(|| signed_accounts.first());
+                            if let Some(acc) = matched {
+                                if !targets.iter().any(|t| t.data_dir == acc.data_dir) {
+                                    targets.push(MigrationTarget {
+                                        entity: acc.entity.clone(),
+                                        data_dir: acc.data_dir.clone(),
+                                        bridge: acc.bridge.clone(),
+                                        host: acc.host.clone(),
+                                        drive: drive.clone(),
+                                    });
+                                }
+                            }
+                        }
+
+                        // Create or reuse SharePoint library profiles (sharing owning account's token.json).
+                        for (drive, lib, owner_dir) in resolved_libs {
+                            let existing_dir = bd_ffi::library::find(&root, &lib.list_id);
+                            if let Some(dir) = existing_dir {
+                                if let Some((_, entity, bridge, host)) =
+                                    existing_libraries.iter().find(|(d, _, _, _)| d == &dir)
+                                {
+                                    targets.push(MigrationTarget {
+                                        entity: entity.clone(),
+                                        data_dir: dir,
+                                        bridge: bridge.clone(),
+                                        host: host.clone(),
+                                        drive,
+                                    });
+                                    continue;
+                                }
+                            }
+                            let dir = match bd_ffi::library::create(&root, &owner_dir, &lib) {
+                                Ok(d) => d,
+                                Err(e) => {
+                                    this.migration.running = false;
+                                    this.migration.phase_status = None;
+                                    this.shown().update(cx, |s, cx| {
+                                        s.busy = false;
+                                        s.report(Err(e.clone()), cx);
+                                    });
+                                    cx.notify();
+                                    return Err(Some(e));
+                                }
+                            };
+                            let Some(lib_host) = this.host.for_account(&dir) else {
+                                let _ = bd_ffi::profiles::remove(&dir);
+                                let err = t!("error.not_on_this_system").into_owned();
+                                this.migration.running = false;
+                                this.migration.phase_status = None;
+                                this.shown().update(cx, |s, cx| {
+                                    s.busy = false;
+                                    s.report(Err(err.clone()), cx);
+                                });
+                                cx.notify();
+                                return Err(Some(err));
+                            };
+                            let _ = lib_host.set_folder_name(&lib.title);
+                            let shared = this.global.shared_snapshot();
+                            let entity = cx.new(|cx| AppState::new(lib_host.clone(), shared, cx));
+                            this.global
+                                .register_account(entity.entity_id(), entity.read(cx).auth.data_path.as_ref());
+                            this._watchers.push(Self::watch_account(&entity, cx));
+                            this.list.push(entity.clone());
+                            if let Some(bridge) = entity.read(cx).bridge() {
+                                targets.push(MigrationTarget {
+                                    entity,
+                                    data_dir: dir,
+                                    bridge,
+                                    host: lib_host,
+                                    drive,
+                                });
+                            }
+                        }
+                        this.migration.phase_status = Some(t!("wizard.batch_indexing").into_owned());
+                        this.shown().update(cx, |s, cx| {
+                            s.status = Status::info(t!("wizard.batch_indexing"));
                             cx.notify();
-                            return Err(Some(err));
-                        };
-                        let _ = lib_host.set_folder_name(&lib.title);
-                        let shared = this.global.shared_snapshot();
-                        let entity = cx.new(|cx| AppState::new(lib_host.clone(), shared, cx));
-                        this.global
-                            .register_account(entity.entity_id(), entity.read(cx).data_path.as_ref());
-                        this._watchers.push(Self::watch_account(&entity, cx));
-                        this.list.push(entity.clone());
-                        if let Some(bridge) = entity.read(cx).bridge() {
-                            targets.push(MigrationTarget {
-                                entity,
-                                data_dir: dir,
-                                bridge,
-                                host: lib_host,
-                                drive,
-                            });
-                        }
-                    }
-                    this.migration.phase_status = Some(t!("wizard.batch_indexing").into_owned());
-                    this.shown().update(cx, |s, cx| {
-                        s.status = Status::info(t!("wizard.batch_indexing"));
+                        });
                         cx.notify();
-                    });
-                    cx.notify();
-                    Ok(targets)
-                })
-                .unwrap_or(Err(None));
+                        Ok(targets)
+                    })
+                    .unwrap_or(Err(None));
 
-            let Ok(targets) = targets_res else {
-                return;
-            };
+                let Ok(targets) = targets_res else {
+                    return;
+                };
 
-            // Step 3 (Phase 2, 3, 4 on background thread):
-            // - Phase 2: Sequential Graph delta enumeration into SQLite while OneDrive stays active.
-            // - Phase 3: Stop OneDrive ONCE (only after all Phase 2 indexing finishes, and only if permitted).
-            // - Phase 4: In-place batch takeover per selected root (Windows/Linux) or parallel mount (macOS).
-            let bg_targets: Vec<_> = targets
-                .iter()
-                .map(|t| (t.data_dir.clone(), t.bridge.clone(), t.host.clone(), t.drive.clone()))
-                .collect();
-            let primary_bridge = primary.read_with(cx, |s, _| s.bridge());
+                // Step 3 (Phase 2, 3, 4 on background thread):
+                // - Phase 2: Sequential Graph delta enumeration into SQLite while OneDrive stays active.
+                // - Phase 3: Stop OneDrive ONCE (only after all Phase 2 indexing finishes, and only if permitted).
+                // - Phase 4: In-place batch takeover per selected root (Windows/Linux) or parallel mount (macOS).
+                let bg_targets: Vec<_> = targets
+                    .iter()
+                    .map(|t| (t.data_dir.clone(), t.bridge.clone(), t.host.clone(), t.drive.clone()))
+                    .collect();
+                let primary_bridge = primary.read_with(cx, |s, _| s.bridge());
 
-            let batch_result = cx
-                .background_spawn(async move {
-                    // Apply primary-only imported settings and launch_at_login.
-                    if let (Some(found), Some(bridge)) = (&import_found, &primary_bridge) {
-                        let mut prefs = primary_prefs;
-                        if found.download_limit_kbps > 0 {
-                            prefs.download_limit_kbps = found.download_limit_kbps;
+                let batch_result = cx
+                    .background_spawn(async move {
+                        // Apply primary-only imported settings and launch_at_login.
+                        if let (Some(found), Some(bridge)) = (&import_found, &primary_bridge) {
+                            let mut prefs = primary_prefs;
+                            if found.download_limit_kbps > 0 {
+                                prefs.download_limit_kbps = found.download_limit_kbps;
+                            }
+                            if found.upload_limit_kbps > 0 {
+                                prefs.upload_limit_kbps = found.upload_limit_kbps;
+                            }
+                            for pattern in found.exclude.iter().filter_map(|p| bd_ffi::prefs::normalize_pattern(p)) {
+                                if !prefs.exclude.contains(&pattern) {
+                                    prefs.exclude.push(pattern);
+                                }
+                            }
+                            let _ =
+                                crate::state::call(bridge.as_ref(), "set_prefs", serde_json::json!({ "prefs": prefs }));
                         }
-                        if found.upload_limit_kbps > 0 {
-                            prefs.upload_limit_kbps = found.upload_limit_kbps;
+                        let launch = if set_launch {
+                            primary_host.set_launch_at_login(true).unwrap_or(false)
+                        } else {
+                            primary_host.launch_at_login()
+                        };
+
+                        // Phase 2: Sequential delta enumeration across all selected drives while OneDrive stays active.
+                        for (_, bridge, _, _) in &bg_targets {
+                            crate::state::call(bridge.as_ref(), "refresh", serde_json::json!({}))?;
                         }
-                        for pattern in found.exclude.iter().filter_map(|p| bd_ffi::prefs::normalize_pattern(p)) {
-                            if !prefs.exclude.contains(&pattern) {
-                                prefs.exclude.push(pattern);
+
+                        // Phase 3: Stop OneDrive ONCE if permitted.
+                        let mut stopped_onedrive = false;
+                        if allow_stop_onedrive {
+                            if do_in_place {
+                                primary_host.stop_onedrive()?;
+                                stopped_onedrive = true;
+                            } else if primary_host.stop_onedrive().is_ok() {
+                                stopped_onedrive = true;
                             }
                         }
-                        let _ = crate::state::call(bridge, "set_prefs", serde_json::json!({ "prefs": prefs }));
-                    }
-                    let launch = if set_launch {
-                        primary_host.set_launch_at_login(true).unwrap_or(false)
-                    } else {
-                        primary_host.launch_at_login()
-                    };
 
-                    // Phase 2: Sequential delta enumeration across all selected drives while OneDrive stays active.
-                    for (_, bridge, _, _) in &bg_targets {
-                        crate::state::call(bridge, "refresh", serde_json::json!({}))?;
-                    }
-
-                    // Phase 3: Stop OneDrive ONCE if permitted.
-                    let mut stopped_onedrive = false;
-                    if allow_stop_onedrive {
-                        if do_in_place {
-                            primary_host.stop_onedrive()?;
-                            stopped_onedrive = true;
-                        } else if primary_host.stop_onedrive().is_ok() {
-                            stopped_onedrive = true;
+                        // Phase 4: Take over every eligible selected root in-place, or mount side-by-side / macOS parallel.
+                        let mut summaries: Vec<TakeoverSummary> = Vec::new();
+                        for (data_dir, _, host, drive) in &bg_targets {
+                            if do_in_place
+                                && stopped_onedrive
+                                && drive.can_take_over_in_place
+                                && host.supports_in_place_takeover()
+                            {
+                                let summary =
+                                    host.take_over_onedrive_folder_without_stopping(&drive.folder, data_dir)?;
+                                summaries.push(summary);
+                            } else if choices.folder {
+                                host.set_folder(true)?;
+                            }
                         }
-                    }
-
-                    // Phase 4: Take over every eligible selected root in-place, or mount side-by-side / macOS parallel.
-                    let mut summaries: Vec<TakeoverSummary> = Vec::new();
-                    for (data_dir, _, host, drive) in &bg_targets {
-                        if do_in_place && stopped_onedrive && drive.can_take_over_in_place && host.supports_in_place_takeover() {
-                            let summary =
-                                host.take_over_onedrive_folder_without_stopping(&drive.folder, data_dir)?;
-                            summaries.push(summary);
-                        } else if choices.folder {
-                            host.set_folder(true)?;
+                        if !is_secondary {
+                            primary_host.take_sync_links();
                         }
-                    }
-                    if !is_secondary {
-                        primary_host.take_sync_links();
-                    }
 
-                    let onedrive = primary_host.find_onedrive();
-                    let onedrive_stopped = primary_host.onedrive_stopped();
-                    Ok::<_, String>((launch, onedrive, onedrive_stopped, summaries))
-                })
-                .await;
+                        let onedrive = primary_host.find_onedrive();
+                        let onedrive_stopped = primary_host.onedrive_stopped();
+                        Ok::<_, String>((launch, onedrive, onedrive_stopped, summaries))
+                    })
+                    .await;
 
-            // Step 4: Update UI state across all accounts.
-            let _ = this.update(cx, |this, cx| {
-                this.migration.running = false;
-                this.migration.phase_status = None;
-                match batch_result {
-                    Ok((launch, onedrive, onedrive_stopped, summaries)) => {
-                        let total_migrated = targets.len();
-                        let total_kept_bytes: u64 = summaries.iter().map(|s| s.hydrated_kept_bytes).sum();
-                        let total_pins: usize = summaries.iter().map(|s| s.pins_restored).sum();
-                        let notice_msg = if !summaries.is_empty() {
-                            t!(
-                                "wizard.batch_takeover_done",
-                                count = summaries.len(),
-                                size = crate::state::human_size(total_kept_bytes),
-                                pins = total_pins
-                            )
-                            .into_owned()
-                        } else {
-                            t!("wizard.batch_done", count = total_migrated).into_owned()
-                        };
-                        for target in &targets {
-                            target.entity.update(cx, |s, cx| {
+                // Step 4: Update UI state across all accounts.
+                let _ = this.update(cx, |this, cx| {
+                    this.migration.running = false;
+                    this.migration.phase_status = None;
+                    match batch_result {
+                        Ok((launch, onedrive, onedrive_stopped, summaries)) => {
+                            let total_migrated = targets.len();
+                            let total_kept_bytes: u64 = summaries.iter().map(|s| s.hydrated_kept_bytes).sum();
+                            let total_pins: usize = summaries.iter().map(|s| s.pins_restored).sum();
+                            let notice_msg = if !summaries.is_empty() {
+                                t!(
+                                    "wizard.batch_takeover_done",
+                                    count = summaries.len(),
+                                    size = crate::state::human_size(total_kept_bytes),
+                                    pins = total_pins
+                                )
+                                .into_owned()
+                            } else {
+                                t!("wizard.batch_done", count = total_migrated).into_owned()
+                            };
+                            for target in &targets {
+                                target.entity.update(cx, |s, cx| {
+                                    s.busy = false;
+                                    s.settings.onboarded = true;
+                                    s.settings.save();
+                                    s.sync.folder_enabled = s.host.folder_enabled().or(s.sync.folder_enabled);
+                                    s.sync.folder_name = s.host.folder_name().map(Into::into);
+                                    s.migration.takeover_active = s.host.takeover_active();
+                                    s.migration.onedrive_stopped = onedrive_stopped;
+                                    s.migration.onedrive = onedrive.clone();
+                                    s.status = Status::info(notice_msg.clone());
+                                    cx.notify();
+                                });
+                            }
+                            this.first().update(cx, |s, cx| {
+                                s.busy = false;
+                                s.updates.launch_at_login = launch;
+                                s.migration.takeover_active = s.host.takeover_active();
+                                s.migration.onedrive_stopped = onedrive_stopped;
+                                s.migration.onedrive = onedrive.clone();
+                                s.sync.notice = Some(Status::info(notice_msg.clone()));
+                                cx.notify();
+                            });
+                            this.shown().update(cx, |s, cx| {
                                 s.busy = false;
                                 s.settings.onboarded = true;
                                 s.settings.save();
-                                s.folder_enabled = s.host.folder_enabled().or(s.folder_enabled);
-                                s.folder_name = s.host.folder_name().map(Into::into);
-                                s.takeover_active = s.host.takeover_active();
-                                s.onedrive_stopped = onedrive_stopped;
-                                s.onedrive = onedrive.clone();
-                                s.status = Status::info(notice_msg.clone());
+                                s.sync.notice = Some(Status::info(notice_msg.clone()));
                                 cx.notify();
                             });
                         }
-                        this.first().update(cx, |s, cx| {
-                            s.busy = false;
-                            s.launch_at_login = launch;
-                            s.takeover_active = s.host.takeover_active();
-                            s.onedrive_stopped = onedrive_stopped;
-                            s.onedrive = onedrive.clone();
-                            s.notice = Some(Status::info(notice_msg.clone()));
-                            cx.notify();
-                        });
-                        this.shown().update(cx, |s, cx| {
-                            s.busy = false;
-                            s.settings.onboarded = true;
-                            s.settings.save();
-                            s.notice = Some(Status::info(notice_msg.clone()));
-                            cx.notify();
-                        });
+                        Err(e) => {
+                            this.shown().update(cx, |s, cx| {
+                                s.busy = false;
+                                s.report(Err(e.clone()), cx);
+                            });
+                        }
                     }
-                    Err(e) => {
-                        this.shown().update(cx, |s, cx| {
-                            s.busy = false;
-                            s.report(Err(e.clone()), cx);
-                        });
-                    }
-                }
-                this.sync_tray(cx);
-                cx.notify();
-            });
-        })
+                    this.sync_tray(cx);
+                    cx.notify();
+                });
+            },
+        )
         .detach();
     }
 
@@ -1502,7 +1478,7 @@ impl Accounts {
         let mut hosts_to_revert: Vec<(PathBuf, Arc<dyn Host>)> = Vec::new();
         for entity in &self.list {
             let s = entity.read(cx);
-            if s.takeover_active {
+            if s.migration.takeover_active {
                 if let Ok(dir) = s.host.data_dir() {
                     hosts_to_revert.push((dir, s.host.clone()));
                 }
@@ -1532,59 +1508,61 @@ impl Accounts {
         });
         cx.notify();
 
-        cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
-            let res = cx
-                .background_spawn(async move {
-                    // 1. Unregister & clean up every taken-over BetterDrive root without relaunching OneDrive yet.
-                    for (_, host) in &hosts_to_revert {
-                        host.revert_takeover_root_only()?;
-                    }
-                    // 2. Clear the shared multi-root takeover journal.
-                    crate::takeover_journal::clear_journal(&root);
-                    // 3. Restore OneDrive SyncEngines, NavPane, autostart, and relaunch OneDrive ONCE.
-                    if primary_host.onedrive_stopped() {
-                        primary_host.restore_onedrive()?;
-                    }
-                    let onedrive = primary_host.find_onedrive();
-                    let stopped = primary_host.onedrive_stopped();
-                    let migrated = primary_host.migrated_folders();
-                    Ok::<_, String>((onedrive, stopped, migrated))
-                })
-                .await;
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                let res = cx
+                    .background_spawn(async move {
+                        // 1. Unregister & clean up every taken-over BetterDrive root without relaunching OneDrive yet.
+                        for (_, host) in &hosts_to_revert {
+                            host.revert_takeover_root_only()?;
+                        }
+                        // 2. Clear the shared multi-root takeover journal.
+                        crate::takeover_journal::clear_journal(&root);
+                        // 3. Restore OneDrive SyncEngines, NavPane, autostart, and relaunch OneDrive ONCE.
+                        if primary_host.onedrive_stopped() {
+                            primary_host.restore_onedrive()?;
+                        }
+                        let onedrive = primary_host.find_onedrive();
+                        let stopped = primary_host.onedrive_stopped();
+                        let migrated = primary_host.migrated_folders();
+                        Ok::<_, String>((onedrive, stopped, migrated))
+                    })
+                    .await;
 
-            let _ = this.update(cx, |this, cx| {
-                this.migration.running = false;
-                match res {
-                    Ok((onedrive, stopped, migrated)) => {
-                        let msg = t!("status.onedrive_restored").into_owned();
-                        for entity in &this.list {
-                            entity.update(cx, |s, cx| {
-                                s.busy = false;
-                                s.onedrive = onedrive.clone();
-                                s.onedrive_stopped = stopped;
-                                s.takeover_active = s.host.takeover_active();
-                                s.folder_enabled = s.host.folder_enabled().or(s.folder_enabled);
-                                s.migrated_folders = migrated.clone();
-                                s.status = Status::info(msg.clone());
+                let _ = this.update(cx, |this, cx| {
+                    this.migration.running = false;
+                    match res {
+                        Ok((onedrive, stopped, migrated)) => {
+                            let msg = t!("status.onedrive_restored").into_owned();
+                            for entity in &this.list {
+                                entity.update(cx, |s, cx| {
+                                    s.busy = false;
+                                    s.migration.onedrive = onedrive.clone();
+                                    s.migration.onedrive_stopped = stopped;
+                                    s.migration.takeover_active = s.host.takeover_active();
+                                    s.sync.folder_enabled = s.host.folder_enabled().or(s.sync.folder_enabled);
+                                    s.migration.migrated_folders = migrated.clone();
+                                    s.status = Status::info(msg.clone());
+                                    cx.notify();
+                                });
+                            }
+                            this.first().update(cx, |s, cx| {
+                                s.sync.notice = Some(Status::info(msg.clone()));
                                 cx.notify();
                             });
                         }
-                        this.first().update(cx, |s, cx| {
-                            s.notice = Some(Status::info(msg.clone()));
-                            cx.notify();
-                        });
+                        Err(e) => {
+                            this.first().update(cx, |s, cx| {
+                                s.busy = false;
+                                s.report(Err(e.clone()), cx);
+                            });
+                        }
                     }
-                    Err(e) => {
-                        this.first().update(cx, |s, cx| {
-                            s.busy = false;
-                            s.report(Err(e.clone()), cx);
-                        });
-                    }
-                }
-                this.sync_tray(cx);
-                cx.notify();
-            });
-        })
+                    this.sync_tray(cx);
+                    cx.notify();
+                });
+            },
+        )
         .detach();
     }
 
@@ -1637,16 +1615,17 @@ impl Accounts {
             .list
             .iter()
             .enumerate()
-            .filter(|(_, state)| state.read(cx).signed_in)
+            .filter(|(_, state)| state.read(cx).auth.signed_in)
             .filter_map(|(idx, state)| {
                 let dir = dir_of(state, cx)?;
                 let account = state.read(cx);
                 let email = account
+                    .auth
                     .account
                     .as_ref()
                     .map(|a| a.email.to_lowercase())
                     .unwrap_or_default();
-                let personal = account.account.as_ref().is_some_and(|a| a.personal);
+                let personal = account.auth.account.as_ref().is_some_and(|a| a.personal);
                 Some((idx, dir, email, personal, account.bridge()?))
             })
             .filter(|(_, dir, ..)| library::load(dir).is_none())
@@ -1730,7 +1709,7 @@ impl Accounts {
                 let found = cx
                     .background_spawn(async move {
                         crate::state::call_detailed(
-                            &bridge,
+                            bridge.as_ref(),
                             "library_drive",
                             serde_json::json!({ "link": address }),
                         )
@@ -1761,7 +1740,12 @@ impl Accounts {
                     }
                     let sp_consent_scope = found.as_ref().ok().and_then(|reply| {
                         (reply["needsSharepointRestConsent"].as_bool() == Some(true))
-                            .then(|| reply["sharepointScope"].as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                            .then(|| {
+                                reply["sharepointScope"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            })
                             .flatten()
                     });
                     let drive = found.map_err(|(_, msg)| msg).and_then(|reply| {
@@ -1812,7 +1796,7 @@ impl Accounts {
                             let shared = this.global.shared_snapshot();
                             let entity = cx.new(|cx| AppState::new(host, shared, cx));
                             this.global
-                                .register_account(entity.entity_id(), entity.read(cx).data_path.as_ref());
+                                .register_account(entity.entity_id(), entity.read(cx).auth.data_path.as_ref());
                             this._watchers.push(Self::watch_account(&entity, cx));
                             this.list.push(entity.clone());
                             this.current = this.list.len() - 1;
@@ -1841,7 +1825,7 @@ impl Accounts {
     /// without requiring a separate Entra app registration. Falls back silently if dismissed.
     fn request_sharepoint_rest_consent(
         &self,
-        owner_bridge: Arc<bd_ffi::Bridge>,
+        owner_bridge: Arc<dyn EngineClient>,
         library_entity: Entity<AppState>,
         scope: String,
         login_hint: String,
@@ -1859,7 +1843,7 @@ impl Accounts {
             let begin = cx
                 .background_spawn(async move {
                     crate::state::call(
-                        &begin_bridge,
+                        begin_bridge.as_ref(),
                         "consent_scope_begin",
                         serde_json::json!({
                             "client_id": client_id,
@@ -1882,7 +1866,7 @@ impl Accounts {
             });
             let finish = cx
                 .background_spawn(async move {
-                    crate::state::call(&owner_bridge, "consent_scope_finish", serde_json::json!({}))
+                    crate::state::call(owner_bridge.as_ref(), "consent_scope_finish", serde_json::json!({}))
                 })
                 .await;
             if finish.is_ok() {
@@ -1909,7 +1893,7 @@ impl Accounts {
             drop(self._watchers.remove(index));
         }
         let dir = state.read(cx).host.data_dir().ok();
-        let was_enabled = state.read(cx).folder_enabled == Some(true);
+        let was_enabled = state.read(cx).sync.folder_enabled == Some(true);
         let host = state.read(cx).host.clone();
         state.update(cx, |s, cx| s.cancel_sign_in(cx));
         if was_enabled {
@@ -2605,14 +2589,16 @@ mod tests {
 
     #[test]
     fn regression_app_state_new_does_not_reintroduce_per_account_global_polling() {
-        let state_src = include_str!("state.rs");
-        let new_start = state_src
-            .find("pub(crate) fn new(")
-            .expect("AppState::new must exist");
+        let state_src = include_str!("state/mod.rs");
+        let new_start = state_src.find("pub(crate) fn new(").expect("AppState::new must exist");
         let new_end = state_src[new_start..]
-            .find("pub fn demo(")
-            .expect("AppState::demo must follow AppState::new");
-        let new_body = &state_src[new_start..new_start + new_end];
+            .find("pub fn file_manager(")
+            .expect("AppState::file_manager must follow AppState::new");
+        let new_body = format!(
+            "{}\n{}",
+            &state_src[new_start..new_start + new_end],
+            include_str!("state/polling.rs")
+        );
 
         assert!(
             !new_body.contains("bd_activity::snapshot("),

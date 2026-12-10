@@ -310,10 +310,7 @@ impl OneDriveFound {
             .iter()
             .filter(|ex| kind_matches(ex))
             .collect();
-        let mut owners: Vec<&str> = candidates
-            .iter()
-            .filter_map(|ex| ex.account_email.as_deref())
-            .collect();
+        let mut owners: Vec<&str> = candidates.iter().filter_map(|ex| ex.account_email.as_deref()).collect();
         owners.sort_by_key(|o| o.to_ascii_lowercase());
         owners.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         if owners.len() <= 1 {
@@ -421,11 +418,7 @@ pub trait Host: Send + Sync + 'static {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
     /// Downloads every file of the folder. May take very long. Stops early when `cancel` becomes `true`.
-    fn download_all(
-        &self,
-        _cancel: &std::sync::atomic::AtomicBool,
-        _progress: &TaskProgress,
-    ) -> Result<u64, String> {
+    fn download_all(&self, _cancel: &std::sync::atomic::AtomicBool, _progress: &TaskProgress) -> Result<u64, String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
     }
     /// Free bytes available to the user on the disk volume where downloaded files are stored.
@@ -438,9 +431,7 @@ pub trait Host: Send + Sync + 'static {
     /// `Some((files_on_disk, bytes_on_disk))`, or `None` if unavailable.
     /// May walk the folder or cache; call off the main thread.
     fn local_disk_usage(&self) -> Option<(u64, u64)> {
-        self.folder_path()
-            .filter(|p| p.is_dir())
-            .map(|p| dir_disk_usage(&p))
+        self.folder_path().filter(|p| p.is_dir()).map(|p| dir_disk_usage(&p))
     }
 
     /// Looks for the official OneDrive app (full pre-flight discovery including
@@ -460,7 +451,10 @@ pub trait Host: Send + Sync + 'static {
     }
     /// Audits 100% locally materialized files inside granted OneDrive folders against `state.db`
     /// using `QuickXorHash`, returning `(drive_folder, unsynced_relative_paths)` pairs.
-    fn audit_onedrive_unsynced(&self, _account_data_dir: &std::path::Path) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+    fn audit_onedrive_unsynced(
+        &self,
+        _account_data_dir: &std::path::Path,
+    ) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
         Ok(Vec::new())
     }
     /// Copies confirmed unsynced files from `source_root` into this account's BetterDrive folder

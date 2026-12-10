@@ -672,8 +672,7 @@ mod win {
 
         // 2. Read-only lock preflight check BEFORE unregistering OneDrive's sync root so
         //    open Office documents or locked placeholders abort cleanly without stranding OneDrive.
-        check_preflight_locks(&report.pre_audit, opts, || probe_locked_in_plan(root, &plan))
-            .map_err(Error::System)?;
+        check_preflight_locks(&report.pre_audit, opts, || probe_locked_in_plan(root, &plan)).map_err(Error::System)?;
 
         // 3. Unregister the existing foreign sync root (if still registered).
         if let Some((existing_id, raw)) = existing_foreign {
@@ -1182,10 +1181,7 @@ mod tests {
             &root,
             true,
             false,
-            vec![
-                ("draft.docx", partial_dirty.clone()),
-                ("cloud.pdf", stub.clone()),
-            ],
+            vec![("draft.docx", partial_dirty.clone()), ("cloud.pdf", stub.clone())],
         );
         tree.add_file(
             &partial_dirty,
