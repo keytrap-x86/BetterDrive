@@ -57,7 +57,7 @@ pub enum BdOneDriveAction {
 }
 
 /// Progress callback invoked by Swift during `free_space` and `download_all`.
-pub type BdProgressCallback = unsafe extern "C" fn(
+pub type BdHostProgressCallback = unsafe extern "C" fn(
     ctx: *mut c_void,
     files: u64,
     bytes: u64,
@@ -125,7 +125,7 @@ pub struct BdHostVTable {
     pub available_disk_space: unsafe extern "C" fn() -> u64,
     pub free_space: unsafe extern "C" fn(
         domain_id: *const c_char,
-        progress_fn: BdProgressCallback,
+        progress_fn: BdHostProgressCallback,
         progress_ctx: *mut c_void,
         bytes_out: *mut u64,
     ) -> *mut c_char,
@@ -135,7 +135,7 @@ pub struct BdHostVTable {
         domain_id: *const c_char,
         cancel_fn: BdCancelCallback,
         cancel_ctx: *mut c_void,
-        progress_fn: BdProgressCallback,
+        progress_fn: BdHostProgressCallback,
         progress_ctx: *mut c_void,
         bytes_out: *mut u64,
     ) -> *mut c_char,

@@ -50,7 +50,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     private struct DomainEntry {
         var domain: NSFileProviderDomain?
         /// Folder state reported to Rust (`BdFolderState`).
-        var state: BdFolderState = cEnum(BdFolderState_Unknown)
+        var state: Int32 = cEnum(BdFolderState_Unknown)
         var cachedPath: String?
         /// Incremented whenever `setFolder` runs so stale XPC callbacks cannot overwrite it.
         var generation: UInt64 = 0
@@ -253,13 +253,13 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// Last known state for `domainID`; refreshes from macOS asynchronously without flooding XPC.
-    func currentFolderState(domainID: String) -> BdFolderState {
+    func currentFolderState(domainID: String) -> Int32 {
         lock.lock()
-        let state: BdFolderState
+        let state: Int32
         if let entry = domains[domainID] {
             state = entry.state
         } else {
-            let initial: BdFolderState = knownDomainsLoaded ? cEnum(BdFolderState_Disabled) : cEnum(BdFolderState_Unknown)
+            let initial: Int32 = knownDomainsLoaded ? cEnum(BdFolderState_Disabled) : cEnum(BdFolderState_Unknown)
             domains[domainID] = DomainEntry(state: initial)
             state = initial
         }
@@ -1634,7 +1634,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     // MARK: Launch at login
 
     /// Queries or updates `SMAppService.mainApp` according to `BdLoginItemAction`.
-    func loginItem(_ action: BdLoginItemAction) -> BdLoginItemStatus {
+    func loginItem(_ action: Int32) -> Int32 {
         switch action {
         case cEnum(BdLoginItemAction_Enable):
             do {

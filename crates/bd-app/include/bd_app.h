@@ -88,12 +88,12 @@ typedef int32_t BdOneDriveAction;
 typedef int32_t (*BdBookmarkCallback)(void *ctx, const char *root_path);
 
 // Progress callback invoked by Swift during `free_space` and `download_all`.
-typedef void (*BdProgressCallback)(void *ctx,
-                                   uint64_t files,
-                                   uint64_t bytes,
-                                   uint64_t total_files,
-                                   uint64_t total_bytes,
-                                   const char *name);
+typedef void (*BdHostProgressCallback)(void *ctx,
+                                       uint64_t files,
+                                       uint64_t bytes,
+                                       uint64_t total_files,
+                                       uint64_t total_bytes,
+                                       const char *name);
 
 // Cancellation predicate invoked by Swift during `download_all` (non-zero = cancel).
 typedef int32_t (*BdCancelCallback)(void *ctx);
@@ -141,14 +141,14 @@ typedef struct {
   bool (*disk_usage)(const char *domain_id, uint64_t *files, uint64_t *bytes);
   uint64_t (*available_disk_space)(void);
   char *(*free_space)(const char *domain_id,
-                      BdProgressCallback progress_fn,
+                      BdHostProgressCallback progress_fn,
                       void *progress_ctx,
                       uint64_t *bytes_out);
   char *(*free_file)(const char *domain_id, const char *rel_path, uint64_t *bytes_out);
   char *(*download_all)(const char *domain_id,
                         BdCancelCallback cancel_fn,
                         void *cancel_ctx,
-                        BdProgressCallback progress_fn,
+                        BdHostProgressCallback progress_fn,
                         void *progress_ctx,
                         uint64_t *bytes_out);
 } BdHostVTable;
