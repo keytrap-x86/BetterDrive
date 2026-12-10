@@ -1830,7 +1830,7 @@ async fn serve(
                             bd_cloudfiles::takeover::restore_pin_states(&pin_folder, &pending_for_restore)
                         })
                         .await
-                        .unwrap_or_else(|_| (0, pending_pins));
+                        .unwrap_or((0, pending_pins));
                         let mut pruned = 0usize;
                         if !remaining.is_empty()
                             && is_full_refresh
