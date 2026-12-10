@@ -3,6 +3,17 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.4.0]
+
+Milestone release consolidating the real-time sync engine, enterprise & multi-platform parity, architecture overhaul, and stability fixes introduced across `0.3.34`–`0.3.36`:
+
+### Highlights
+- **Real-time sync & offline resilience**: Microsoft Graph Socket.IO push notifications with adaptive fallback polling, durable SQLite offline outbox with causal replay, unified conflict-copy handling, and concurrent SQLite WAL readers with cancellable transfers.
+- **Cross-drive & enterprise readiness**: Unified cross-drive shared folders & shortcuts, incremental SharePoint change-log permission sync, native OS enterprise MDM policies (macOS, Windows, Linux), and sovereign cloud presets (GCC High, DoD, 21Vianet China).
+- **Platform parity & migration**: Full Windows OneDrive takeover/migration suite, macOS `odopen://` + Office AutoSave integration, and Linux desktop file-manager extensions, selective eviction, and relative-path exclusions.
+- **Reliability fixes**: macOS Unicode NFC normalization and safe `filenameCollision` handling for accented folders (`Vidéos`, `Pièces jointes`), plus Windows transient HTTP 423 lock handling, `SCHEMA_V16` self-healing migration, and accurate Cloud Files error codes.
+- **Architecture & CI**: Shared `bd-adapter-core`, `cbindgen` C headers with `BdHostVTable` + FFI panic guards, shared `bd-sync` reconciliation planner, domain-split `bd-app`, and workspace `rustfmt`/`cargo-deny` CI gates.
+
 ## [0.3.36]
 
 ### Architecture & Refactoring
