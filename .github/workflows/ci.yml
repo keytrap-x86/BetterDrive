@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [main, "windows-*", "linux-*", "mac-*", "macos-*"]
-    # A version tag also prepares the release (see the `release` job).
+    # A version tag also publishes the release (see the `release` job).
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -31,6 +31,75 @@ jobs:
         run: python3 .github/check-workspace-deps.py
       - name: Security & license audit
         run: cargo deny check advisories licenses bans sources
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-app
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        working-directory: mac
+        run: xcodegen generate
+      - name: Build app and File Provider extension (ad-hoc signed)
+        if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}
+        working-directory: mac
+        run: |
+          xcodebuild -quiet -project BetterDrive.xcodeproj -scheme BetterDrive \
+            -configuration Debug -derivedDataPath dist/ci-build \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="-" \
+            PROVISIONING_PROFILE_SPECIFIER="" CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM="" BD_APP_GROUP="0000000000.betterdrive.dev" build
+      - name: Run macOS unit tests
+        working-directory: mac
+        run: |
+          xcodebuild -project BetterDrive.xcodeproj -scheme BetterDriveTests \
+            -configuration Debug -derivedDataPath dist/ci-build \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="-" \
+            PROVISIONING_PROFILE_SPECIFIER="" CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM="" BD_APP_GROUP="0000000000.betterdrive.dev" test
+      - name: Build, sign, notarise and package macOS release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        working-directory: mac
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          DEVELOPMENT_TEAM: ${{ secrets.MACOS_DEVELOPMENT_TEAM }}
+          NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          UPDATE_PUBLIC_KEY: ${{ secrets.SPARKLE_PUBLIC_KEY }}
+          UPDATE_REPO: ${{ github.repository }}
+          PUBLISH: "0"
+        run: ./release.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: BetterDrive-macos-dmg
+          path: mac/dist/feed/BetterDrive-*-macos-universal.dmg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: BetterDrive-macos-appcast
+          path: mac/dist/feed/appcast.xml
+      - name: Clean up temporary signing credentials
+        if: always()
+        run: |
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            security delete-keychain "$RUNNER_TEMP/betterdrive-signing.keychain-db" >/dev/null 2>&1 || true
+            rm -f "$RUNNER_TEMP/betterdrive-signing.keychain-db" \
+              "$RUNNER_TEMP/notary-api-key.p8" \
+              "$RUNNER_TEMP"/betterdrive-cert-*.p12
+          fi
 
   # Windows Intel/AMD (x64) builds first so the primary Windows installer is
   # never queued behind ARM64 and is published to the draft release immediately.
@@ -135,10 +204,10 @@ jobs:
             target/release/betterdrive.exe
           if-no-files-found: ignore
 
-  # Windows on ARM runs in parallel with Windows x64 on release tags and manual dispatches
-  # (skipping regular branch pushes so daily CI stays fast and free of runner contention).
+  # Windows on ARM compiles on pull requests, release tags and manual dispatches.
+  # Release installer packaging and ARM test binary artifacts run on tags and manual dispatches.
   windows-arm64:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -153,6 +222,7 @@ jobs:
       - name: App and command-line tool
         run: cargo build --release --target aarch64-pc-windows-msvc -p bd-app -p betterdrive
       - name: Installer
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
@@ -164,6 +234,7 @@ jobs:
       # The runners are Intel/AMD: the test of the folder is built for ARM
       # here and run on a Windows on ARM computer (BD_TEST_DIR=<folder>).
       - name: Folder test for Windows on ARM
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           cargo test --release --target aarch64-pc-windows-msvc -p bd-cloudfiles --test mount --no-run
@@ -171,14 +242,17 @@ jobs:
           New-Item -ItemType Directory -Force target\arm-test | Out-Null
           Copy-Item $built.FullName target\arm-test\bd-cloudfiles-test-arm64.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: bd-cloudfiles-test-arm64
           path: target/arm-test/*.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: BetterDrive-windows-arm64-setup
           path: target/installer/*.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: BetterDrive-windows-arm64-app
           path: target/aarch64-pc-windows-msvc/release/betterdrive-app.exe
@@ -259,12 +333,11 @@ jobs:
           cargo test -p bd-app --lib
           cargo test -p bd-app --lib --features mac-host
 
-  # On a version tag: a draft release with the Windows and Linux files and
-  # the notes of that version from CHANGELOG.md. The Mac files are signed
-  # and notarised on a Mac (mac/release.sh), which then publishes the draft.
+  # On a version tag: gathers Windows, Linux and signed/notarised macOS artifacts
+  # (including Sparkle appcast.xml) and publishes the release automatically.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [quality, test, windows-x64, publish-windows-x64, windows-arm64, linux-app, macos-check]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [quality, macos, macos-check, test, windows-x64, publish-windows-x64, windows-arm64, linux-app]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -273,9 +346,9 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
-          pattern: "BetterDrive-{windows-x64-setup,windows-arm64-setup,linux-deb,linux-archive}"
+          pattern: "BetterDrive-{windows-x64-setup,windows-arm64-setup,linux-deb,linux-archive,macos-dmg,macos-appcast}"
           merge-multiple: true
-      - name: Draft release
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
@@ -300,6 +373,7 @@ jobs:
           ls -l dist
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "BetterDrive ${TAG#v}" --notes-file notes.md --draft=false --latest
           else
-            gh release create "$TAG" dist/* --draft --verify-tag --title "BetterDrive ${TAG#v}" --notes-file notes.md
+            gh release create "$TAG" dist/* --verify-tag --title "BetterDrive ${TAG#v}" --notes-file notes.md --latest
           fi

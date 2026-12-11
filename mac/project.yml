@@ -77,11 +77,9 @@ targets:
     platform: macOS
     sources:
       - Tests
-      - path: FileProvider/Enumerator.swift
+      - Shared
       - path: FileProvider/Item.swift
-      - path: Shared/BDLog.swift
-      - path: Shared/Engine.swift
-      - path: Shared/OfficeURI.swift
+      - path: FileProvider/Enumerator.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(BD_BUNDLE_ID)$(BD_ID_SUFFIX).tests
