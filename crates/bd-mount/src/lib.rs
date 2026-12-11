@@ -283,13 +283,90 @@ pub fn adopt_existing_folder(
     Ok(parent.join(raw_name))
 }
 
-/// Resets the account's folder location and name back to BetterDrive's defaults
-/// (e.g. when reverting an in-place OneDrive takeover so re-enabling BetterDrive
-/// does not collide with live OneDrive).
+fn is_generic_default_folder_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case(DEFAULT_FOLDER_NAME) {
+        return true;
+    }
+    let prefix_len = DEFAULT_FOLDER_NAME.len();
+    trimmed.len() > prefix_len + 1
+        && trimmed[..prefix_len].eq_ignore_ascii_case(DEFAULT_FOLDER_NAME)
+        && trimmed.as_bytes()[prefix_len] == b' '
+        && trimmed[prefix_len + 1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn can_use_name_under_home(
+    data_dir: &std::path::Path,
+    home: &std::path::Path,
+    former: &std::path::Path,
+    candidate: &str,
+) -> bool {
+    let wanted = home.join(candidate);
+    if paths_overlap(&wanted, former) {
+        return false;
+    }
+    let empty_folder = || std::fs::read_dir(&wanted).is_ok_and(|mut entries| entries.next().is_none());
+    if wanted.symlink_metadata().is_ok() && !empty_folder() {
+        return false;
+    }
+    !bd_ffi::profiles::all(&bd_ffi::profiles::shared_dir(data_dir))
+        .iter()
+        .any(|other| {
+            other != data_dir
+                && (folder_name(other).eq_ignore_ascii_case(candidate)
+                    || paths_overlap(&folder_path(other, home), &wanted))
+        })
+}
+
+fn push_unique_candidate(out: &mut Vec<String>, candidate: &str) {
+    if let Ok(cleaned) = clean_folder_name(candidate) {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&cleaned)) {
+            out.push(cleaned);
+        }
+    }
+}
+
+/// Resets the account's folder location back to BetterDrive's home directory
+/// while preserving a meaningful non-colliding folder name (such as a SharePoint
+/// library title or `BetterDrive - <Org>`) so re-enabling does not degrade into
+/// a generic `BetterDrive N` slot name or collide with live OneDrive.
 pub fn reset_folder_location(data_dir: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {
+    let former = folder_path(data_dir, home);
+    let prev_name = std::fs::read_to_string(data_dir.join(FOLDER_NAME_FILE))
+        .ok()
+        .and_then(|s| clean_folder_name(&s).ok())
+        .filter(|name| !is_generic_default_folder_name(name));
+    let library_title = bd_ffi::library::load(data_dir).and_then(|lib| clean_folder_name(&lib.title).ok());
+
     let _ = std::fs::remove_file(data_dir.join(FOLDER_PLACE_FILE));
     let _ = std::fs::remove_file(data_dir.join(FOLDER_NAME_FILE));
     clear_reconciled_anchor(data_dir);
+
+    let mut candidates = Vec::new();
+    if let Some(ref title) = library_title {
+        push_unique_candidate(&mut candidates, title);
+    }
+    if let Some(ref prev) = prev_name {
+        const OD_PREFIX: &str = "onedrive - ";
+        if prev.len() > OD_PREFIX.len() && prev[..OD_PREFIX.len()].eq_ignore_ascii_case(OD_PREFIX) {
+            let org = prev[OD_PREFIX.len()..].trim();
+            if !org.is_empty() {
+                push_unique_candidate(&mut candidates, &format!("{DEFAULT_FOLDER_NAME} - {org}"));
+            }
+        }
+        push_unique_candidate(&mut candidates, prev);
+    }
+    for base in [library_title.as_deref(), prev_name.as_deref()].into_iter().flatten() {
+        push_unique_candidate(&mut candidates, &format!("{base} ({DEFAULT_FOLDER_NAME})"));
+    }
+
+    if let Some(chosen) = candidates
+        .into_iter()
+        .find(|candidate| can_use_name_under_home(data_dir, home, &former, candidate))
+    {
+        let _ = bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_NAME_FILE), chosen.as_bytes());
+    }
+
     folder_path(data_dir, home)
 }
 
@@ -522,6 +599,67 @@ mod tests {
         // Another BetterDrive account must not overlap the adopted root.
         let second = bd_ffi::profiles::add(&data).unwrap();
         assert_eq!(adopt_existing_folder(&second, &home, &od), Err(NameError::Taken));
+    }
+
+    #[test]
+    fn reset_folder_location_preserves_sharepoint_library_name_without_colliding() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+        std::fs::create_dir_all(&data).unwrap();
+        let lib_dir = bd_ffi::profiles::add(&data).unwrap();
+        let third_dir = bd_ffi::profiles::add(&data).unwrap();
+        std::fs::write(
+            third_dir.join(bd_ffi::library::FILE),
+            br#"{"driveId":"b!drive","listId":"list-1","title":"Codex Cloud - Documents","webUrl":"https://contoso.sharepoint.com/sites/Codex","email":"user@example.com","accountProfile":1}"#,
+        )
+        .unwrap();
+
+        let sp_root = home.join("CODEXTIME").join("Codex Cloud - Documents");
+        std::fs::create_dir_all(&sp_root).unwrap();
+        assert_eq!(adopt_existing_folder(&third_dir, &home, &sp_root), Ok(sp_root));
+
+        let reset = reset_folder_location(&third_dir, &home);
+        assert_eq!(reset, home.join("Codex Cloud - Documents"));
+        assert_eq!(folder_name(&third_dir), "Codex Cloud - Documents");
+        let _ = lib_dir;
+    }
+
+    #[test]
+    fn reset_folder_location_derives_org_name_when_onedrive_lives_in_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+        std::fs::create_dir_all(&data).unwrap();
+        let od = home.join("OneDrive - CODEXTIME");
+        std::fs::create_dir_all(&od).unwrap();
+        std::fs::write(od.join("kept.txt"), b"x").unwrap();
+
+        assert_eq!(adopt_existing_folder(&data, &home, &od), Ok(od));
+        let reset = reset_folder_location(&data, &home);
+        assert_eq!(reset, home.join("BetterDrive - CODEXTIME"));
+        assert_eq!(folder_name(&data), "BetterDrive - CODEXTIME");
+    }
+
+    #[test]
+    fn reset_folder_location_avoids_existing_nonempty_folder_in_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+        std::fs::create_dir_all(&data).unwrap();
+        let lib_dir = bd_ffi::profiles::add(&data).unwrap();
+        std::fs::write(
+            lib_dir.join(bd_ffi::library::FILE),
+            br#"{"driveId":"b!drive","listId":"list-1","title":"Codex Cloud - Documents","webUrl":"https://contoso.sharepoint.com/sites/Codex","email":"user@example.com","accountProfile":1}"#,
+        )
+        .unwrap();
+
+        let sp_root = home.join("CODEXTIME").join("Codex Cloud - Documents");
+        std::fs::create_dir_all(&sp_root).unwrap();
+        let occupied = home.join("Codex Cloud - Documents");
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("user-file.txt"), b"keep").unwrap();
+
+        assert_eq!(adopt_existing_folder(&lib_dir, &home, &sp_root), Ok(sp_root));
+        let reset = reset_folder_location(&lib_dir, &home);
+        assert_eq!(reset, home.join("Codex Cloud - Documents (BetterDrive)"));
     }
 
     #[cfg(any(windows, target_os = "linux"))]

@@ -3211,6 +3211,8 @@ impl Accounts {
                             s.migration.onedrive_stopped = stopped;
                             s.migration.takeover_active = s.host.takeover_active();
                             s.sync.folder_enabled = s.host.folder_enabled().or(s.sync.folder_enabled);
+                            s.sync.folder_name = s.host.folder_name().map(Into::into);
+                            s.sync.folder_place = crate::state::place_of(s.host.as_ref());
                             s.migration.migrated_folders = migrated.clone();
                             cx.notify();
                         });

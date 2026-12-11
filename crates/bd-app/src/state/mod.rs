@@ -204,7 +204,7 @@ pub struct AppState {
 }
 
 /// The folder that holds the account's folder, as text.
-pub(super) fn place_of(host: &dyn Host) -> Option<SharedString> {
+pub(crate) fn place_of(host: &dyn Host) -> Option<SharedString> {
     host.folder_name()?;
     let folder = host.folder_path()?;
     Some(folder.parent()?.display().to_string().into())
@@ -358,9 +358,7 @@ impl AppState {
                 .as_ref()
                 .and_then(Account::from_json);
         }
-        // A library added by version 0.1.2 next to the OneDrive of the same
-        // account was taken for a folder already shown: it never got its
-        // name nor its setup. It is set up now.
+        // Restore missing folder-name for disabled SharePoint libraries from `library.json`.
         if this.auth.library && this.settings.onboarded && this.sync.folder_enabled == Some(false) {
             let dir = this.host.data_dir().ok();
             let unnamed = dir.as_ref().is_some_and(|dir| !dir.join("folder-name").exists());
@@ -368,8 +366,6 @@ impl AppState {
                 let _ = this.host.set_folder_name(&library.title);
                 this.sync.folder_name = this.host.folder_name().map(Into::into);
                 this.sync.folder_place = place_of(this.host.as_ref());
-                this.settings.onboarded = false;
-                this.settings.save();
             }
         }
         // Someone who already uses the app is not asked to set it up again.

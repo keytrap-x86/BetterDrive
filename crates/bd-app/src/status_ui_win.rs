@@ -378,8 +378,111 @@ fn state_icon_uri(state: LiveSyncState) -> Option<Uri> {
     Uri::CreateUri(&HSTRING::from(uri_str)).ok()
 }
 
+fn same_path_ci(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| -> Vec<String> {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    norm(a) == norm(b)
+}
+
+fn sync_root_has_active_paths(sub_key: &RegKey) -> bool {
+    let Ok(user_roots) = sub_key.open_subkey_with_flags("UserSyncRoots", KEY_READ) else {
+        return false;
+    };
+    user_roots
+        .enum_values()
+        .flatten()
+        .any(|(_, val)| !val.to_string().trim().is_empty())
+}
+
+fn classify_sync_root_orphaned(
+    has_active_paths: bool,
+    has_display_name: bool,
+    has_flags: bool,
+    has_namespace_clsid: bool,
+) -> bool {
+    !has_active_paths && !has_display_name && !has_flags && !has_namespace_clsid
+}
+
+fn sync_root_is_orphaned(sub_key: &RegKey) -> bool {
+    let has_active_paths = sync_root_has_active_paths(sub_key);
+    let has_display_name = sub_key.get_value::<String, _>("DisplayNameResource").is_ok();
+    let has_flags = sub_key.get_value::<u32, _>("Flags").is_ok();
+    let has_namespace_clsid = sub_key.get_value::<String, _>("NamespaceCLSID").is_ok();
+    classify_sync_root_orphaned(has_active_paths, has_display_name, has_flags, has_namespace_clsid)
+}
+
+/// Removes `StorageProviderStatusUISourceFactory` from any `BetterDrive!*` SyncRoot
+/// whose `UserSyncRoots` matches `folder`, before Windows unregisters the root.
+pub fn detach_for_folder(folder: &Path) {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(root_mgr) = hklm.open_subkey_with_flags(SYNC_ROOT_MANAGER_PATH, KEY_READ) else {
+        return;
+    };
+    for sub_name in root_mgr.enum_keys().flatten() {
+        if !sub_name.starts_with(SYNC_ROOT_PREFIX) {
+            continue;
+        }
+        let Ok(sub_key) = root_mgr.open_subkey_with_flags(&sub_name, KEY_READ | KEY_SET_VALUE) else {
+            continue;
+        };
+        let Ok(user_roots) = sub_key.open_subkey_with_flags("UserSyncRoots", KEY_READ) else {
+            continue;
+        };
+        let matches = user_roots.enum_values().flatten().any(|(_, val)| {
+            let raw = val.to_string();
+            let trimmed = raw.trim();
+            !trimmed.is_empty() && same_path_ci(Path::new(trimmed), folder)
+        });
+        if matches {
+            let _ = sub_key.delete_value("StorageProviderStatusUISourceFactory");
+        }
+    }
+}
+
+/// Deletes leftover empty `BetterDrive!*` keys in `SyncRootManager` that have no
+/// `UserSyncRoots` and no Cloud Files metadata (`DisplayNameResource`, `Flags`,
+/// `NamespaceCLSID`).
+pub fn cleanup_orphaned_sync_roots() -> usize {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(root_mgr) = hklm.open_subkey_with_flags(SYNC_ROOT_MANAGER_PATH, KEY_READ) else {
+        return 0;
+    };
+    let mut cleaned = 0usize;
+    for sub_name in root_mgr.enum_keys().flatten() {
+        if !sub_name.starts_with(SYNC_ROOT_PREFIX) {
+            continue;
+        }
+        let Ok(sub_key) = root_mgr.open_subkey_with_flags(&sub_name, KEY_READ | KEY_SET_VALUE) else {
+            continue;
+        };
+        if !sync_root_is_orphaned(&sub_key) {
+            continue;
+        }
+        let _ = sub_key.delete_value("StorageProviderStatusUISourceFactory");
+        drop(sub_key);
+        if root_mgr
+            .delete_subkey_all(&sub_name)
+            .or_else(|_| root_mgr.delete_subkey(&sub_name))
+            .is_ok()
+        {
+            cleaned += 1;
+        }
+    }
+    if cleaned > 0 {
+        tracing::info!(
+            target: "bd::status_ui",
+            cleaned,
+            "removed orphaned BetterDrive SyncRootManager keys"
+        );
+    }
+    cleaned
+}
+
 /// Registers BetterDrive's `StorageProviderStatusUISourceFactory` COM server in HKCU
-/// and attaches its CLSID to every `BetterDrive!*` key in HKLM `SyncRootManager`.
+/// and attaches its CLSID to every active `BetterDrive!*` key in HKLM `SyncRootManager`.
 pub fn register() {
     if let Some(dir) = icons_dir() {
         if let Err(err) = ensure_icons_in_dir(&dir) {
@@ -422,6 +525,9 @@ pub fn register() {
         }
         match root_mgr.open_subkey_with_flags(&sub_name, KEY_READ | KEY_SET_VALUE) {
             Ok(sub_key) => {
+                if !sync_root_has_active_paths(&sub_key) {
+                    continue;
+                }
                 let already_set = sub_key
                     .get_value::<String, _>("StorageProviderStatusUISourceFactory")
                     .is_ok_and(|v| v.eq_ignore_ascii_case(STATUS_UI_CLSID_STR));
@@ -456,6 +562,7 @@ pub fn register() {
             "attached StorageProviderStatusUISourceFactory to BetterDrive SyncRoots"
         );
     }
+    let _ = cleanup_orphaned_sync_roots();
 }
 
 /// Removes BetterDrive's Status UI COM registration and SyncRootManager entries (uninstall cleanup).
@@ -474,6 +581,7 @@ pub fn unregister() {
             }
         }
     }
+    let _ = cleanup_orphaned_sync_roots();
 }
 
 /// Updates the cached tray/sync state and notifies any Explorer listeners of status changes.
@@ -951,5 +1059,24 @@ mod tests {
     fn refuses_empty_or_invalid_sync_root_id_in_quota_lookup() {
         assert_eq!(lookup_quota_for_sync_root("BetterDrive!S-1-5-21!"), None);
         assert_eq!(lookup_quota_for_sync_root("MalformedId"), None);
+    }
+
+    #[test]
+    fn classifies_active_vs_orphaned_sync_roots_and_paths() {
+        assert!(same_path_ci(
+            Path::new(r"C:\Users\Keytrap\CODEXTIME\Codex Cloud - Documents"),
+            Path::new(r"c:\users\keytrap\codextime\codex cloud - documents")
+        ));
+        assert!(!same_path_ci(
+            Path::new(r"C:\Users\Keytrap\BetterDrive"),
+            Path::new(r"C:\Users\Keytrap\Other")
+        ));
+
+        // Only a key with no UserSyncRoots and no Cloud Files metadata is orphaned.
+        assert!(classify_sync_root_orphaned(false, false, false, false));
+        assert!(!classify_sync_root_orphaned(true, false, false, false));
+        assert!(!classify_sync_root_orphaned(false, true, false, false));
+        assert!(!classify_sync_root_orphaned(false, false, true, false));
+        assert!(!classify_sync_root_orphaned(false, false, false, true));
     }
 }

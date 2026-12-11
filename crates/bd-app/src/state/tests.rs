@@ -722,3 +722,31 @@ fn visible_total_items_excludes_synthetic_root_row_cleanly() {
     assert_eq!(visible_total_items(10, 4), 13);
     assert_eq!(visible_total_items(677_365, 1), 677_365);
 }
+
+#[test]
+fn auto_refresh_job_skips_disabled_folders_but_runs_when_enabled_or_unmanaged() {
+    let engine = Arc::new(FakeEngine::with_responses(Vec::new()));
+    let mut state = demo_state_with_engine(Some(engine));
+    state.auth.signed_in = true;
+    state.settings.onboarded = true;
+    state.transfers.prefs = Arc::new(Prefs::default());
+
+    state.sync.folder_enabled = Some(false);
+    assert!(state.auto_refresh_job().is_none());
+
+    state.sync.folder_enabled = Some(true);
+    assert!(state.auto_refresh_job().is_some());
+
+    // macOS leaves `folder_enabled` as `None` (no CloudFiles folder toggle).
+    state.sync.folder_enabled = None;
+    assert!(state.auto_refresh_job().is_some());
+}
+
+#[test]
+fn should_refresh_total_items_skips_noop_when_cached() {
+    use super::polling::should_refresh_total_items;
+
+    assert!(should_refresh_total_items(false, None));
+    assert!(!should_refresh_total_items(false, Some(100)));
+    assert!(should_refresh_total_items(true, Some(100)));
+}

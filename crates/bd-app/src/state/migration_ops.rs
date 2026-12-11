@@ -204,6 +204,8 @@ impl AppState {
                 this.migration.onedrive_stopped = stopped;
                 this.migration.takeover_active = takeover;
                 this.sync.folder_enabled = this.host.folder_enabled().or(this.sync.folder_enabled);
+                this.sync.folder_name = this.host.folder_name().map(Into::into);
+                this.sync.folder_place = place_of(this.host.as_ref());
                 this.migration.migrated_folders = migrated;
                 t!("status.onedrive_restored").into_owned()
             },

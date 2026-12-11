@@ -26,6 +26,15 @@ pub(super) fn startup_discovery_scope(secondary: bool, library: bool, onboarded:
     }
 }
 
+pub(super) fn should_refresh_total_items(changed: bool, current_total: Option<u64>) -> bool {
+    changed || current_total.is_none()
+}
+
+enum AutoRefreshOutcome {
+    Refreshed { changed: bool },
+    SignedOut,
+}
+
 pub(super) fn update_check_delay(base: Duration, max_jitter: Duration) -> Duration {
     use std::hash::{BuildHasher as _, Hasher as _};
     let max_secs = max_jitter.as_secs();
@@ -167,7 +176,6 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
         };
         let Some((bridge, host)) = job else { continue };
         let min_interval = if outcome == bd_ffi::WaitOutcome::Push { 1 } else { 8 };
-        // `Some(true)`: read. `Some(false)`: the sign-in is no longer valid.
         let done = cx
             .background_spawn(async move {
                 match call(bridge.as_ref(), "refresh", json!({ "min_interval": min_interval })) {
@@ -190,7 +198,7 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
                             );
                             host.signal();
                         }
-                        Some(true)
+                        Some(AutoRefreshOutcome::Refreshed { changed })
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -200,15 +208,15 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
                             "background auto-refresh failed"
                         );
                         let status = call(bridge.as_ref(), "status", json!({})).ok()?;
-                        (status["signedIn"].as_bool() == Some(false)).then_some(false)
+                        (status["signedIn"].as_bool() == Some(false)).then_some(AutoRefreshOutcome::SignedOut)
                     }
                 }
             })
             .await;
         let _ = this.update(cx, |this, cx| match done {
-            Some(true) => {
+            Some(AutoRefreshOutcome::Refreshed { changed }) => {
                 this.sync.last_sync = Some(now());
-                if !this.closed {
+                if !this.closed && should_refresh_total_items(changed, this.sync.total_items) {
                     this.refresh_total_items(cx);
                 }
                 if !this.busy {
@@ -217,7 +225,7 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
                 this.update_menu();
                 cx.notify();
             }
-            Some(false) if this.auth.signed_in => {
+            Some(AutoRefreshOutcome::SignedOut) if this.auth.signed_in => {
                 this.auth.signed_in = false;
                 this.status = this.idle_status();
                 if this.notification_settings().notify_sign_in {

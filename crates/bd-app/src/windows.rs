@@ -354,7 +354,13 @@ impl Host for WindowsHost {
         Some(self.mounted.folder_enabled())
     }
     fn set_folder(&self, enabled: bool) -> Result<(), String> {
+        if !enabled {
+            crate::status_ui_win::detach_for_folder(&self.folder());
+        }
         self.mounted.set_folder(enabled, Self::icon_resource())?;
+        if !enabled {
+            let _ = crate::status_ui_win::cleanup_orphaned_sync_roots();
+        }
         crate::explorer_win::refresh();
         Ok(())
     }
