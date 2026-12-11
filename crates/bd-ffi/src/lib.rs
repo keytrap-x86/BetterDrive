@@ -21,7 +21,7 @@
 //! Writes (see `write.rs`): allowed across the drive according to the user's
 //! OneDrive and SharePoint permissions.
 //! - `web_url`  {path}              → {url}: the item on the OneDrive website
-//! - `download_update` {repo, name, url, digest} → {path}: a release file, checked against its published SHA-256
+//! - `download_update` {repo, name, url, digest, sig_url} → {path}: a release file, checked against its published SHA-256 and pinned Ed25519 signature
 //! - `library_drive` {link}       → {driveId}: the drive of the library a SharePoint "Sync" link names
 //! - `share_link` {path}            → {url, scope}: a view-only link (organization on a work account)
 //! - `create_folder` {parent, name}  → created item
@@ -563,13 +563,15 @@ enum Request {
         id: Option<String>,
     },
     /// Downloads a file of a release into the data folder and checks it
-    /// against the SHA-256 the release publishes for it.
+    /// against both its published SHA-256 and a detached Ed25519 signature
+    /// verified with compile-time pinned public key(s).
     #[serde(rename = "download_update")]
     DownloadUpdate {
         repo: String,
         name: String,
         url: String,
         digest: String,
+        sig_url: String,
     },
     /// The drive of the SharePoint library a "Sync" link names, as this account sees it.
     #[serde(rename = "library_drive")]
@@ -1200,7 +1202,8 @@ impl Bridge {
                 name,
                 url,
                 digest,
-            } => return self.download_update(&repo, &name, &url, &digest),
+                sig_url,
+            } => return self.download_update(&repo, &name, &url, &digest, &sig_url),
             Request::LibraryDrive { link } => {
                 let link = library::parse(&link).ok_or_else(|| Failure::new("bad_request", "not a sync link"))?;
                 // Asked as the account itself, whatever drive this folder serves.
@@ -2944,24 +2947,41 @@ impl Bridge {
     }
 
     /// Fetches one file of a release of `repo` into `updates/` of the app's
-    /// data folder. Streams directly to disk while hashing against SHA-256 so
-    /// memory stays constant, enforces HTTPS-only, and renames atomically.
-    fn download_update(&self, repo: &str, name: &str, url: &str, digest: &str) -> Reply {
+    /// data folder. Enforces HTTPS-only, verifies both the published SHA-256
+    /// digest and the detached Ed25519 signature against compile-time pinned
+    /// public key(s), and renames atomically only after verification passes.
+    fn download_update(&self, repo: &str, name: &str, url: &str, digest: &str, sig_url: &str) -> Reply {
         use sha2::Digest as _;
         use tokio::io::AsyncWriteExt as _;
         const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 
-        let plain_name = !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-            && !name.starts_with('.');
-        let wanted = digest.strip_prefix("sha256:").unwrap_or_default().to_lowercase();
-        let valid_digest = wanted.len() == 64 && wanted.bytes().all(|b| b.is_ascii_hexdigit());
-        let from_releases = valid_repo(repo) && valid_release_asset_url(repo, url);
-        if !from_releases || !plain_name || !valid_digest {
-            return Err(Failure::new("bad_request", "not a checkable file of the releases"));
-        }
+        let wanted = validate_download_update_request(repo, name, url, digest, sig_url)?;
+
+        // Fetch and parse the detached Ed25519 signature before downloading
+        // the full artifact so unsigned/malformed releases fail fast.
+        let sig_bytes: Vec<u8> = self.runtime.block_on(async {
+            let mut resp = shared_update_http()
+                .map_err(|e| Failure::new("network", e))?
+                .get(sig_url)
+                .send()
+                .await
+                .map_err(|e| Failure::new("network", e))?
+                .error_for_status()
+                .map_err(|e| Failure::new("bad_signature", format!("missing update signature: {e}")))?;
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| Failure::new("network", e))? {
+                if buf.len().saturating_add(chunk.len()) > MAX_SIGNATURE_BYTES {
+                    return Err(Failure::new(
+                        "bad_signature",
+                        "update signature exceeds maximum allowed size",
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(buf)
+        })?;
+        // Validate signature framing before writing anything to disk.
+        let _ = decode_ed25519_signature(&sig_bytes)?;
 
         let dir = profiles::shared_dir(&self.data_dir).join("updates");
         bd_model::private_fs::create_private_dir_all(&dir).map_err(|e| Failure::new("internal", e))?;
@@ -3000,18 +3020,8 @@ impl Bridge {
                 return Err(e);
             }
         };
-        if found != wanted {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(Failure::new(
-                "internal",
-                "the downloaded update is not the published file",
-            ));
-        }
         let path = dir.join(name);
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(Failure::new("internal", e));
-        }
+        verify_and_commit_update_file(&tmp, &path, &wanted, &found, &sig_bytes, UPDATE_PUBLIC_KEYS)?;
         // Clean up any older update files and unpacked folders in the same directory.
         cleanup_updates_dir(&dir, &path);
         Ok(json!({ "path": path }))
@@ -3178,6 +3188,157 @@ fn attach_info(
             Err(Failure::new("internal", e))
         }
     }
+}
+
+/// Compile-time pinned Ed25519 public keys (standard base64, 32-byte raw
+/// public keys) trusted to sign Linux and Windows release artifacts.
+/// Mirrors `BD_UPDATE_PUBLIC_KEY` (`SUPublicEDKey`) in `mac/Config.xcconfig`.
+/// Add a new key to this slice before rotating the release signing key, and
+/// keep the previous key until older releases are retired.
+const UPDATE_PUBLIC_KEYS: &[&str] = &[
+    // Primary release signing key (matches mac/Config.xcconfig BD_UPDATE_PUBLIC_KEY).
+    "N2bFewekB853ARNVnQiN/5sEsWAwAnf1cAeUNrByFhU=",
+];
+
+/// Upper bound for a detached `.sig` asset (64 raw bytes or ~88 base64 bytes plus whitespace).
+const MAX_SIGNATURE_BYTES: usize = 1024;
+
+fn validate_download_update_request(
+    repo: &str,
+    name: &str,
+    url: &str,
+    digest: &str,
+    sig_url: &str,
+) -> Result<String, Failure> {
+    let plain_name = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        && !name.starts_with('.');
+    let wanted = digest.strip_prefix("sha256:").unwrap_or_default().to_lowercase();
+    let valid_digest = wanted.len() == 64 && wanted.bytes().all(|b| b.is_ascii_hexdigit());
+    let from_releases = valid_repo(repo) && valid_release_asset_url(repo, url);
+    let expected_sig_suffix = format!("/{}.sig", name.to_lowercase());
+    let sig_from_releases = valid_repo(repo)
+        && valid_release_asset_url(repo, sig_url)
+        && sig_url.to_lowercase().ends_with(&expected_sig_suffix);
+    if !from_releases || !sig_from_releases || !plain_name || !valid_digest {
+        return Err(Failure::new(
+            "bad_request",
+            "not a checkable signed file of the releases",
+        ));
+    }
+    Ok(wanted)
+}
+
+/// Decodes a detached Ed25519 signature supplied either as raw 64 bytes
+/// (e.g. `openssl pkeyutl -sign -rawin`) or as standard base64 text with
+/// optional surrounding whitespace (e.g. Sparkle's `sign_update -p`).
+fn decode_ed25519_signature(raw: &[u8]) -> Result<[u8; 64], Failure> {
+    use base64::Engine as _;
+
+    if raw.is_empty() {
+        return Err(Failure::new("bad_signature", "update signature is empty"));
+    }
+    if raw.len() > MAX_SIGNATURE_BYTES {
+        return Err(Failure::new(
+            "bad_signature",
+            "update signature exceeds maximum allowed size",
+        ));
+    }
+    if raw.len() == 64 {
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(raw);
+        return Ok(sig);
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| {
+            Failure::new(
+                "bad_signature",
+                "update signature is not valid UTF-8 or 64-byte raw Ed25519",
+            )
+        })?
+        .trim();
+    if text.is_empty() {
+        return Err(Failure::new("bad_signature", "update signature is empty"));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(text))
+        .map_err(|_| Failure::new("bad_signature", "update signature is not valid base64"))?;
+    decoded
+        .try_into()
+        .map_err(|_| Failure::new("bad_signature", "update signature must decode to 64 bytes"))
+}
+
+/// Verifies `signature_bytes` over `payload` against a rotation list of
+/// standard-base64-encoded 32-byte Ed25519 public keys. Fails closed unless
+/// at least one pinned key verifies the signature.
+fn verify_update_signature_with_keys(
+    payload: &[u8],
+    signature_bytes: &[u8],
+    public_keys_b64: &[&str],
+) -> Result<(), Failure> {
+    use base64::Engine as _;
+
+    let sig = decode_ed25519_signature(signature_bytes)?;
+    let mut valid_keys = 0usize;
+    for key_b64 in public_keys_b64 {
+        let Ok(key_bytes) = base64::engine::general_purpose::STANDARD.decode(key_b64.trim()) else {
+            continue;
+        };
+        if key_bytes.len() != 32 {
+            continue;
+        }
+        valid_keys += 1;
+        let verifier = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key_bytes);
+        if verifier.verify(payload, &sig).is_ok() {
+            return Ok(());
+        }
+    }
+    if valid_keys == 0 {
+        return Err(Failure::new("bad_signature", "no valid update signing keys configured"));
+    }
+    Err(Failure::new(
+        "bad_signature",
+        "the downloaded update failed Ed25519 signature verification",
+    ))
+}
+
+/// Verifies the downloaded `.tmp` file against both its expected SHA-256 digest
+/// and the pinned Ed25519 public key(s) before atomically renaming it to `dest`.
+/// Always removes `tmp` on any failure (fail closed).
+fn verify_and_commit_update_file(
+    tmp: &Path,
+    dest: &Path,
+    wanted_sha256: &str,
+    found_sha256: &str,
+    signature_bytes: &[u8],
+    public_keys_b64: &[&str],
+) -> Result<(), Failure> {
+    if found_sha256 != wanted_sha256 {
+        let _ = std::fs::remove_file(tmp);
+        return Err(Failure::new(
+            "internal",
+            "the downloaded update is not the published file",
+        ));
+    }
+    let payload = match std::fs::read(tmp) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            return Err(Failure::new("internal", e));
+        }
+    };
+    if let Err(e) = verify_update_signature_with_keys(&payload, signature_bytes, public_keys_b64) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(tmp, dest) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(Failure::new("internal", e));
+    }
+    Ok(())
 }
 
 const LATEST_RELEASE_CACHE_FILE: &str = "latest_release_cache.json";
@@ -4384,6 +4545,241 @@ mod tests {
         });
         std::fs::write(root_path.join("token.json"), token_v2.to_string()).unwrap();
         assert_eq!(ask(&healed, json!({"op": "status"}))["ok"]["signedIn"], true);
+    }
+
+    fn test_ed25519_keypair(seed_byte: u8) -> (ring::signature::Ed25519KeyPair, String) {
+        use base64::Engine as _;
+        use ring::signature::KeyPair as _;
+
+        let seed = [seed_byte; 32];
+        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(kp.public_key().as_ref());
+        (kp, pub_b64)
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn pinned_update_public_keys_are_valid_ed25519_keys() {
+        use base64::Engine as _;
+
+        assert!(!UPDATE_PUBLIC_KEYS.is_empty());
+        for key in UPDATE_PUBLIC_KEYS {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(key.trim())
+                .expect("pinned update key must be valid standard base64");
+            assert_eq!(decoded.len(), 32, "Ed25519 public key must be 32 bytes");
+        }
+    }
+
+    #[test]
+    fn update_signature_accepts_valid_base64_and_raw_signatures() {
+        use base64::Engine as _;
+
+        let (kp, pub_b64) = test_ed25519_keypair(0x11);
+        let payload = b"BetterDrive release payload v0.3.33";
+        let sig = kp.sign(payload);
+
+        // Raw 64-byte signature
+        assert!(verify_update_signature_with_keys(payload, sig.as_ref(), &[&pub_b64]).is_ok());
+
+        // Base64-encoded signature with trailing newline (as emitted by `sign_update -p`)
+        let sig_b64 = format!("{}\n", base64::engine::general_purpose::STANDARD.encode(sig.as_ref()));
+        assert!(verify_update_signature_with_keys(payload, sig_b64.as_bytes(), &[&pub_b64]).is_ok());
+
+        // Full verify_and_commit_update_file commits tmp -> dest on valid signature + digest
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join(".BetterDrive-0.3.33-linux-x86_64.tar.gz.tmp");
+        let dest = dir.path().join("BetterDrive-0.3.33-linux-x86_64.tar.gz");
+        std::fs::write(&tmp, payload).unwrap();
+        let digest = sha256_hex(payload);
+        verify_and_commit_update_file(&tmp, &dest, &digest, &digest, sig_b64.as_bytes(), &[&pub_b64]).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
+
+    #[test]
+    fn update_signature_supports_key_rotation_list() {
+        use base64::Engine as _;
+
+        let (old_kp, old_pub) = test_ed25519_keypair(0x21);
+        let (new_kp, new_pub) = test_ed25519_keypair(0x22);
+        let keys = [old_pub.as_str(), new_pub.as_str()];
+        let payload = b"rotated release artifact";
+
+        let sig_old = base64::engine::general_purpose::STANDARD.encode(old_kp.sign(payload).as_ref());
+        let sig_new = base64::engine::general_purpose::STANDARD.encode(new_kp.sign(payload).as_ref());
+
+        assert!(verify_update_signature_with_keys(payload, sig_old.as_bytes(), &keys).is_ok());
+        assert!(verify_update_signature_with_keys(payload, sig_new.as_bytes(), &keys).is_ok());
+    }
+
+    #[test]
+    fn update_signature_rejects_tampered_payload_and_deletes_tmp() {
+        use base64::Engine as _;
+
+        let (kp, pub_b64) = test_ed25519_keypair(0x31);
+        let original = b"legitimate installer bytes";
+        let tampered = b"legitimate installer byte!";
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(kp.sign(original).as_ref());
+
+        let err = verify_update_signature_with_keys(tampered, sig_b64.as_bytes(), &[&pub_b64]).unwrap_err();
+        assert_eq!(err.code, "bad_signature");
+
+        // Even if an attacker controls the API digest to match the tampered file,
+        // signature verification fails closed and deletes the `.tmp` file.
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join(".update.tmp");
+        let dest = dir.path().join("update.exe");
+        std::fs::write(&tmp, tampered).unwrap();
+        let attacker_digest = sha256_hex(tampered);
+        let err = verify_and_commit_update_file(
+            &tmp,
+            &dest,
+            &attacker_digest,
+            &attacker_digest,
+            sig_b64.as_bytes(),
+            &[&pub_b64],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "bad_signature");
+        assert!(!tmp.exists(), ".tmp file must be deleted on signature failure");
+        assert!(!dest.exists(), "unverified file must never be renamed into updates/");
+    }
+
+    #[test]
+    fn update_signature_rejects_wrong_key_and_deletes_tmp() {
+        use base64::Engine as _;
+
+        let (_pinned_kp, pinned_pub) = test_ed25519_keypair(0x41);
+        let (attacker_kp, _attacker_pub) = test_ed25519_keypair(0x42);
+        let payload = b"attacker-signed payload";
+        let attacker_sig = base64::engine::general_purpose::STANDARD.encode(attacker_kp.sign(payload).as_ref());
+
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join(".update.tmp");
+        let dest = dir.path().join("update.tar.gz");
+        std::fs::write(&tmp, payload).unwrap();
+        let digest = sha256_hex(payload);
+
+        let err = verify_and_commit_update_file(&tmp, &dest, &digest, &digest, attacker_sig.as_bytes(), &[&pinned_pub])
+            .unwrap_err();
+        assert_eq!(err.code, "bad_signature");
+        assert!(!tmp.exists());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn update_signature_rejects_missing_malformed_and_oversized_signatures() {
+        let (_kp, pub_b64) = test_ed25519_keypair(0x51);
+        let payload = b"release bytes";
+
+        // Empty / whitespace-only
+        assert_eq!(
+            verify_update_signature_with_keys(payload, b"", &[&pub_b64])
+                .unwrap_err()
+                .code,
+            "bad_signature"
+        );
+        assert_eq!(
+            verify_update_signature_with_keys(payload, b"   \n\t ", &[&pub_b64])
+                .unwrap_err()
+                .code,
+            "bad_signature"
+        );
+        // Invalid base64
+        assert_eq!(
+            verify_update_signature_with_keys(payload, b"!!!not-base64!!!", &[&pub_b64])
+                .unwrap_err()
+                .code,
+            "bad_signature"
+        );
+        // Valid base64 but wrong decoded length (32 bytes instead of 64)
+        assert_eq!(
+            verify_update_signature_with_keys(payload, pub_b64.as_bytes(), &[&pub_b64])
+                .unwrap_err()
+                .code,
+            "bad_signature"
+        );
+        // Oversized signature payload
+        let huge = vec![b'A'; MAX_SIGNATURE_BYTES + 1];
+        assert_eq!(
+            verify_update_signature_with_keys(payload, &huge, &[&pub_b64])
+                .unwrap_err()
+                .code,
+            "bad_signature"
+        );
+        // Empty key list fails closed
+        let (kp, _) = test_ed25519_keypair(0x52);
+        let sig = kp.sign(payload);
+        assert_eq!(
+            verify_update_signature_with_keys(payload, sig.as_ref(), &[])
+                .unwrap_err()
+                .code,
+            "bad_signature"
+        );
+    }
+
+    #[test]
+    fn download_update_request_requires_matching_release_sig_url() {
+        let dir = data_dir();
+        let b = Bridge::open(dir.path()).unwrap();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let url = "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-linux-x86_64.tar.gz";
+
+        // Omitting sig_url must fail deserialization with bad_request.
+        assert_eq!(
+            ask(
+                &b,
+                json!({
+                    "op": "download_update",
+                    "repo": "keytrap-x86/BetterDrive",
+                    "name": "BetterDrive-0.3.33-linux-x86_64.tar.gz",
+                    "url": url,
+                    "digest": digest,
+                })
+            )["code"],
+            "bad_request"
+        );
+
+        // Non-matching or non-HTTPS sig_url must be rejected before any network call.
+        for bad_sig_url in [
+            "",
+            "http://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-linux-x86_64.tar.gz.sig",
+            "https://evil.example/BetterDrive-0.3.33-linux-x86_64.tar.gz.sig",
+            "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/other.tar.gz.sig",
+            "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/../BetterDrive-0.3.33-linux-x86_64.tar.gz.sig",
+        ] {
+            assert_eq!(
+                ask(
+                    &b,
+                    json!({
+                        "op": "download_update",
+                        "repo": "keytrap-x86/BetterDrive",
+                        "name": "BetterDrive-0.3.33-linux-x86_64.tar.gz",
+                        "url": url,
+                        "digest": digest,
+                        "sig_url": bad_sig_url,
+                    })
+                )["code"],
+                "bad_request",
+                "expected bad_request for sig_url={bad_sig_url:?}"
+            );
+        }
+
+        // Valid matching sig_url passes request validation.
+        let good_sig_url = format!("{url}.sig");
+        assert!(validate_download_update_request(
+            "keytrap-x86/BetterDrive",
+            "BetterDrive-0.3.33-linux-x86_64.tar.gz",
+            url,
+            &digest,
+            &good_sig_url,
+        )
+        .is_ok());
     }
 
     async fn spawn_mock_http<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)

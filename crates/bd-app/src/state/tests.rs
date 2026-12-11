@@ -658,6 +658,48 @@ fn open_url_guard_allows_only_https_with_host() {
 }
 
 #[test]
+fn select_update_asset_requires_matching_signature_asset() {
+    use super::updates::{select_update_asset, UpdateAsset};
+
+    let signed_release = serde_json::json!({
+        "version": "0.3.33",
+        "assets": [
+            {
+                "name": "BetterDrive-0.3.33-linux-x86_64.tar.gz",
+                "url": "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-linux-x86_64.tar.gz",
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+                "name": "BetterDrive-0.3.33-linux-x86_64.tar.gz.sig",
+                "url": "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-linux-x86_64.tar.gz.sig",
+                "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }
+        ]
+    });
+    assert_eq!(
+        select_update_asset(&signed_release, "-linux-x86_64.tar.gz"),
+        Some(UpdateAsset {
+            name: "BetterDrive-0.3.33-linux-x86_64.tar.gz".into(),
+            url: "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-linux-x86_64.tar.gz".into(),
+            digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            sig_url: "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-linux-x86_64.tar.gz.sig".into(),
+        })
+    );
+
+    let unsigned_release = serde_json::json!({
+        "version": "0.3.33",
+        "assets": [
+            {
+                "name": "BetterDrive-0.3.33-windows-x64-setup.exe",
+                "url": "https://github.com/keytrap-x86/BetterDrive/releases/download/v0.3.33/BetterDrive-0.3.33-windows-x64-setup.exe",
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }
+        ]
+    });
+    assert_eq!(select_update_asset(&unsigned_release, "-windows-x64-setup.exe"), None);
+}
+
+#[test]
 fn disk_usage_auto_refresh_respects_window_in_flight_and_cooldown() {
     use super::storage::should_auto_refresh_disk_usage;
     use std::time::{Duration, Instant};

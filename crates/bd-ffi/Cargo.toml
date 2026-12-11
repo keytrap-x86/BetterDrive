@@ -32,6 +32,7 @@ thiserror.workspace = true
 unicode-normalization.workspace = true
 url.workspace = true
 sha2.workspace = true
+ring = "0.17"
 
 [target.'cfg(windows)'.dependencies]
 winreg.workspace = true
