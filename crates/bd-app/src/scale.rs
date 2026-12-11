@@ -5,6 +5,7 @@
 //! combining it with the user's persisted [`UiZoom`] choice, and applying the
 //! effective rem size (`16.0 * clamped_scale`) to the GPUI window.
 
+use gpui_kit::component::Theme;
 use gpui_kit::{px, App, Global, Window};
 
 use crate::settings::UiZoom;
@@ -12,6 +13,8 @@ use crate::ui::MIN_POINTER_TARGET_PX;
 
 /// Default root em size in logical pixels at 100% scale.
 pub const BASE_REM_PX: f32 = 16.0;
+/// Default monospace font size in logical pixels at 100% scale (matches `gpui-component` default).
+pub const BASE_MONO_PX: f32 = 13.0;
 /// Minimum allowed effective UI scale factor (85%).
 pub const MIN_SCALE: f32 = 0.85;
 /// Maximum allowed effective UI scale factor (200%).
@@ -46,6 +49,11 @@ pub const fn clamp_zoom_percent(percent: u16) -> u16 {
 /// Converts a scale factor into the GPUI window root `rem_size` in logical pixels.
 pub fn rem_size_px(scale: f32) -> f32 {
     BASE_REM_PX * clamp_scale(scale)
+}
+
+/// Converts a scale factor into `Theme::mono_font_size` in logical pixels.
+pub fn mono_size_px(scale: f32) -> f32 {
+    BASE_MONO_PX * clamp_scale(scale)
 }
 
 /// Recovers the clamped scale factor from the current window `rem_size`.
@@ -121,10 +129,11 @@ pub fn system_text_scale() -> f32 {
     }
 }
 
-/// Cached OS text scaling state stored on GPUI [`App`].
+/// Cached OS & effective text scaling state stored on GPUI [`App`].
 #[derive(Clone, Copy, Debug)]
 struct TextScaleState {
     system: f32,
+    effective: f32,
     initialized: bool,
 }
 
@@ -132,6 +141,7 @@ impl Default for TextScaleState {
     fn default() -> Self {
         Self {
             system: 1.0,
+            effective: 1.0,
             initialized: false,
         }
     }
@@ -152,6 +162,11 @@ pub fn cached_system_scale(cx: &App) -> f32 {
     cx.try_global::<TextScaleState>().map_or(1.0, |s| s.system)
 }
 
+/// Returns the active clamped effective UI text scale (defaulting to `1.0`).
+pub fn current_effective_scale(cx: &App) -> f32 {
+    cx.try_global::<TextScaleState>().map_or(1.0, |s| s.effective)
+}
+
 /// Re-reads the OS text scale factor and applies the resulting effective rem size to `window`.
 pub fn refresh_system_text_scale(zoom: UiZoom, window: Option<&mut Window>, cx: &mut App) {
     let sys = if is_test_scheduler(cx) {
@@ -159,10 +174,12 @@ pub fn refresh_system_text_scale(zoom: UiZoom, window: Option<&mut Window>, cx: 
     } else {
         system_text_scale()
     };
+    let effective = zoom.resolve(sys);
     let state = cx.default_global::<TextScaleState>();
     state.system = sys;
+    state.effective = effective;
     state.initialized = true;
-    apply_effective_rem_size(zoom.resolve(sys), window);
+    apply_effective_rem_size(effective, window, cx);
 }
 
 /// Applies `zoom` using the cached OS text scale (probing the OS once if not yet read).
@@ -173,17 +190,35 @@ pub fn apply_text_scale(zoom: UiZoom, window: Option<&mut Window>, cx: &mut App)
         return;
     }
     let sys = cached_system_scale(cx);
-    apply_effective_rem_size(zoom.resolve(sys), window);
+    apply_effective_rem_size(zoom.resolve(sys), window, cx);
 }
 
-fn apply_effective_rem_size(effective_scale: f32, window: Option<&mut Window>) {
+fn apply_effective_rem_size(effective_scale: f32, window: Option<&mut Window>, cx: &mut App) {
+    let effective = clamp_scale(effective_scale);
+    cx.default_global::<TextScaleState>().effective = effective;
+
+    let target = rem_size_px(effective);
+    let mono = mono_size_px(effective);
+    // `gpui-component`'s `Root::render` resets `window.set_rem_size(cx.theme().font_size)`
+    // on every frame, so `Theme::font_size` must stay synchronized with the target zoom.
+    if cx.has_global::<Theme>() {
+        Theme::update(cx, |theme| {
+            let cur: f32 = theme.font_size.into();
+            let cur_mono: f32 = theme.mono_font_size.into();
+            if (cur - target).abs() > 0.01 || (cur_mono - mono).abs() > 0.01 {
+                theme.font_size = px(target);
+                theme.mono_font_size = px(mono);
+            }
+        });
+    }
     if let Some(window) = window {
-        let target = rem_size_px(effective_scale);
         let current: f32 = window.rem_size().into();
         if (current - target).abs() > 0.01 {
             window.set_rem_size(px(target));
             window.refresh();
         }
+    } else {
+        cx.refresh_windows();
     }
 }
 
@@ -288,6 +323,11 @@ mod tests {
         assert_eq!(rem_size_px(1.5), 24.0);
         assert_eq!(rem_size_px(2.0), 32.0);
         assert_eq!(rem_size_px(4.0), 32.0);
+
+        assert_eq!(mono_size_px(0.5), 13.0 * MIN_SCALE);
+        assert_eq!(mono_size_px(1.0), 13.0);
+        assert_eq!(mono_size_px(1.5), 19.5);
+        assert_eq!(mono_size_px(4.0), 26.0);
     }
 
     #[test]

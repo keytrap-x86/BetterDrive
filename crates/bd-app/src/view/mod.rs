@@ -514,8 +514,13 @@ impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Tokens::from_theme(cx.theme());
         let layout = Layout::from_window(window);
-        let needs_setup = self.state.read(cx).needs_setup();
-        if !needs_setup && self.inputs.folder_name.is_some() {
+        let (needs_setup, folder_enabled) = {
+            let s = self.state.read(cx);
+            (s.needs_setup(), s.sync.folder_enabled)
+        };
+        let renaming_folder =
+            !needs_setup && self.motion.page == Page::Sync && self.sync_ui.open_offline && folder_enabled != Some(true);
+        if !needs_setup && !renaming_folder && self.inputs.folder_name.is_some() {
             self.inputs.folder_name = None;
         }
 

@@ -38,6 +38,24 @@ impl AppState {
         .detach();
     }
 
+    /// Renames the account's disabled folder while keeping its existing profile & database intact.
+    pub fn rename_folder(&mut self, name: String, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        match self.host.set_folder_name(trimmed) {
+            Ok(()) => {
+                self.sync.folder_name = self.host.folder_name().map(Into::into);
+                self.sync.folder_place = place_of(self.host.as_ref());
+                self.status = self.idle_status();
+                self.update_menu_labels();
+                self.update_menu();
+            }
+            Err(e) => {
+                self.status = Status::error(e);
+            }
+        }
+        cx.notify();
+    }
+
     /// Number of active OneDrive migration warnings (running/autostarting OneDrive
     /// and/or Windows profile folders still redirected into the old OneDrive folder).
     pub fn onedrive_warning_count(&self) -> usize {

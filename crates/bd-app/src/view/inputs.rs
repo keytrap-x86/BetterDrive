@@ -24,10 +24,21 @@ impl MainView {
             .clone()
             .unwrap_or_else(|| "BetterDrive".into());
         let input = cx.new(|cx| InputState::new(window, cx).default_value(chosen));
-        let sub = cx.subscribe_in(&input, window, |_, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
+        let sub = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, _, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => {
+                let can_rename = {
+                    let s = this.state.read(cx);
+                    !s.needs_setup() && s.sync.folder_enabled != Some(true)
+                };
+                if can_rename {
+                    let typed = input.read(cx).value().trim().to_owned();
+                    if !typed.is_empty() {
+                        this.state.update(cx, |s, cx| s.rename_folder(typed, cx));
+                    }
+                }
             }
+            _ => {}
         });
         self.inputs.folder_name = Some((input.clone(), sub));
         input

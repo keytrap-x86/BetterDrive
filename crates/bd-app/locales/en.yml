@@ -111,6 +111,7 @@ folder:
   refresh: "Refresh"
   open: "Open"
   open_folder: "Open folder"
+  rename: "Rename"
 refusals:
   title: "Not sent to OneDrive (%{count})"
   clear: "Clear list"

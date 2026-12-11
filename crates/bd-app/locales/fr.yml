@@ -111,6 +111,7 @@ folder:
   refresh: "Actualiser"
   open: "Ouvrir"
   open_folder: "Ouvrir le dossier"
+  rename: "Renommer"
 refusals:
   title: "Non envoyé sur OneDrive (%{count})"
   clear: "Effacer la liste"

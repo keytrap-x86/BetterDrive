@@ -1,9 +1,9 @@
 //! Offline storage controls, bulk Download/Free-space confirmations, and top-folder selection.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, progress::Progress, v_flex, Icon, Sizable as _};
+use gpui_kit::component::{h_flex, input::Input, progress::Progress, v_flex, Icon, Sizable as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, FontWeight, IntoElement, ParentElement as _,
+    div, prelude::FluentBuilder as _, px, rems, AnyElement, Context, Div, FontWeight, IntoElement, ParentElement as _,
     SharedString, Styled as _, Window,
 };
 use rust_i18n::t;
@@ -73,7 +73,8 @@ impl MainView {
             },
         ));
 
-        let mut folder = self.sync_offline_folder_controls(snap, enabled_detail, folder_name_present, palette, cx);
+        let mut folder =
+            self.sync_offline_folder_controls(snap, enabled_detail, folder_name_present, palette, window, cx);
         if on_demand_actions && folder_enabled == Some(true) {
             folder = self.sync_offline_free_space_row(folder, snap, confirming_free_space, palette, cx);
             folder = self.sync_offline_download_all_row(folder, snap, confirming_download_all, palette, cx);
@@ -89,11 +90,12 @@ impl MainView {
     }
 
     fn sync_offline_folder_controls(
-        &self,
+        &mut self,
         snap: &SyncSnap,
         enabled_detail: Option<AnyElement>,
         folder_name_present: bool,
         palette: Tokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let folder_enabled = snap.folder_enabled;
@@ -163,6 +165,31 @@ impl MainView {
                 }),
             );
         if folder_name_present && folder_enabled != Some(true) {
+            let folder_name_input = self.ensure_folder_name(window, cx);
+            let typed_name = folder_name_input.read(cx).value().trim().to_owned();
+            let current_name = self.state.read(cx).sync.folder_name.clone().unwrap_or_default();
+            let can_rename = !busy && !typed_name.is_empty() && typed_name != current_name.as_ref();
+            folder = folder.child(divider(palette)).child(
+                row(IconName::ALargeSmall, text(t!("setup.folder_name")), None, palette).child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(rems(13.0))
+                                .min_w(px(140.))
+                                .child(Input::new(&folder_name_input).disabled(busy)),
+                        )
+                        .child(
+                            btn_secondary("folder-rename")
+                                .label(text(t!("folder.rename")))
+                                .disabled_cursor(!can_rename)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| s.rename_folder(typed_name.clone(), cx));
+                                })),
+                        ),
+                ),
+            );
             if let Some(place) = folder_place {
                 folder = folder.child(divider(palette)).child(
                     row(
