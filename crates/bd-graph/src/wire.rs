@@ -29,7 +29,7 @@ struct WireItem {
     modified: Option<String>,
     #[serde(rename = "parentReference")]
     parent: Option<WireParent>,
-    folder: Option<serde::de::IgnoredAny>,
+    folder: Option<WireFolder>,
     file: Option<WireFile>,
     deleted: Option<serde::de::IgnoredAny>,
     root: Option<serde::de::IgnoredAny>,
@@ -54,7 +54,7 @@ struct WireRemoteItem {
     size: Option<u64>,
     #[serde(rename = "parentReference")]
     parent: Option<WireParent>,
-    folder: Option<serde::de::IgnoredAny>,
+    folder: Option<WireFolder>,
     file: Option<WireFile>,
     package: Option<serde::de::IgnoredAny>,
     shared: Option<serde::de::IgnoredAny>,
@@ -79,6 +79,12 @@ struct WireUserIdentity {
     id: Option<String>,
     #[serde(rename = "displayName")]
     display_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WireFolder {
+    #[serde(rename = "childCount", default)]
+    child_count: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -173,6 +179,26 @@ pub fn parse_items_page(body: &[u8]) -> Result<(Vec<RemoteItem>, Option<String>)
         .into_iter()
         .filter(|it| it.deleted.is_none())
         .map(to_item)
+        .collect();
+    Ok((items, page.next_link))
+}
+
+/// Page of folder children paired with whether each folder reports `childCount == 0`,
+/// plus an optional `@odata.nextLink`.
+pub type ChildrenPage = (Vec<(RemoteItem, bool)>, Option<String>);
+
+/// Like [`parse_items_page`], also returning whether each folder reports `childCount == 0`
+/// so lazy indexing can immediately mark empty folders as loaded with zero extra HTTP calls.
+pub fn parse_children_page(body: &[u8]) -> Result<ChildrenPage, serde_json::Error> {
+    let page: WirePage = serde_json::from_slice(body)?;
+    let items = page
+        .value
+        .into_iter()
+        .filter(|it| it.deleted.is_none())
+        .map(|it| {
+            let empty_folder = it.folder.as_ref().and_then(|f| f.child_count) == Some(0);
+            (to_item(it), empty_folder)
+        })
         .collect();
     Ok((items, page.next_link))
 }
@@ -367,6 +393,49 @@ mod tests {
         assert_eq!(
             next.as_deref(),
             Some("https://graph.microsoft.com/v1.0/me/drive/sharedWithMe?$skiptoken=abc")
+        );
+    }
+
+    #[test]
+    fn parses_children_page_with_empty_folder_detection() {
+        let body = br#"{
+          "value": [
+            {
+              "id": "DIR_EMPTY",
+              "name": "Empty",
+              "folder": {"childCount": 0},
+              "parentReference": {"id": "ROOT"}
+            },
+            {
+              "id": "DIR_FULL",
+              "name": "Projects",
+              "folder": {"childCount": 14},
+              "parentReference": {"id": "ROOT"}
+            },
+            {
+              "id": "FILE_1",
+              "name": "notes.txt",
+              "size": 128,
+              "file": {"hashes": {"quickXorHash": "Q123"}},
+              "parentReference": {"id": "ROOT"}
+            }
+          ],
+          "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/drive/items/ROOT/children?$skiptoken=p2"
+        }"#;
+        let (items, next) = parse_children_page(body).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].0.id, "DIR_EMPTY");
+        assert!(items[0].0.is_folder);
+        assert!(items[0].1, "childCount == 0 must be marked empty");
+        assert_eq!(items[1].0.id, "DIR_FULL");
+        assert!(items[1].0.is_folder);
+        assert!(!items[1].1, "childCount > 0 must not be marked empty");
+        assert_eq!(items[2].0.id, "FILE_1");
+        assert!(!items[2].0.is_folder);
+        assert!(!items[2].1);
+        assert_eq!(
+            next.as_deref(),
+            Some("https://graph.microsoft.com/v1.0/me/drive/items/ROOT/children?$skiptoken=p2")
         );
     }
 }

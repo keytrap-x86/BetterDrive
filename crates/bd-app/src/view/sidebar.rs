@@ -4,16 +4,18 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::motion::transition;
-use gpui_kit::component::{h_flex, progress::Progress, v_flex, ActiveTheme, Icon, Sizable as _};
+use gpui_kit::component::{
+    h_flex, progress::Progress, scroll::ScrollableElement as _, v_flex, ActiveTheme, Icon, Sizable as _,
+};
 use gpui_kit::{
-    canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, Context, Div, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, WeakEntity, Window,
+    canvas, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rems, Context, Div, Entity,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
 };
 use rust_i18n::t;
 
 use crate::accounts::Accounts;
-use crate::telemetry::{format_net_rate, TelemetrySampler};
+use crate::telemetry::{format_net_rate, format_net_rate_compact, TelemetrySampler};
 use crate::theme::Tokens;
 use crate::ui::{btn_icon_compact, count_badge, focus_handle, telemetry_chip, SemanticTone};
 
@@ -24,27 +26,19 @@ pub(super) struct TelemetryFooter {
     accounts: Entity<Accounts>,
     telemetry: TelemetrySampler,
     focused_metric: Option<u8>,
-    window_active: bool,
-    _activation_sub: Subscription,
 }
 
 impl TelemetryFooter {
-    pub(super) fn new(accounts: Entity<Accounts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(accounts: Entity<Accounts>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut telemetry = TelemetrySampler::new();
         {
             let shown = accounts.read(cx).shown();
-            telemetry.sample(&shown.read(cx).sync.activity.recent);
+            telemetry.seed_watermark(&shown.read(cx).sync.activity.recent);
         }
-        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            this.window_active = window.is_window_active();
-            if this.window_active {
-                this.sample_now(cx);
-            }
-        });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let alive = this.update(cx, |this, cx| {
-                if this.window_active {
+                if crate::is_window_open() {
                     this.sample_now(cx);
                 }
             });
@@ -57,8 +51,6 @@ impl TelemetryFooter {
             accounts,
             telemetry,
             focused_metric: None,
-            window_active: window.is_window_active(),
-            _activation_sub: activation_sub,
         }
     }
 
@@ -73,10 +65,10 @@ impl TelemetryFooter {
 impl Render for TelemetryFooter {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = Tokens::from_theme(cx.theme());
+        let layout = Layout::from_window(window);
+        let short = layout.short;
+        let compact = layout.compact;
         let paused = self.accounts.read(cx).shown().read(cx).transfers.prefs.paused;
-        let ram: Vec<f32> = self.telemetry.ram_mb.iter().copied().collect();
-        let cpu: Vec<f32> = self.telemetry.cpu_pct.iter().copied().collect();
-        let net: Vec<f32> = self.telemetry.net_kbps.iter().copied().collect();
         let last_ram = self.telemetry.last_ram();
         let last_cpu = self.telemetry.last_cpu();
         let last_net = self.telemetry.last_net();
@@ -85,6 +77,90 @@ impl Render for TelemetryFooter {
         let ram_color = tokens.primary;
         let cpu_color = if paused { tokens.warning } else { tokens.orchid };
         let net_color = tokens.apricot;
+
+        let footer = cx.entity().clone();
+        let make_toggle = |idx: u8| {
+            let footer = footer.clone();
+            move |_: &mut Window, cx: &mut gpui_kit::App| {
+                footer.update(cx, |this, cx| {
+                    this.focused_metric = if this.focused_metric == Some(idx) {
+                        None
+                    } else {
+                        Some(idx)
+                    };
+                    cx.notify();
+                });
+            }
+        };
+        let ram_chip = telemetry_chip(
+            "m-ram",
+            ram_color,
+            format!("{:.0}M", last_ram),
+            t!("telemetry.ram").into_owned(),
+            focused == Some(0),
+            focused.is_some() && focused != Some(0),
+            compact,
+            tokens,
+            window,
+            cx,
+            make_toggle(0),
+        );
+        let cpu_chip = telemetry_chip(
+            "m-cpu",
+            cpu_color,
+            format!("{:.1}%", last_cpu),
+            t!("telemetry.cpu").into_owned(),
+            focused == Some(1),
+            focused.is_some() && focused != Some(1),
+            compact,
+            tokens,
+            window,
+            cx,
+            make_toggle(1),
+        );
+        let net_label = if compact {
+            format_net_rate_compact(last_net)
+        } else {
+            format_net_rate(last_net)
+        };
+        let net_chip = telemetry_chip(
+            "m-net",
+            net_color,
+            net_label,
+            t!("telemetry.net").into_owned(),
+            focused == Some(2),
+            focused.is_some() && focused != Some(2),
+            compact,
+            tokens,
+            window,
+            cx,
+            make_toggle(2),
+        );
+
+        if short {
+            return v_flex()
+                .flex_none()
+                .mx(px(-12.))
+                .mb(px(-12.))
+                .border_t_1()
+                .border_color(tokens.border_subtle)
+                .child(
+                    h_flex()
+                        .px(px(if compact { 8. } else { 12. }))
+                        .py_2()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_0p5()
+                        .child(ram_chip)
+                        .child(cpu_chip)
+                        .child(net_chip),
+                );
+        }
+
+        let ram: Vec<f32> = self.telemetry.ram_mb.iter().copied().collect();
+        let cpu: Vec<f32> = self.telemetry.cpu_pct.iter().copied().collect();
+        let net: Vec<f32> = self.telemetry.net_kbps.iter().copied().collect();
         let base_fill = if tokens.dark { 0.20 } else { 0.14 };
 
         let ram_min = (ram.iter().copied().fold(f32::INFINITY, f32::min).min(last_ram) - 8.0).max(0.0);
@@ -141,55 +217,8 @@ impl Render for TelemetryFooter {
                 linear_color_stop(tokens.sidebar.opacity(0.0), 1.0),
             ));
 
-        let footer = cx.entity().clone();
-        let make_toggle = |idx: u8| {
-            let footer = footer.clone();
-            move |_: &mut Window, cx: &mut gpui_kit::App| {
-                footer.update(cx, |this, cx| {
-                    this.focused_metric = if this.focused_metric == Some(idx) {
-                        None
-                    } else {
-                        Some(idx)
-                    };
-                    cx.notify();
-                });
-            }
-        };
-        let ram_chip = telemetry_chip(
-            "m-ram",
-            ram_color,
-            format!("{:.0}M", last_ram),
-            focused == Some(0),
-            focused.is_some() && focused != Some(0),
-            tokens,
-            window,
-            cx,
-            make_toggle(0),
-        );
-        let cpu_chip = telemetry_chip(
-            "m-cpu",
-            cpu_color,
-            format!("{:.1}%", last_cpu),
-            focused == Some(1),
-            focused.is_some() && focused != Some(1),
-            tokens,
-            window,
-            cx,
-            make_toggle(1),
-        );
-        let net_chip = telemetry_chip(
-            "m-net",
-            net_color,
-            format_net_rate(last_net),
-            focused == Some(2),
-            focused.is_some() && focused != Some(2),
-            tokens,
-            window,
-            cx,
-            make_toggle(2),
-        );
-
         v_flex()
+            .flex_none()
             .mx(px(-12.))
             .mb(px(-12.))
             .pt_1()
@@ -205,11 +234,12 @@ impl Render for TelemetryFooter {
             )
             .child(
                 h_flex()
-                    .px(px(15.))
+                    .px(px(if compact { 8. } else { 15. }))
                     .pb_2p5()
                     .pt_0p5()
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
                     .gap_0p5()
                     .child(ram_chip)
                     .child(cpu_chip)
@@ -277,16 +307,16 @@ impl MainView {
             }
         }
 
-        const BASE_ROW_H: f32 = 44.0;
-        const PROGRESS_EXTRA_H: f32 = 24.0;
-        const ROW_GAP: f32 = 4.0;
+        let (base_row_h, progress_extra_h, row_gap) = crate::scale::sidebar_account_heights(window.rem_size().into());
+        let hovered_account = self.motion.hovered_account;
 
         let mut target_y = 0.0_f32;
-        let mut target_h = BASE_ROW_H;
+        let mut target_h = base_row_h;
         let mut cursor_y = 0.0_f32;
         let mut rows_data = Vec::with_capacity(ordered.len());
         for (index, nested_library) in ordered {
-            let account = account_list[index].read(cx);
+            let account_entity = account_list[index].clone();
+            let account = account_entity.read(cx);
             let is_library = account.auth.library;
             let who = account
                 .auth
@@ -323,18 +353,34 @@ impl MainView {
             } else {
                 None
             };
+            let hover_count = ((hovered_account == Some(index))
+                && account.auth.signed_in
+                && (account.settings.onboarded || account.sync.total_items.is_some()))
+            .then_some(account.sync.total_items)
+            .flatten()
+            .map(format_sidebar_item_count);
             let overview = account.sync_overview();
             let row_h = if overview.is_some() {
-                BASE_ROW_H + PROGRESS_EXTRA_H
+                base_row_h + progress_extra_h
             } else {
-                BASE_ROW_H
+                base_row_h
             };
             if index == shown {
                 target_y = cursor_y;
                 target_h = row_h;
             }
-            cursor_y += row_h + ROW_GAP;
-            rows_data.push((index, is_library, primary, subtitle, status_dot, overview, row_h));
+            cursor_y += row_h + row_gap;
+            rows_data.push((
+                index,
+                account_entity,
+                is_library,
+                primary,
+                subtitle,
+                status_dot,
+                hover_count,
+                overview,
+                row_h,
+            ));
         }
 
         let pill_y = transition(
@@ -363,8 +409,10 @@ impl MainView {
             .border_color(tokens.border)
             .when(!tokens.dark, |el| el.shadow_xs());
 
-        let mut drive_rows = v_flex().relative().gap(px(ROW_GAP));
-        for (index, is_library, primary, subtitle, status_dot, sync_overview, row_h) in rows_data {
+        let mut drive_rows = v_flex().relative().gap(px(row_gap));
+        for (index, account_entity, is_library, primary, subtitle, status_dot, hover_count, sync_overview, row_h) in
+            rows_data
+        {
             let active = index == shown;
             let item_id = SharedString::from(format!("account-{index}"));
             let fh = focus_handle(item_id.clone(), window, cx);
@@ -386,6 +434,26 @@ impl MainView {
                             .active(|style| style.bg(tokens.active_subtle))
                     })
                     .focus_visible(|style| style.border_color(tokens.ring))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        let next = if *hovered {
+                            Some(index)
+                        } else if this.motion.hovered_account == Some(index) {
+                            None
+                        } else {
+                            this.motion.hovered_account
+                        };
+                        if *hovered {
+                            account_entity.update(cx, |s, cx| {
+                                if s.auth.signed_in && s.sync.total_items.is_none() {
+                                    s.refresh_total_items(cx);
+                                }
+                            });
+                        }
+                        if next != this.motion.hovered_account {
+                            this.motion.hovered_account = next;
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         h_flex()
                             .gap_2p5()
@@ -396,24 +464,61 @@ impl MainView {
                                     .flex_1()
                                     .min_w_0()
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(if active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(tokens.fg)
-                                            .truncate()
-                                            .child(primary),
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .font_weight(if active {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(tokens.fg)
+                                                    .truncate()
+                                                    .child(primary),
+                                            )
+                                            .when_some(status_dot, |row, color| {
+                                                row.child(div().size(px(6.)).flex_none().rounded_full().bg(color))
+                                            }),
                                     )
-                                    .children(subtitle.map(|sub| {
-                                        div().text_size(px(11.)).text_color(tokens.muted).truncate().child(sub)
-                                    })),
-                            )
-                            .when_some(status_dot, |item, color| {
-                                item.child(div().size(px(6.)).flex_none().rounded_full().bg(color))
-                            }),
+                                    .when(subtitle.is_some() || hover_count.is_some(), |col| {
+                                        let has_sub = subtitle.is_some();
+                                        col.child(
+                                            h_flex()
+                                                .items_baseline()
+                                                .gap_1p5()
+                                                .min_w_0()
+                                                .when(!has_sub, |row| row.justify_end())
+                                                .when_some(subtitle, |row, sub| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_xs()
+                                                            .text_color(tokens.muted)
+                                                            .truncate()
+                                                            .child(sub),
+                                                    )
+                                                })
+                                                .when_some(hover_count, |row, label| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_size(rems(0.625))
+                                                            .line_height(rems(0.75))
+                                                            .text_color(tokens.muted.opacity(0.78))
+                                                            .whitespace_nowrap()
+                                                            .child(label),
+                                                    )
+                                                }),
+                                        )
+                                    }),
+                            ),
                     )
                     .when_some(sync_overview, |item, overview| {
                         let bar = match overview.percent {
@@ -428,10 +533,12 @@ impl MainView {
                         };
                         item.child(
                             v_flex()
-                                .gap_0p5()
+                                .pt_0p5()
+                                .pb_1()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(tokens.active_text)
                                         .truncate()
@@ -467,7 +574,7 @@ impl MainView {
             .justify_between()
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(tokens.muted)
                     .child(text(t!("nav.drive"))),
@@ -487,13 +594,21 @@ impl MainView {
 
         Some(
             v_flex()
+                .flex_shrink(1.0)
+                .min_h_0()
                 .gap_1()
                 .pb_3()
                 .mb_2()
                 .border_b_1()
                 .border_color(tokens.border_subtle)
-                .child(header)
-                .child(div().relative().child(sliding_bg).child(drive_rows)),
+                .child(header.flex_none())
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .child(div().relative().child(sliding_bg).child(drive_rows)),
+                ),
         )
     }
 
@@ -517,12 +632,11 @@ impl MainView {
             .count();
         let settings_warning_count = self.app.read(cx).onedrive_warning_count();
 
-        const NAV_ROW_H: f32 = 36.0;
-        const NAV_GAP: f32 = 2.0;
+        let (nav_row_h, nav_gap) = crate::scale::sidebar_nav_heights(window.rem_size().into());
         let nav_idx = Self::page_index(current);
         let nav_pill_y = transition(
             "sidebar-nav-pill-y",
-            nav_idx as f32 * (NAV_ROW_H + NAV_GAP),
+            nav_idx as f32 * (nav_row_h + nav_gap),
             crate::motion::spatial(crate::motion::DURATION_NORMAL),
             window,
             cx,
@@ -532,13 +646,12 @@ impl MainView {
             .top(px(nav_pill_y))
             .left_0()
             .right_0()
-            .h(px(NAV_ROW_H))
+            .h(px(nav_row_h))
             .rounded(px(8.))
-            .bg(linear_gradient(
-                90.0,
-                linear_color_stop(tokens.primary.opacity(if tokens.dark { 0.19 } else { 0.11 }), 0.0),
-                linear_color_stop(tokens.orchid.opacity(if tokens.dark { 0.11 } else { 0.06 }), 1.0),
-            ));
+            .bg(tokens.surface)
+            .border_1()
+            .border_color(tokens.border)
+            .when(!tokens.dark, |el| el.shadow_xs());
 
         let mut item = |id: &'static str,
                         page: Page,
@@ -550,7 +663,7 @@ impl MainView {
             let fh = focus_handle(id, window, cx);
             h_flex()
                 .id(id)
-                .h(px(NAV_ROW_H))
+                .h(px(nav_row_h))
                 .px(px(9.))
                 .gap_2p5()
                 .items_center()
@@ -562,7 +675,7 @@ impl MainView {
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
                 .when(active, |item| {
-                    item.font_weight(FontWeight::MEDIUM).text_color(tokens.active_text)
+                    item.font_weight(FontWeight::MEDIUM).text_color(tokens.fg)
                 })
                 .when(!active, |item| {
                     item.text_color(tokens.fg)
@@ -609,10 +722,10 @@ impl MainView {
             SemanticTone::Warning,
         );
 
-        let nav_group = div().relative().child(nav_sliding_bg).child(
+        let nav_group = div().flex_none().relative().child(nav_sliding_bg).child(
             v_flex()
                 .relative()
-                .gap(px(NAV_GAP))
+                .gap(px(nav_gap))
                 .child(nav_sync)
                 .child(nav_activity)
                 .child(nav_settings),
@@ -622,6 +735,7 @@ impl MainView {
             .w(px(layout.sidebar_w))
             .flex_none()
             .h_full()
+            .min_h_0()
             .p_3()
             .gap_0p5()
             .bg(tokens.sidebar)
@@ -629,7 +743,24 @@ impl MainView {
             .border_color(tokens.border)
             .children(switcher)
             .child(nav_group)
-            .child(div().flex_1())
+            .child(div().flex_1().min_h_0())
             .child(self.telemetry_footer.clone())
+    }
+}
+
+pub(super) fn format_sidebar_item_count(count: u64) -> SharedString {
+    let locale = rust_i18n::locale();
+    format_sidebar_item_count_in_locale(count, &locale)
+}
+
+pub(super) fn format_sidebar_item_count_in_locale(count: u64, locale: &str) -> SharedString {
+    if count == 1 {
+        text(t!("accounts.item_count_one", locale = locale))
+    } else {
+        text(t!(
+            "accounts.item_count",
+            locale = locale,
+            count = crate::state::group_thousands_in_locale(count, locale)
+        ))
     }
 }

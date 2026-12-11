@@ -83,6 +83,19 @@ impl SyncRootRecord {
     }
 }
 
+/// Live sub-stage progress emitted during [`prepare_in_place_takeover_with_progress`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeoverProgress {
+    /// Walking the local folder before unregistering the foreign sync root.
+    Scanning { scanned: u64 },
+    /// Verifying hydrated files are not locked before unregistering.
+    Preflight,
+    /// Calling Windows `StorageProviderSyncRootManager::Unregister`.
+    Unregistering,
+    /// Scrubbing surviving foreign placeholders / stubs after unregistering.
+    Scrubbing { done: u64, total: u64 },
+}
+
 /// Read-only, strictly non-hydrating inventory of an existing sync root folder.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderAudit {
@@ -237,10 +250,56 @@ mod planner {
 
     pub(crate) trait TreeInspector {
         fn entry_attrs(&mut self, path: &Path) -> Option<EntryAttrs>;
-        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>>;
+        /// Returns `(name, path, inline_attrs)`. Implementations that already obtain
+        /// metadata from `read_dir` (e.g. Windows `WIN32_FIND_DATAW`) return `Some(attrs)`
+        /// to avoid a redundant per-entry `symlink_metadata` syscall.
+        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf, Option<EntryAttrs>)>>;
         /// Returns `(is_placeholder, is_unpopulated)` using a single handle open.
         fn inspect_dir(&mut self, path: &Path, raw_attrs: u32) -> (bool, bool);
         fn inspect_file(&mut self, path: &Path, raw_attrs: u32) -> Option<FilePlaceholderMeta>;
+        /// Returns `true` when `path` currently has an active open data handle held by another process.
+        /// Only called on already-hydrated or plain local files (never dehydrated placeholders).
+        fn is_file_in_use(&mut self, _path: &Path) -> bool {
+            false
+        }
+    }
+
+    const OFFICE_EXTENSIONS: &[&str] = &[
+        "doc", "docx", "docm", "dotx", "dotm", "rtf", "xls", "xlsx", "xlsm", "xlsb", "ppt", "pptx", "pptm",
+    ];
+
+    fn split_office_name(name: &str) -> Option<(String, String)> {
+        let (stem, ext) = name.rsplit_once('.')?;
+        let ext_lower = ext.to_ascii_lowercase();
+        OFFICE_EXTENSIONS
+            .contains(&ext_lower.as_str())
+            .then(|| (stem.to_lowercase(), ext_lower))
+    }
+
+    /// Returns `true` when `sibling_name` is a plausible Office companion document for the
+    /// `~$*` lock file `lock_name` (covering exact `~$<name>` locks used by Excel/PowerPoint
+    /// and 1- or 2-character prefix replacement used by Word for longer filenames).
+    pub(super) fn office_lock_matches_companion(lock_name: &str, sibling_name: &str) -> bool {
+        let Some(rest) = lock_name.strip_prefix("~$") else {
+            return false;
+        };
+        if rest.is_empty() || sibling_name.is_empty() || sibling_name.starts_with("~$") {
+            return false;
+        }
+        if sibling_name.to_lowercase() == rest.to_lowercase() {
+            return true;
+        }
+        let (Some((lock_stem, lock_ext)), Some((sib_stem, sib_ext))) =
+            (split_office_name(rest), split_office_name(sibling_name))
+        else {
+            return false;
+        };
+        if lock_ext != sib_ext || lock_stem.is_empty() {
+            return false;
+        }
+        let lock_chars = lock_stem.chars().count();
+        let sib_chars = sib_stem.chars().count();
+        sib_chars >= lock_chars && sib_chars <= lock_chars + 2 && sib_stem.ends_with(&lock_stem)
     }
 
     pub(crate) trait ScrubApplier {
@@ -253,7 +312,7 @@ mod planner {
 
     fn classify_file_scrub(path: PathBuf, file_len: u64, info: FilePlaceholderMeta) -> FileScrubAction {
         let dehydrated = info.dehydrated_flag || info.on_disk < file_len;
-        if dehydrated && info.modified == 0 && file_len > 0 {
+        if (info.dehydrated_flag || (dehydrated && file_len > 0)) && info.modified == 0 {
             FileScrubAction::RemoveDehydratedStub(path)
         } else {
             FileScrubAction::RevertPlaceholder(path)
@@ -267,6 +326,16 @@ mod planner {
         sync_root: Option<SyncRootRecord>,
         collect_scrub: bool,
         inspector: &mut impl TreeInspector,
+    ) -> (FolderAudit, ScrubPlan) {
+        walk_and_plan_with_progress(root, sync_root, collect_scrub, inspector, |_| {})
+    }
+
+    pub(crate) fn walk_and_plan_with_progress(
+        root: &Path,
+        sync_root: Option<SyncRootRecord>,
+        collect_scrub: bool,
+        inspector: &mut impl TreeInspector,
+        mut on_scanned: impl FnMut(u64),
     ) -> (FolderAudit, ScrubPlan) {
         let mut audit = FolderAudit {
             root: root.to_owned(),
@@ -289,6 +358,7 @@ mod planner {
             return (audit, plan);
         }
 
+        let mut scanned = 0u64;
         let mut stack = vec![(root.to_owned(), 0usize)];
         while let Some((dir, depth)) = stack.pop() {
             if depth > 64 {
@@ -299,8 +369,15 @@ mod planner {
                 continue;
             };
             audit.listed_folders += 1;
-            for (name, path) in entries {
-                let Some(attrs) = inspector.entry_attrs(&path) else {
+            let dir_has_office_lock = entries.iter().any(|(n, _, _)| n.starts_with("~$"));
+            let mut dir_office_locks: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+            let mut dir_hydrated_companions: Vec<(String, PathBuf)> = Vec::new();
+            for (name, path, inline_attrs) in entries {
+                scanned += 1;
+                if scanned.is_multiple_of(256) {
+                    on_scanned(scanned);
+                }
+                let Some(attrs) = inline_attrs.or_else(|| inspector.entry_attrs(&path)) else {
                     continue;
                 };
 
@@ -345,12 +422,23 @@ mod planner {
                 }
 
                 let is_office_lock = !internal && name.starts_with("~$");
-                if is_office_lock {
-                    audit.office_lock_files.push(rel.clone());
-                }
                 if internal || is_office_lock {
+                    let ph_info = if is_office_lock || collect_scrub {
+                        inspector.inspect_file(&path, attrs.raw_attrs)
+                    } else {
+                        None
+                    };
+                    if is_office_lock {
+                        // A dehydrated cloud-only `~$*` stub synced from SharePoint cannot be
+                        // open in local Office; only inspect hydrated/plain lock files below.
+                        let is_dehydrated = ph_info
+                            .is_some_and(|info| info.dehydrated_flag || (attrs.file_len > 0 && info.on_disk == 0));
+                        if !is_dehydrated {
+                            dir_office_locks.push((name, path.clone(), rel));
+                        }
+                    }
                     if collect_scrub {
-                        if let Some(info) = inspector.inspect_file(&path, attrs.raw_attrs) {
+                        if let Some(info) = ph_info {
                             plan.file_actions.push(classify_file_scrub(path, attrs.file_len, info));
                         }
                     }
@@ -371,6 +459,9 @@ mod planner {
                             if !info.is_in_sync || info.modified > 0 {
                                 audit.modified_placeholders += 1;
                             }
+                            if dir_has_office_lock {
+                                dir_hydrated_companions.push((name, path.clone()));
+                            }
                         } else if info.on_disk == 0 {
                             audit.dehydrated_files += 1;
                         } else {
@@ -387,19 +478,54 @@ mod planner {
                         audit.plain_local_files += 1;
                         audit.hydrated_files += 1;
                         audit.hydrated_bytes = audit.hydrated_bytes.saturating_add(file_len);
+                        if dir_has_office_lock {
+                            dir_hydrated_companions.push((name, path));
+                        }
                     }
                 }
             }
+            // Only flag `~$*` lock files as active when the lock file itself OR a matching
+            // hydrated companion document currently has an open OS handle. Stale/orphaned `~$`
+            // files left behind by past crashes or colleagues in SharePoint are ignored.
+            for (lock_name, lock_path, lock_rel) in dir_office_locks {
+                let active = inspector.is_file_in_use(&lock_path)
+                    || dir_hydrated_companions.iter().any(|(sib_name, sib_path)| {
+                        office_lock_matches_companion(&lock_name, sib_name) && inspector.is_file_in_use(sib_path)
+                    });
+                if active {
+                    audit.office_lock_files.push(lock_rel);
+                }
+            }
+        }
+        if scanned > 0 {
+            on_scanned(scanned);
         }
         (audit, plan)
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_scrub_plan(
         root: &Path,
         plan: ScrubPlan,
         report: &mut TakeoverReport,
         applier: &mut impl ScrubApplier,
     ) {
+        apply_scrub_plan_with_progress(root, plan, report, applier, |_, _| {});
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_scrub_plan_with_progress(
+        root: &Path,
+        plan: ScrubPlan,
+        report: &mut TakeoverReport,
+        applier: &mut impl ScrubApplier,
+        mut on_progress: impl FnMut(u64, u64),
+    ) {
+        let total = (plan.file_actions.len() + plan.dirs_postorder.len()) as u64;
+        let mut done = 0u64;
+        if total > 0 {
+            on_progress(0, total);
+        }
         for action in plan.file_actions {
             match action {
                 FileScrubAction::RemoveDehydratedStub(path) => match applier.remove_stub(&path) {
@@ -411,12 +537,20 @@ mod planner {
                     Err(()) => report.locked_foreign_placeholders.push(path),
                 },
             }
+            done += 1;
+            if done.is_multiple_of(256) {
+                on_progress(done, total);
+            }
         }
 
         // Process placeholder directories bottom-up so children are always clean before their parent.
         for (dir, was_unpopulated) in plan.dirs_postorder.into_iter().rev() {
             if was_unpopulated && applier.remove_empty_dir(&dir).is_ok() {
                 report.removed_empty_cloud_dirs += 1;
+                done += 1;
+                if done.is_multiple_of(256) {
+                    on_progress(done, total);
+                }
                 continue;
             }
             if applier.is_dir_placeholder(&dir) {
@@ -425,11 +559,21 @@ mod planner {
                     Err(()) => report.locked_foreign_placeholders.push(dir),
                 }
             }
+            done += 1;
+            if done.is_multiple_of(256) {
+                on_progress(done, total);
+            }
         }
 
         // Finally, revert the root directory itself if it still carries placeholder metadata.
-        if plan.root_is_placeholder && applier.is_dir_placeholder(root) && applier.revert_dir(root).is_ok() {
-            report.reverted_placeholders += 1;
+        if plan.root_is_placeholder && applier.is_dir_placeholder(root) {
+            match applier.revert_dir(root) {
+                Ok(()) => report.reverted_placeholders += 1,
+                Err(()) => report.locked_foreign_placeholders.push(root.to_owned()),
+            }
+        }
+        if total > 0 {
+            on_progress(total, total);
         }
     }
 }
@@ -437,12 +581,16 @@ mod planner {
 #[cfg(windows)]
 mod win {
     use super::planner::{
-        apply_scrub_plan, walk_and_plan, EntryAttrs, FilePlaceholderMeta, ScrubApplier, TreeInspector,
+        walk_and_plan, walk_and_plan_with_progress, EntryAttrs, FilePlaceholderMeta, FileScrubAction, ScrubApplier,
+        ScrubPlan, TreeInspector,
     };
     use super::*;
 
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::os::windows::io::AsRawHandle as _;
+    use std::os::windows::process::CommandExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     use cloud_filter::placeholder::{PinState, Placeholder};
     use cloud_filter::root::{active_roots, SyncRootId};
@@ -455,43 +603,186 @@ mod win {
         FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_FLAG_BACKUP_SEMANTICS,
     };
 
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
     const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
     const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const GENERIC_READ_WRITE: u32 = 0xC000_0000;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    const HRESULT_NOT_A_CLOUD_FILE: u32 = 0x8007_0178;
+    const HRESULT_FILE_NOT_FOUND: u32 = 0x8007_0002;
+    const HRESULT_PATH_NOT_FOUND: u32 = 0x8007_0003;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Navigates any open Windows File Explorer window/tab currently viewing any path
+    /// inside `paths` away to `shell:MyComputerFolder` before Cloud Files sync root
+    /// or Shell namespace unregistration, preventing Explorer's
+    /// `ERROR_NO_ASSOCIATION` ("Ce fichier ne contient pas d'application associee...")
+    /// dialog on orphaned virtual PIDLs.
+    pub fn redirect_explorer_away_from_paths(paths: &[&Path]) -> usize {
+        let mut norm_roots: Vec<String> = Vec::new();
+        for p in paths {
+            let trimmed = p
+                .to_string_lossy()
+                .trim()
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase();
+            if !trimmed.is_empty() && !norm_roots.contains(&trimmed) {
+                norm_roots.push(trimmed);
+            }
+        }
+        if norm_roots.is_empty() {
+            return 0;
+        }
+        let started = std::time::Instant::now();
+        let joined = norm_roots.join("|");
+        let script = concat!(
+            "$roots = @($env:BD_REDIRECT_ROOTS -split '\\|' | Where-Object { $_ }); ",
+            "if (-not $roots) { Write-Output 0; exit 0 }; ",
+            "$shell = New-Object -ComObject Shell.Application; ",
+            "$n = 0; ",
+            "foreach ($w in @($shell.Windows())) { ",
+            "try { ",
+            "$p = $null; ",
+            "try { $p = $w.Document.Folder.Self.Path } catch {}; ",
+            "if (-not $p -and $w.LocationURL -and $w.LocationURL.StartsWith('file:', [System.StringComparison]::OrdinalIgnoreCase)) { ",
+            "try { $p = ([System.Uri]$w.LocationURL).LocalPath } catch {} ",
+            "}; ",
+            "if ($p) { ",
+            "$norm = $p.TrimEnd('\\','/').ToLowerInvariant(); ",
+            "foreach ($r in $roots) { ",
+            "if ($norm -eq $r -or $norm.StartsWith($r + '\\')) { ",
+            "$w.Navigate2('shell:MyComputerFolder'); ",
+            "$n++; ",
+            "break ",
+            "} ",
+            "} ",
+            "} ",
+            "} catch {} ",
+            "}; ",
+            "Write-Output $n"
+        );
+        let Ok(mut child) = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .env("BD_REDIRECT_ROOTS", &joined)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return 0;
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    tracing::warn!(
+                        target: "bd_cloudfiles::takeover",
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "Explorer redirect timed out"
+                    );
+                    return 0;
+                }
+            }
+        }
+        let redirected = child
+            .wait_with_output()
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if redirected > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            tracing::info!(
+                target: "bd_cloudfiles::takeover",
+                redirected,
+                duration_ms = started.elapsed().as_millis() as u64,
+                "redirected Explorer tabs away from sync root"
+            );
+        }
+        redirected
+    }
 
     struct WinInspector;
+
+    fn entry_attrs_from_meta(meta: &std::fs::Metadata) -> EntryAttrs {
+        let raw_attrs = meta.file_attributes();
+        EntryAttrs {
+            is_dir: meta.is_dir(),
+            is_file: meta.is_file(),
+            is_symlink: meta.file_type().is_symlink(),
+            is_pinned: raw_attrs & FILE_ATTRIBUTE_PINNED != 0,
+            is_reparse_point: raw_attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+            file_len: meta.len(),
+            raw_attrs,
+        }
+    }
 
     impl TreeInspector for WinInspector {
         fn entry_attrs(&mut self, path: &Path) -> Option<EntryAttrs> {
             let meta = std::fs::symlink_metadata(path).ok()?;
-            let raw_attrs = meta.file_attributes();
-            Some(EntryAttrs {
-                is_dir: meta.is_dir(),
-                is_file: meta.is_file(),
-                is_symlink: meta.file_type().is_symlink(),
-                is_pinned: raw_attrs & FILE_ATTRIBUTE_PINNED != 0,
-                is_reparse_point: raw_attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
-                file_len: meta.len(),
-                raw_attrs,
-            })
+            Some(entry_attrs_from_meta(&meta))
         }
 
-        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf, Option<EntryAttrs>)>> {
             let entries = std::fs::read_dir(dir)?;
             Ok(entries
                 .flatten()
                 .map(|entry| {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    (name, entry.path())
+                    // On Windows, `DirEntry::metadata()` reads the already-fetched `WIN32_FIND_DATAW`
+                    // without issuing an extra `GetFileAttributesExW` syscall per entry.
+                    let attrs = entry.metadata().ok().map(|m| entry_attrs_from_meta(&m));
+                    (name, entry.path(), attrs)
                 })
                 .collect())
         }
 
         fn inspect_dir(&mut self, path: &Path, raw_attrs: u32) -> (bool, bool) {
+            if raw_attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                return (false, false);
+            }
+            if raw_attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0 {
+                return (true, true);
+            }
             inspect_dir_placeholder(path, raw_attrs)
         }
 
         fn inspect_file(&mut self, path: &Path, raw_attrs: u32) -> Option<FilePlaceholderMeta> {
+            // Non-reparse files cannot carry Cloud Files placeholder metadata.
+            if raw_attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                return None;
+            }
+            // Pure dehydrated cloud-only stubs (`RECALL_ON_DATA_ACCESS | OFFLINE`) hold 0 bytes
+            // on disk and cannot carry local modifications — avoid a kernel handle open + ioctl
+            // on hundreds of thousands of stubs.
+            if raw_attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE)
+                == (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE)
+            {
+                return Some(FilePlaceholderMeta {
+                    on_disk: 0,
+                    modified: 0,
+                    is_in_sync: true,
+                    dehydrated_flag: true,
+                });
+            }
             let info = placeholder_info(path)?;
             Some(FilePlaceholderMeta {
                 on_disk: info.on_disk_data_size().max(0) as u64,
@@ -500,68 +791,174 @@ mod win {
                 dehydrated_flag: raw_attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0,
             })
         }
+
+        fn is_file_in_use(&mut self, path: &Path) -> bool {
+            // Requesting `DELETE` access with `share_mode(0)` participates in NT share-access
+            // checks without reading/writing data (never hydrating) and without deleting the file.
+            // Fails with `ERROR_SHARING_VIOLATION` iff another process currently holds an open
+            // data or delete handle to `path`.
+            let mut opts = std::fs::OpenOptions::new();
+            opts.access_mode(DELETE_ACCESS).share_mode(0);
+            match opts.open(path) {
+                Ok(_) => false,
+                Err(err) => matches!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)),
+            }
+        }
     }
 
-    struct WinApplier;
+    struct WinApplier {
+        logged_errors: usize,
+    }
+
+    impl WinApplier {
+        fn new() -> Self {
+            Self { logged_errors: 0 }
+        }
+
+        fn log_failure(&mut self, op: &str, path: &Path, err: &str) {
+            if self.logged_errors < 5 {
+                self.logged_errors += 1;
+                bd_activity::log_warn(
+                    "folder",
+                    "takeover",
+                    format!("{op} failed for {}: {err}", path.display()),
+                );
+            }
+        }
+    }
+
+    fn has_reparse_point(path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .is_some_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+
+    fn remove_stub_fast(path: &Path) -> Result<(), String> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            // `SyncRootId::unregister()` automatically deletes most dehydrated stubs;
+            // a missing file here means Windows already scrubbed it cleanly.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let mut ro = WritableFileGuard::acquire(path);
+                match std::fs::remove_file(path) {
+                    Ok(()) => {
+                        ro.disarm();
+                        Ok(())
+                    }
+                    Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => {
+                        ro.disarm();
+                        Ok(())
+                    }
+                    Err(e2) => Err(e2.to_string()),
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
 
     impl ScrubApplier for WinApplier {
         fn remove_stub(&mut self, path: &Path) -> Result<(), ()> {
-            let mut ro = WritableFileGuard::acquire(path);
-            match std::fs::remove_file(path) {
-                Ok(()) => {
-                    ro.disarm();
-                    Ok(())
+            match remove_stub_fast(path) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.log_failure("remove_stub", path, &e);
+                    Err(())
                 }
-                Err(_) => Err(()),
             }
         }
 
         fn revert_file(&mut self, path: &Path) -> Result<(), ()> {
-            revert_placeholder_path(path, false).map_err(|_| ())
+            // `SyncRootId::unregister()` automatically reverts most hydrated placeholders
+            // back to plain NTFS files; skip anything already plain or removed without
+            // opening a Cloud Files handle.
+            if !has_reparse_point(path) || placeholder_info(path).is_none() {
+                return Ok(());
+            }
+            match revert_placeholder_path(path, false) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.log_failure("revert_file", path, &e);
+                    Err(())
+                }
+            }
         }
 
         fn remove_empty_dir(&mut self, path: &Path) -> Result<(), ()> {
-            std::fs::remove_dir(path).map_err(|_| ())
+            match std::fs::remove_dir(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(()),
+            }
         }
 
         fn is_dir_placeholder(&mut self, path: &Path) -> bool {
-            placeholder_info(path).is_some()
+            has_reparse_point(path) && placeholder_info(path).is_some()
         }
 
         fn revert_dir(&mut self, path: &Path) -> Result<(), ()> {
-            revert_placeholder_path(path, true).map_err(|_| ())
+            if !has_reparse_point(path) || placeholder_info(path).is_none() {
+                return Ok(());
+            }
+            match revert_placeholder_path(path, true) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.log_failure("revert_dir", path, &e);
+                    Err(())
+                }
+            }
         }
     }
 
     /// Calls `CfRevertPlaceholder` on an open handle, turning a hydrated cloud placeholder
     /// back into an ordinary NTFS file/directory while preserving 100% of its on-disk bytes.
+    ///
+    /// Per Microsoft Learn (`cfapi.h`), `CfRevertPlaceholder` requires `FILE_WRITE_DATA`
+    /// (`FILE_ADD_FILE` on directories) or `WRITE_DAC` — `FILE_WRITE_ATTRIBUTES` alone fails
+    /// with `STATUS_CLOUD_FILE_ACCESS_DENIED` (`0x8007017A`).
     fn revert_placeholder_path(path: &Path, is_dir: bool) -> Result<(), String> {
         let _ro = (!is_dir).then(|| WritableFileGuard::acquire(path));
-        let try_open = |access: u32, share: u32| -> std::io::Result<std::fs::File> {
+        let access_masks = [
+            FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            GENERIC_READ_WRITE,
+        ];
+        let mut last_err = String::new();
+        for access in access_masks {
             let mut opts = std::fs::OpenOptions::new();
-            opts.access_mode(access).share_mode(share);
+            opts.access_mode(access).share_mode(0x7);
             if is_dir {
                 opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
             }
-            opts.open(path)
-        };
-        // `CfRevertPlaceholder` requires WRITE_DATA or WRITE_ATTRIBUTES; for directories
-        // `FILE_FLAG_BACKUP_SEMANTICS` + attribute write avoids requiring exclusive data locks.
-        let file = try_open(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES, 0x7)
-            .or_else(|_| try_open(0xC000_0000 /* GENERIC_READ|WRITE */, 0x7))
-            .map_err(|e| e.to_string())?;
-        // SAFETY: `file` owns a valid open Win32 file/directory handle for the duration of the call.
-        let hr = unsafe {
-            CfRevertPlaceholder(
-                file.as_raw_handle() as HANDLE,
-                CF_REVERT_FLAG_NONE,
-                std::ptr::null_mut(),
-            )
-        };
-        if hr < 0 {
-            return Err(format!("CfRevertPlaceholder failed (0x{:08X})", hr as u32));
+            let file = match opts.open(path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+            // SAFETY: `file` owns a valid open Win32 file/directory handle for the duration of the call.
+            let hr = unsafe {
+                CfRevertPlaceholder(
+                    file.as_raw_handle() as HANDLE,
+                    CF_REVERT_FLAG_NONE,
+                    std::ptr::null_mut(),
+                )
+            };
+            if hr >= 0 {
+                return Ok(());
+            }
+            let code = hr as u32;
+            if matches!(
+                code,
+                HRESULT_NOT_A_CLOUD_FILE | HRESULT_FILE_NOT_FOUND | HRESULT_PATH_NOT_FOUND
+            ) {
+                return Ok(());
+            }
+            last_err = format!("CfRevertPlaceholder failed (0x{code:08X})");
         }
-        Ok(())
+        Err(last_err)
     }
 
     /// Lists all Windows Cloud Filter sync roots registered for the current user.
@@ -626,12 +1023,41 @@ mod win {
         expected_provider: &str,
         opts: &TakeoverOptions,
     ) -> Result<TakeoverReport, Error> {
+        prepare_in_place_takeover_with_progress(root, expected_provider, opts, |_| {})
+    }
+
+    /// Like [`prepare_in_place_takeover`], reporting live sub-stage progress (`Scanning`,
+    /// `Preflight`, `Unregistering`, `Scrubbing`) and parallelizing dehydrated stub removal
+    /// across worker threads on large folders.
+    pub fn prepare_in_place_takeover_with_progress(
+        root: &Path,
+        expected_provider: &str,
+        opts: &TakeoverOptions,
+        on_progress: impl Fn(TakeoverProgress) + Sync,
+    ) -> Result<TakeoverReport, Error> {
+        let started = std::time::Instant::now();
         if !root.is_dir() {
+            tracing::warn!(
+                target: "bd_cloudfiles::takeover",
+                reason = "missing_root_dir",
+                "in-place takeover aborted"
+            );
             return Err(Error::System(format!("folder does not exist: {}", root.display())));
         }
+        on_progress(TakeoverProgress::Scanning { scanned: 0 });
         let sync_root = sync_root_at(root);
-        let (pre_audit, plan) = walk_and_plan(root, sync_root, true, &mut WinInspector);
+        let scan_started = std::time::Instant::now();
+        let (pre_audit, plan) = walk_and_plan_with_progress(root, sync_root, true, &mut WinInspector, |scanned| {
+            on_progress(TakeoverProgress::Scanning { scanned });
+        });
+        let scan_ms = scan_started.elapsed().as_millis() as u64;
         if pre_audit.has_hard_blockers() {
+            tracing::warn!(
+                target: "bd_cloudfiles::takeover",
+                partial_modified = pre_audit.partial_modified_files.len(),
+                scan_ms,
+                "in-place takeover refused: partially hydrated files have unsynced edits"
+            );
             return Err(Error::System(format!(
                 "refusing in-place takeover: {} partially hydrated file(s) have unsynced local edits",
                 pre_audit.partial_modified_files.len()
@@ -651,10 +1077,22 @@ mod win {
                 let raw = existing_id.to_os_string().to_string_lossy().into_owned();
                 let (provider, _) = SyncRootRecord::split_id(&raw);
                 if provider.eq_ignore_ascii_case("BetterDrive") {
+                    tracing::info!(
+                        target: "bd_cloudfiles::takeover",
+                        scan_ms,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "sync root already owned by BetterDrive"
+                    );
                     // Already owned by BetterDrive — nothing foreign to unregister.
                     return Ok(report);
                 }
                 if !expected_provider.is_empty() && !provider.eq_ignore_ascii_case(expected_provider) {
+                    tracing::warn!(
+                        target: "bd_cloudfiles::takeover",
+                        provider = %provider,
+                        expected_provider,
+                        "in-place takeover refused: unexpected sync provider"
+                    );
                     return Err(Error::System(format!(
                         "folder is owned by unexpected sync provider '{provider}' (expected '{expected_provider}')"
                     )));
@@ -663,6 +1101,11 @@ mod win {
             }
             Err(_) if opts.allow_unregistered => None,
             Err(e) => {
+                tracing::warn!(
+                    target: "bd_cloudfiles::takeover",
+                    err = %e,
+                    "in-place takeover refused: no active sync root"
+                );
                 return Err(Error::System(format!(
                     "no active sync root found at {} ({e})",
                     root.display()
@@ -671,28 +1114,187 @@ mod win {
         };
 
         // 2. Read-only lock preflight check BEFORE unregistering OneDrive's sync root so
-        //    open Office documents or locked placeholders abort cleanly without stranding OneDrive.
-        check_preflight_locks(&report.pre_audit, opts, || probe_locked_in_plan(root, &plan)).map_err(Error::System)?;
+        //    open Office documents or locked hydrated placeholders abort cleanly without stranding OneDrive.
+        on_progress(TakeoverProgress::Preflight);
+        let preflight_started = std::time::Instant::now();
+        check_preflight_locks(&report.pre_audit, opts, || probe_locked_in_plan(root, &plan)).map_err(|msg| {
+            tracing::warn!(target: "bd_cloudfiles::takeover", err = %msg, "in-place takeover preflight failed");
+            Error::System(msg)
+        })?;
+        let preflight_ms = preflight_started.elapsed().as_millis() as u64;
 
-        // 3. Unregister the existing foreign sync root (if still registered).
+        // 3. Navigate any open Explorer tabs out of the sync root, then unregister.
+        on_progress(TakeoverProgress::Unregistering);
+        let unreg_started = std::time::Instant::now();
         if let Some((existing_id, raw)) = existing_foreign {
-            existing_id
-                .unregister()
-                .map_err(|e| Error::System(format!("unregistering foreign sync root '{raw}': {e}")))?;
+            redirect_explorer_away_from_paths(&[root]);
+            existing_id.unregister().map_err(|e| {
+                tracing::warn!(target: "bd_cloudfiles::takeover", sync_root_id = %raw, err = %e, "unregister foreign sync root failed");
+                Error::System(format!("unregistering foreign sync root '{raw}': {e}"))
+            })?;
             report.unregistered_sync_root_id = Some(raw);
         }
+        let unregister_ms = unreg_started.elapsed().as_millis() as u64;
 
         // 4. Scrub any surviving foreign placeholder reparse points bottom-up using the
-        //    actions collected during the single walk above, without re-traversing disk.
-        apply_scrub_plan(root, plan, &mut report, &mut WinApplier);
+        //    actions collected during the single walk above, parallelizing stub removal.
+        let scrub_started = std::time::Instant::now();
+        apply_win_scrub_plan_parallel(root, plan, &mut report, &on_progress);
+        let scrub_ms = scrub_started.elapsed().as_millis() as u64;
+
+        tracing::info!(
+            target: "bd_cloudfiles::takeover",
+            op = "prepare_in_place_takeover",
+            scan_ms,
+            preflight_ms,
+            unregister_ms,
+            scrub_ms,
+            duration_ms = started.elapsed().as_millis() as u64,
+            removed_stubs = report.removed_dehydrated_stubs,
+            reverted = report.reverted_placeholders,
+            removed_dirs = report.removed_empty_cloud_dirs,
+            locked = report.locked_foreign_placeholders.len(),
+            "in-place takeover complete"
+        );
 
         if !report.locked_foreign_placeholders.is_empty() && !opts.ignore_locked {
+            tracing::warn!(
+                target: "bd_cloudfiles::takeover",
+                locked = report.locked_foreign_placeholders.len(),
+                "in-place takeover finished with locked foreign placeholders"
+            );
             return Err(Error::System(format!(
                 "{} file(s) still hold foreign cloud placeholders (likely open in another app); close them and retry",
                 report.locked_foreign_placeholders.len()
             )));
         }
         Ok(report)
+    }
+
+    fn apply_win_scrub_plan_parallel(
+        root: &Path,
+        plan: ScrubPlan,
+        report: &mut TakeoverReport,
+        on_progress: &(impl Fn(TakeoverProgress) + Sync),
+    ) {
+        let total = (plan.file_actions.len() + plan.dirs_postorder.len()) as u64;
+        if total > 0 {
+            on_progress(TakeoverProgress::Scrubbing { done: 0, total });
+        }
+
+        let mut stubs: Vec<PathBuf> = Vec::new();
+        let mut reverts: Vec<PathBuf> = Vec::new();
+        for action in plan.file_actions {
+            match action {
+                FileScrubAction::RemoveDehydratedStub(p) => stubs.push(p),
+                FileScrubAction::RevertPlaceholder(p) => reverts.push(p),
+            }
+        }
+
+        let done_counter = AtomicU64::new(0);
+        if stubs.len() > 256 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4);
+            let chunk_size = stubs.len().div_ceil(workers);
+            let removed = AtomicU64::new(0);
+            let locked_stubs: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+            let logged = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                for chunk in stubs.chunks(chunk_size) {
+                    let removed = &removed;
+                    let locked_stubs = &locked_stubs;
+                    let logged = &logged;
+                    let done_counter = &done_counter;
+                    scope.spawn(move || {
+                        for path in chunk {
+                            match remove_stub_fast(path) {
+                                Ok(()) => {
+                                    removed.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    if logged.fetch_add(1, Ordering::Relaxed) < 5 {
+                                        bd_activity::log_warn(
+                                            "folder",
+                                            "takeover",
+                                            format!("remove_stub failed for {}: {e}", path.display()),
+                                        );
+                                    }
+                                    if let Ok(mut guard) = locked_stubs.lock() {
+                                        guard.push(path.clone());
+                                    }
+                                }
+                            }
+                            let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                            if done.is_multiple_of(256) {
+                                on_progress(TakeoverProgress::Scrubbing { done, total });
+                            }
+                        }
+                    });
+                }
+            });
+            report.removed_dehydrated_stubs += removed.load(Ordering::Relaxed);
+            if let Ok(mut locked) = locked_stubs.into_inner() {
+                report.locked_foreign_placeholders.append(&mut locked);
+            }
+        } else {
+            let mut applier = WinApplier::new();
+            for path in stubs {
+                match applier.remove_stub(&path) {
+                    Ok(()) => report.removed_dehydrated_stubs += 1,
+                    Err(()) => report.locked_foreign_placeholders.push(path),
+                }
+                let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(256) {
+                    on_progress(TakeoverProgress::Scrubbing { done, total });
+                }
+            }
+        }
+
+        let mut applier = WinApplier::new();
+        for path in reverts {
+            match applier.revert_file(&path) {
+                Ok(()) => report.reverted_placeholders += 1,
+                Err(()) => report.locked_foreign_placeholders.push(path),
+            }
+            let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if done.is_multiple_of(256) {
+                on_progress(TakeoverProgress::Scrubbing { done, total });
+            }
+        }
+
+        // Process placeholder directories bottom-up so children are always clean before their parent.
+        for (dir, was_unpopulated) in plan.dirs_postorder.into_iter().rev() {
+            if was_unpopulated && applier.remove_empty_dir(&dir).is_ok() {
+                report.removed_empty_cloud_dirs += 1;
+                let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(256) {
+                    on_progress(TakeoverProgress::Scrubbing { done, total });
+                }
+                continue;
+            }
+            if applier.is_dir_placeholder(&dir) {
+                match applier.revert_dir(&dir) {
+                    Ok(()) => report.reverted_placeholders += 1,
+                    Err(()) => report.locked_foreign_placeholders.push(dir),
+                }
+            }
+            let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if done.is_multiple_of(256) {
+                on_progress(TakeoverProgress::Scrubbing { done, total });
+            }
+        }
+
+        // Finally, revert the root directory itself if it still carries placeholder metadata.
+        if plan.root_is_placeholder && applier.is_dir_placeholder(root) {
+            match applier.revert_dir(root) {
+                Ok(()) => report.reverted_placeholders += 1,
+                Err(()) => report.locked_foreign_placeholders.push(root.to_owned()),
+            }
+        }
+        if total > 0 {
+            on_progress(TakeoverProgress::Scrubbing { done: total, total });
+        }
     }
 
     /// Non-hydrating, read-only probe checking whether `path` can be opened for
@@ -707,21 +1309,23 @@ mod win {
         opts.open(path).is_ok()
     }
 
-    /// Probes the foreign placeholder paths already collected in `plan` for write-attribute
-    /// access without re-traversing the directory tree.
+    /// Probes only hydrated files (`RevertPlaceholder`) and populated placeholder directories
+    /// for write-attribute access before `unregister()`.
+    ///
+    /// Dehydrated stubs and unpopulated cloud directories cannot hold open application handles
+    /// and are scrubbed by `SyncRootId::unregister()`, so skipping them cuts preflight from
+    /// hundreds of thousands of syscalls down to milliseconds.
     fn probe_locked_in_plan(root: &Path, plan: &super::planner::ScrubPlan) -> Vec<PathBuf> {
         let mut locked = Vec::new();
         for action in &plan.file_actions {
-            let path = match action {
-                super::planner::FileScrubAction::RemoveDehydratedStub(p)
-                | super::planner::FileScrubAction::RevertPlaceholder(p) => p,
-            };
-            if !probe_write_attributes(path, false) {
-                locked.push(path.clone());
+            if let super::planner::FileScrubAction::RevertPlaceholder(path) = action {
+                if !probe_write_attributes(path, false) {
+                    locked.push(path.clone());
+                }
             }
         }
-        for (dir, _) in &plan.dirs_postorder {
-            if !probe_write_attributes(dir, true) {
+        for (dir, was_unpopulated) in &plan.dirs_postorder {
+            if !was_unpopulated && !probe_write_attributes(dir, true) {
                 locked.push(dir.clone());
             }
         }
@@ -733,14 +1337,29 @@ mod win {
     /// Scrubs any surviving placeholder reparse points under `root` (e.g. after unregistering
     /// BetterDrive during a rollback to OneDrive so OneDrive sees plain NTFS files).
     pub fn scrub_remaining_placeholders(root: &Path) -> TakeoverReport {
+        let started = std::time::Instant::now();
         let mut report = TakeoverReport {
             root: root.to_owned(),
             ..TakeoverReport::default()
         };
+        let mut scan_ms = 0u64;
         if root.is_dir() {
+            let scan_started = std::time::Instant::now();
             let (_, plan) = walk_and_plan(root, None, true, &mut WinInspector);
-            apply_scrub_plan(root, plan, &mut report, &mut WinApplier);
+            scan_ms = scan_started.elapsed().as_millis() as u64;
+            apply_win_scrub_plan_parallel(root, plan, &mut report, &|_| {});
         }
+        tracing::info!(
+            target: "bd_cloudfiles::takeover",
+            op = "scrub_remaining_placeholders",
+            scan_ms,
+            duration_ms = started.elapsed().as_millis() as u64,
+            removed_stubs = report.removed_dehydrated_stubs,
+            reverted = report.reverted_placeholders,
+            removed_dirs = report.removed_empty_cloud_dirs,
+            locked = report.locked_foreign_placeholders.len(),
+            "scrubbed remaining placeholders"
+        );
         report
     }
 
@@ -776,23 +1395,11 @@ mod win {
     }
 
     /// Re-applies `PinState::Pinned` ("Always keep on this device") to paths snapshotted
-    /// before an in-place takeover, returning `(restored_count, skipped_count)`.
-    pub fn restore_pin_states(root: &Path, pinned_relative_paths: &[PathBuf]) -> (usize, usize) {
-        let mut restored = 0usize;
-        let mut skipped = 0usize;
-        for rel in pinned_relative_paths {
-            let full = root.join(rel);
-            if !full.exists() {
-                skipped += 1;
-                continue;
-            }
-            if set_pin_state(&full, PinState::Pinned).is_ok() {
-                restored += 1;
-            } else {
-                skipped += 1;
-            }
-        }
-        (restored, skipped)
+    /// before an in-place takeover, returning `(restored_count, remaining_relative_paths)`.
+    pub fn restore_pin_states(root: &Path, pinned_relative_paths: &[PathBuf]) -> (usize, Vec<PathBuf>) {
+        super::restore_pin_states_with(root, pinned_relative_paths, |full| {
+            full.exists() && set_pin_state(full, PinState::Pinned).is_ok()
+        })
     }
 
     /// Re-export for sandbox verification: checks whether `path` currently carries
@@ -832,9 +1439,27 @@ mod win {
 #[cfg(windows)]
 pub use win::{
     audit_folder, audit_folder_with_sync_roots, convert_for_test, is_dir_unpopulated_path, is_fully_hydrated_on_disk,
-    is_placeholder, list_sync_roots, pin_state_of, prepare_in_place_takeover, restore_pin_states,
-    scrub_remaining_placeholders, sync_root_at,
+    is_placeholder, list_sync_roots, pin_state_of, prepare_in_place_takeover, prepare_in_place_takeover_with_progress,
+    redirect_explorer_away_from_paths, restore_pin_states, scrub_remaining_placeholders, sync_root_at,
 };
+
+#[cfg(any(windows, test))]
+fn restore_pin_states_with<F>(root: &Path, pinned_relative_paths: &[PathBuf], mut apply_pin: F) -> (usize, Vec<PathBuf>)
+where
+    F: FnMut(&Path) -> bool,
+{
+    let mut restored = 0usize;
+    let mut remaining = Vec::new();
+    for rel in pinned_relative_paths {
+        let full = root.join(rel);
+        if apply_pin(&full) {
+            restored += 1;
+        } else {
+            remaining.push(rel.clone());
+        }
+    }
+    (restored, remaining)
+}
 
 #[cfg(test)]
 mod tests {
@@ -856,6 +1481,7 @@ mod tests {
         attr_visits: HashMap<PathBuf, usize>,
         dir_inspect_visits: HashMap<PathBuf, usize>,
         file_inspect_visits: HashMap<PathBuf, usize>,
+        in_use: HashSet<PathBuf>,
     }
 
     impl MockTree {
@@ -865,6 +1491,7 @@ mod tests {
                 attr_visits: HashMap::new(),
                 dir_inspect_visits: HashMap::new(),
                 file_inspect_visits: HashMap::new(),
+                in_use: HashSet::new(),
             }
         }
 
@@ -907,10 +1534,15 @@ mod tests {
             self.nodes.get(path).map(|n| n.attrs)
         }
 
-        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+        fn read_dir(&mut self, dir: &Path) -> std::io::Result<Vec<(String, PathBuf, Option<EntryAttrs>)>> {
             self.nodes
                 .get(dir)
-                .map(|n| n.children.clone())
+                .map(|n| {
+                    n.children
+                        .iter()
+                        .map(|(name, p)| (name.clone(), p.clone(), None))
+                        .collect()
+                })
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing dir"))
         }
 
@@ -925,6 +1557,10 @@ mod tests {
         fn inspect_file(&mut self, path: &Path, _raw_attrs: u32) -> Option<FilePlaceholderMeta> {
             *self.file_inspect_visits.entry(path.to_path_buf()).or_default() += 1;
             self.nodes.get(path).and_then(|n| n.file_placeholder)
+        }
+
+        fn is_file_in_use(&mut self, path: &Path) -> bool {
+            self.in_use.contains(path)
         }
     }
 
@@ -1211,5 +1847,124 @@ mod tests {
         assert_eq!(audit.partial_files, 1);
         assert_eq!(audit.partial_modified_files, vec![PathBuf::from("draft.docx")]);
         // Because `walk_and_plan` is strictly read-only, no applier runs when `has_hard_blockers()` is true.
+    }
+
+    #[test]
+    fn restore_pin_states_returns_restored_count_and_remaining_paths() {
+        let root = Path::new("/od");
+        let queued = vec![
+            PathBuf::from("Docs/present.docx"),
+            PathBuf::from("Archive/unpopulated.pdf"),
+            PathBuf::from("Docs/locked.xlsx"),
+            PathBuf::from("Notes.txt"),
+        ];
+        let mut applied = Vec::new();
+        let (restored, remaining) = restore_pin_states_with(root, &queued, |full| {
+            applied.push(full.to_path_buf());
+            full == root.join("Docs/present.docx") || full == root.join("Notes.txt")
+        });
+
+        assert_eq!(restored, 2);
+        assert_eq!(
+            remaining,
+            vec![
+                PathBuf::from("Archive/unpopulated.pdf"),
+                PathBuf::from("Docs/locked.xlsx")
+            ]
+        );
+        assert_eq!(applied.len(), 4);
+    }
+
+    #[test]
+    fn office_lock_ignores_dehydrated_and_orphaned_stubs_but_flags_active_locks() {
+        let root = PathBuf::from("/sp");
+        let cloud_stub = root.join("~$CloudOrphan.docx");
+        let stale_local = root.join("~$StaleBudget.xlsx");
+        let stale_doc = root.join("StaleBudget.xlsx");
+        let active_lock_open = root.join("~$ActiveExcel.xlsx");
+        let active_word_lock = root.join("~$dget2026.docx");
+        let active_word_doc = root.join("Budget2026.docx");
+
+        let mut tree = MockTree::new();
+        tree.add_dir(
+            &root,
+            true,
+            false,
+            vec![
+                ("~$CloudOrphan.docx", cloud_stub.clone()),
+                ("~$StaleBudget.xlsx", stale_local.clone()),
+                ("StaleBudget.xlsx", stale_doc.clone()),
+                ("~$ActiveExcel.xlsx", active_lock_open.clone()),
+                ("~$dget2026.docx", active_word_lock.clone()),
+                ("Budget2026.docx", active_word_doc.clone()),
+            ],
+        );
+        // 1. Dehydrated cloud-only `~$` placeholder synced from SharePoint -> ignored.
+        tree.add_file(
+            &cloud_stub,
+            162,
+            false,
+            Some(FilePlaceholderMeta {
+                on_disk: 0,
+                modified: 0,
+                is_in_sync: true,
+                dehydrated_flag: true,
+            }),
+        );
+        // 2. Hydrated/plain stale `~$` file whose companion is not open -> ignored.
+        tree.add_file(&stale_local, 165, false, None);
+        tree.add_file(&stale_doc, 12_000, false, None);
+        // 3. Active Excel lock where the `~$` file itself has an open handle -> flagged.
+        tree.add_file(&active_lock_open, 165, false, None);
+        tree.in_use.insert(active_lock_open.clone());
+        // 4. Active Word lock where Word truncated 2 chars and holds the companion open -> flagged.
+        tree.add_file(&active_word_lock, 162, false, None);
+        tree.add_file(
+            &active_word_doc,
+            24_000,
+            false,
+            Some(FilePlaceholderMeta {
+                on_disk: 24_000,
+                modified: 0,
+                is_in_sync: true,
+                dehydrated_flag: false,
+            }),
+        );
+        tree.in_use.insert(active_word_doc.clone());
+
+        let (audit, plan) = walk_and_plan(&root, None, true, &mut tree);
+        assert_eq!(
+            audit.office_lock_files,
+            vec![PathBuf::from("~$ActiveExcel.xlsx"), PathBuf::from("~$dget2026.docx")]
+        );
+        // Dehydrated cloud `~$` stub is still scheduled for clean scrub removal.
+        assert!(plan
+            .file_actions
+            .contains(&planner::FileScrubAction::RemoveDehydratedStub(cloud_stub)));
+        // Single-pass invariant still holds.
+        for (path, visits) in &tree.attr_visits {
+            assert_eq!(*visits, 1, "entry_attrs visited {} more than once", path.display());
+        }
+        for (path, visits) in &tree.file_inspect_visits {
+            assert_eq!(*visits, 1, "inspect_file opened {} more than once", path.display());
+        }
+    }
+
+    #[test]
+    fn office_lock_companion_matching_handles_excel_and_word_truncation() {
+        assert!(planner::office_lock_matches_companion("~$Budget.xlsx", "Budget.xlsx"));
+        assert!(planner::office_lock_matches_companion(
+            "~$dget2026.docx",
+            "Budget2026.docx"
+        ));
+        assert!(planner::office_lock_matches_companion("~$eport.docx", "Report.docx"));
+        assert!(!planner::office_lock_matches_companion(
+            "~$eport.docx",
+            "AnnualReport.docx"
+        ));
+        assert!(!planner::office_lock_matches_companion(
+            "~$Budget.xlsx",
+            "~$Budget.xlsx"
+        ));
     }
 }

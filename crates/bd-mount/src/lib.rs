@@ -41,6 +41,13 @@ pub fn is_placeholder_in_sync(path: &std::path::Path) -> bool {
     bd_cloudfiles::is_placeholder_in_sync(path)
 }
 
+/// Hydrates a dehydrated Cloud Files file placeholder on demand so its full bytes
+/// are cached locally and Explorer updates its icon from cloud to local in-sync.
+#[cfg(windows)]
+pub fn hydrate_placeholder(path: &std::path::Path) -> Result<bool, String> {
+    bd_cloudfiles::hydrate_placeholder(path)
+}
+
 /// Reads every file of `folder`, which downloads those kept online only.
 /// On Windows, for a helper process, never the one serving the folder.
 #[cfg(any(windows, target_os = "linux"))]
@@ -155,6 +162,7 @@ pub fn set_folder_place(
     }
     bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_PLACE_FILE), place.to_string_lossy().as_bytes())
         .map_err(|_| NameError::Invalid)?;
+    clear_reconciled_anchor(data_dir);
     // Remove the former folder only AFTER validating and persisting the new place (and only if empty).
     if wanted != former {
         let _ = std::fs::remove_dir(&former);
@@ -214,6 +222,7 @@ pub fn rename_folder(
     }
     bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_NAME_FILE), name.as_bytes())
         .map_err(|_| NameError::Invalid)?;
+    clear_reconciled_anchor(data_dir);
     // Remove the former empty folder only AFTER validation and write succeed.
     if wanted != former {
         let _ = std::fs::remove_dir(&former);
@@ -270,40 +279,241 @@ pub fn adopt_existing_folder(
         .map_err(|_| NameError::Invalid)?;
     bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_NAME_FILE), raw_name.as_bytes())
         .map_err(|_| NameError::Invalid)?;
+    clear_reconciled_anchor(data_dir);
     Ok(parent.join(raw_name))
 }
 
-/// Resets the account's folder location and name back to BetterDrive's defaults
-/// (e.g. when reverting an in-place OneDrive takeover so re-enabling BetterDrive
-/// does not collide with live OneDrive).
+fn is_generic_default_folder_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.eq_ignore_ascii_case(DEFAULT_FOLDER_NAME) {
+        return true;
+    }
+    let prefix_len = DEFAULT_FOLDER_NAME.len();
+    trimmed.len() > prefix_len + 1
+        && trimmed[..prefix_len].eq_ignore_ascii_case(DEFAULT_FOLDER_NAME)
+        && trimmed.as_bytes()[prefix_len] == b' '
+        && trimmed[prefix_len + 1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn can_use_name_under_home(
+    data_dir: &std::path::Path,
+    home: &std::path::Path,
+    former: &std::path::Path,
+    candidate: &str,
+) -> bool {
+    let wanted = home.join(candidate);
+    if paths_overlap(&wanted, former) {
+        return false;
+    }
+    let empty_folder = || std::fs::read_dir(&wanted).is_ok_and(|mut entries| entries.next().is_none());
+    if wanted.symlink_metadata().is_ok() && !empty_folder() {
+        return false;
+    }
+    !bd_ffi::profiles::all(&bd_ffi::profiles::shared_dir(data_dir))
+        .iter()
+        .any(|other| {
+            other != data_dir
+                && (folder_name(other).eq_ignore_ascii_case(candidate)
+                    || paths_overlap(&folder_path(other, home), &wanted))
+        })
+}
+
+fn push_unique_candidate(out: &mut Vec<String>, candidate: &str) {
+    if let Ok(cleaned) = clean_folder_name(candidate) {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&cleaned)) {
+            out.push(cleaned);
+        }
+    }
+}
+
+/// Resets the account's folder location back to BetterDrive's home directory
+/// while preserving a meaningful non-colliding folder name (such as a SharePoint
+/// library title or `BetterDrive - <Org>`) so re-enabling does not degrade into
+/// a generic `BetterDrive N` slot name or collide with live OneDrive.
 pub fn reset_folder_location(data_dir: &std::path::Path, home: &std::path::Path) -> std::path::PathBuf {
+    let former = folder_path(data_dir, home);
+    let prev_name = std::fs::read_to_string(data_dir.join(FOLDER_NAME_FILE))
+        .ok()
+        .and_then(|s| clean_folder_name(&s).ok())
+        .filter(|name| !is_generic_default_folder_name(name));
+    let library_title = bd_ffi::library::load(data_dir).and_then(|lib| clean_folder_name(&lib.title).ok());
+
     let _ = std::fs::remove_file(data_dir.join(FOLDER_PLACE_FILE));
     let _ = std::fs::remove_file(data_dir.join(FOLDER_NAME_FILE));
+    clear_reconciled_anchor(data_dir);
+
+    let mut candidates = Vec::new();
+    if let Some(ref title) = library_title {
+        push_unique_candidate(&mut candidates, title);
+    }
+    if let Some(ref prev) = prev_name {
+        const OD_PREFIX: &str = "onedrive - ";
+        if prev.len() > OD_PREFIX.len() && prev[..OD_PREFIX.len()].eq_ignore_ascii_case(OD_PREFIX) {
+            let org = prev[OD_PREFIX.len()..].trim();
+            if !org.is_empty() {
+                push_unique_candidate(&mut candidates, &format!("{DEFAULT_FOLDER_NAME} - {org}"));
+            }
+        }
+        push_unique_candidate(&mut candidates, prev);
+    }
+    for base in [library_title.as_deref(), prev_name.as_deref()].into_iter().flatten() {
+        push_unique_candidate(&mut candidates, &format!("{base} ({DEFAULT_FOLDER_NAME})"));
+    }
+
+    if let Some(chosen) = candidates
+        .into_iter()
+        .find(|candidate| can_use_name_under_home(data_dir, home, &former, candidate))
+    {
+        let _ = bd_model::private_fs::write_private_atomic(&data_dir.join(FOLDER_NAME_FILE), chosen.as_bytes());
+    }
+
     folder_path(data_dir, home)
+}
+
+const RECONCILED_ANCHOR_FILE: &str = "reconciled-anchor.json";
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+fn normalized_folder_key(folder: &std::path::Path) -> String {
+    let raw = folder.to_string_lossy();
+    if cfg!(windows) {
+        raw.to_lowercase()
+    } else {
+        raw.into_owned()
+    }
+}
+
+#[cfg(any(windows, all(test, target_os = "linux")))]
+fn canonical_hidden_folders(hidden_folders: &[String]) -> Vec<String> {
+    let mut out = hidden_folders.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Removes any persisted Cloud Files reconcile watermark for this account so
+/// the next engine startup performs a full reconcile.
+pub(crate) fn clear_reconciled_anchor(data_dir: &std::path::Path) {
+    let _ = std::fs::remove_file(data_dir.join(RECONCILED_ANCHOR_FILE));
+}
+
+/// Loads the last cleanly reconciled database `change_seq` when `drive_id`,
+/// `folder`, and `hidden_folders` still match the mounted root.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(crate) fn load_reconciled_anchor(
+    data_dir: &std::path::Path,
+    drive_id: i64,
+    folder: &std::path::Path,
+    hidden_folders: &[String],
+) -> Option<i64> {
+    let bytes = match std::fs::read(data_dir.join(RECONCILED_ANCHOR_FILE)) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::debug!(
+                target: "bd::mount",
+                drive_id,
+                reason = "anchor_file_unreadable",
+                err = %err,
+                "reconciled anchor miss"
+            );
+            return None;
+        }
+    };
+    let val: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(err) => {
+            tracing::warn!(
+                target: "bd::mount",
+                drive_id,
+                reason = "anchor_json_invalid",
+                err = %err,
+                "reconciled anchor miss"
+            );
+            return None;
+        }
+    };
+    let Some(saved_drive_id) = val.get("drive_id").and_then(|v| v.as_i64()) else {
+        tracing::warn!(target: "bd::mount", drive_id, reason = "missing_drive_id", "reconciled anchor miss");
+        return None;
+    };
+    let Some(saved_anchor) = val.get("anchor").and_then(|v| v.as_i64()) else {
+        tracing::warn!(target: "bd::mount", drive_id, reason = "missing_anchor", "reconciled anchor miss");
+        return None;
+    };
+    let Some(saved_folder) = val.get("folder").and_then(|v| v.as_str()) else {
+        tracing::warn!(target: "bd::mount", drive_id, reason = "missing_folder", "reconciled anchor miss");
+        return None;
+    };
+    let saved_hidden: Vec<String> = val
+        .get("hidden_folders")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    if saved_drive_id != drive_id
+        || saved_anchor <= 0
+        || saved_folder != normalized_folder_key(folder)
+        || saved_hidden != canonical_hidden_folders(hidden_folders)
+    {
+        tracing::info!(
+            target: "bd::mount",
+            drive_id,
+            saved_drive_id,
+            saved_anchor,
+            folder_changed = saved_folder != normalized_folder_key(folder),
+            hidden_changed = saved_hidden != canonical_hidden_folders(hidden_folders),
+            "reconciled anchor invalidated"
+        );
+        return None;
+    }
+    tracing::debug!(target: "bd::mount", drive_id, anchor = saved_anchor, "reconciled anchor loaded");
+    Some(saved_anchor)
+}
+
+/// Persists the latest cleanly reconciled database `change_seq` for `drive_id`.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(crate) fn save_reconciled_anchor(
+    data_dir: &std::path::Path,
+    drive_id: i64,
+    anchor: i64,
+    folder: &std::path::Path,
+    hidden_folders: &[String],
+) {
+    if anchor <= 0 {
+        return;
+    }
+    let payload = serde_json::json!({
+        "drive_id": drive_id,
+        "anchor": anchor,
+        "folder": normalized_folder_key(folder),
+        "hidden_folders": canonical_hidden_folders(hidden_folders),
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = bd_model::private_fs::write_private_atomic(&data_dir.join(RECONCILED_ANCHOR_FILE), &bytes);
+    }
 }
 
 /// Persists relative paths whose Windows `PinState::Pinned` should be restored
 /// immediately after the first Cloud Files `reconcile()` creates placeholders.
-#[cfg(windows)]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub fn save_pending_pins(data_dir: &std::path::Path, pins: &[std::path::PathBuf]) {
     let path = data_dir.join("pending-pins.json");
     if pins.is_empty() {
         let _ = std::fs::remove_file(&path);
         return;
     }
+    clear_reconciled_anchor(data_dir);
     if let Ok(bytes) = serde_json::to_vec(pins) {
         let _ = std::fs::write(&path, bytes);
     }
 }
 
-/// Loads and clears any pending post-takeover pin paths for this account.
-#[cfg(windows)]
-pub(crate) fn take_pending_pins(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+/// Loads any pending post-takeover pin paths for this account without deleting
+/// `pending-pins.json`, so unapplied paths can be retried on later refreshes.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(crate) fn load_pending_pins(data_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let path = data_dir.join("pending-pins.json");
     let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
     };
-    let _ = std::fs::remove_file(&path);
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
@@ -389,5 +599,121 @@ mod tests {
         // Another BetterDrive account must not overlap the adopted root.
         let second = bd_ffi::profiles::add(&data).unwrap();
         assert_eq!(adopt_existing_folder(&second, &home, &od), Err(NameError::Taken));
+    }
+
+    #[test]
+    fn reset_folder_location_preserves_sharepoint_library_name_without_colliding() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+        std::fs::create_dir_all(&data).unwrap();
+        let lib_dir = bd_ffi::profiles::add(&data).unwrap();
+        let third_dir = bd_ffi::profiles::add(&data).unwrap();
+        std::fs::write(
+            third_dir.join(bd_ffi::library::FILE),
+            br#"{"driveId":"b!drive","listId":"list-1","title":"Codex Cloud - Documents","webUrl":"https://contoso.sharepoint.com/sites/Codex","email":"user@example.com","accountProfile":1}"#,
+        )
+        .unwrap();
+
+        let sp_root = home.join("CODEXTIME").join("Codex Cloud - Documents");
+        std::fs::create_dir_all(&sp_root).unwrap();
+        assert_eq!(adopt_existing_folder(&third_dir, &home, &sp_root), Ok(sp_root));
+
+        let reset = reset_folder_location(&third_dir, &home);
+        assert_eq!(reset, home.join("Codex Cloud - Documents"));
+        assert_eq!(folder_name(&third_dir), "Codex Cloud - Documents");
+        let _ = lib_dir;
+    }
+
+    #[test]
+    fn reset_folder_location_derives_org_name_when_onedrive_lives_in_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+        std::fs::create_dir_all(&data).unwrap();
+        let od = home.join("OneDrive - CODEXTIME");
+        std::fs::create_dir_all(&od).unwrap();
+        std::fs::write(od.join("kept.txt"), b"x").unwrap();
+
+        assert_eq!(adopt_existing_folder(&data, &home, &od), Ok(od));
+        let reset = reset_folder_location(&data, &home);
+        assert_eq!(reset, home.join("BetterDrive - CODEXTIME"));
+        assert_eq!(folder_name(&data), "BetterDrive - CODEXTIME");
+    }
+
+    #[test]
+    fn reset_folder_location_avoids_existing_nonempty_folder_in_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, home) = (dir.path().join("data"), dir.path().join("home"));
+        std::fs::create_dir_all(&data).unwrap();
+        let lib_dir = bd_ffi::profiles::add(&data).unwrap();
+        std::fs::write(
+            lib_dir.join(bd_ffi::library::FILE),
+            br#"{"driveId":"b!drive","listId":"list-1","title":"Codex Cloud - Documents","webUrl":"https://contoso.sharepoint.com/sites/Codex","email":"user@example.com","accountProfile":1}"#,
+        )
+        .unwrap();
+
+        let sp_root = home.join("CODEXTIME").join("Codex Cloud - Documents");
+        std::fs::create_dir_all(&sp_root).unwrap();
+        let occupied = home.join("Codex Cloud - Documents");
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("user-file.txt"), b"keep").unwrap();
+
+        assert_eq!(adopt_existing_folder(&lib_dir, &home, &sp_root), Ok(sp_root));
+        let reset = reset_folder_location(&lib_dir, &home);
+        assert_eq!(reset, home.join("Codex Cloud - Documents (BetterDrive)"));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn pending_pins_persist_across_loads_and_clear_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_pending_pins(dir.path()).is_empty());
+
+        let initial = vec![
+            std::path::PathBuf::from("Docs/report.docx"),
+            std::path::PathBuf::from("Archive/nested/spec.pdf"),
+        ];
+        save_pending_pins(dir.path(), &initial);
+
+        // Non-destructive load keeps pending-pins.json on disk for retries.
+        assert_eq!(load_pending_pins(dir.path()), initial);
+        assert_eq!(load_pending_pins(dir.path()), initial);
+        assert!(dir.path().join("pending-pins.json").is_file());
+
+        // Saving only remaining paths shrinks the queue.
+        let remaining = vec![std::path::PathBuf::from("Archive/nested/spec.pdf")];
+        save_pending_pins(dir.path(), &remaining);
+        assert_eq!(load_pending_pins(dir.path()), remaining);
+
+        // Saving an empty slice removes pending-pins.json cleanly.
+        save_pending_pins(dir.path(), &[]);
+        assert!(!dir.path().join("pending-pins.json").exists());
+        assert!(load_pending_pins(dir.path()).is_empty());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn reconciled_anchor_round_trips_and_invalidates_on_folder_or_hidden_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("SharePoint");
+        let hidden = vec!["b".to_owned(), "a".to_owned()];
+
+        assert_eq!(load_reconciled_anchor(dir.path(), 7, &folder, &hidden), None);
+        save_reconciled_anchor(dir.path(), 7, 42, &folder, &hidden);
+
+        // Matches regardless of hidden-folder ordering.
+        assert_eq!(
+            load_reconciled_anchor(dir.path(), 7, &folder, &["a".to_owned(), "b".to_owned()]),
+            Some(42)
+        );
+        // Rejects mismatched drive ID, folder, or hidden folders.
+        assert_eq!(load_reconciled_anchor(dir.path(), 8, &folder, &hidden), None);
+        assert_eq!(
+            load_reconciled_anchor(dir.path(), 7, &dir.path().join("Other"), &hidden),
+            None
+        );
+        assert_eq!(load_reconciled_anchor(dir.path(), 7, &folder, &["a".to_owned()]), None);
+
+        clear_reconciled_anchor(dir.path());
+        assert_eq!(load_reconciled_anchor(dir.path(), 7, &folder, &hidden), None);
     }
 }

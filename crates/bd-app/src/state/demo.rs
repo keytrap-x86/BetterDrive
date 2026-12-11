@@ -105,6 +105,7 @@ impl AppState {
         };
         Self {
             bridge: None,
+            closed: false,
             settings,
             status: Status::info(read_summary((66_923, 0))),
             busy: false,
@@ -161,6 +162,8 @@ impl AppState {
                 log_seq: 0,
                 reading_items: 0,
                 reading_total: 0,
+                total_items: Some(if second { 12_480 } else { 66_923 }),
+                total_items_in_flight: false,
                 folder_enabled: Some(true),
                 folder_place: None,
                 place_changed: false,
@@ -206,6 +209,8 @@ impl AppState {
                     bytes: 18_400_000_000,
                 },
                 disk_usage_gen: 0,
+                disk_usage_in_flight: false,
+                last_disk_usage_at: None,
             },
             updates: UpdateState {
                 launch_at_login: false,
@@ -217,6 +222,7 @@ impl AppState {
                 update_asked: false,
                 update_note: None,
                 manual_updates: false,
+                unseen_crash: None,
             },
             migration: MigrationState {
                 onedrive_refresh: OneDriveRefreshGate::default(),

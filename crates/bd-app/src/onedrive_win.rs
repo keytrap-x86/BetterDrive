@@ -36,8 +36,7 @@ use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VAL
 use winreg::RegKey;
 
 use crate::host::{
-    DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveDiscovery, OneDriveFound, ProfileFolder,
-    SelectiveSyncExclusion,
+    DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveFound, ProfileFolder, SelectiveSyncExclusion,
 };
 
 /// Passed by the uninstaller: revert active takeovers, restore migrated Known
@@ -284,11 +283,26 @@ fn terminate_pids(pids: &[u32]) {
     }
 }
 
+/// Returns `true` when Windows Task Manager's `StartupApproved\Run\OneDrive` entry
+/// explicitly marks OneDrive disabled (first byte odd, e.g. `0x03`).
+fn is_startup_approved_disabled() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(STARTUP_APPROVED_RUN_KEY, KEY_READ)
+        .and_then(|key| key.get_raw_value(RUN_NAME))
+        .ok()
+        .and_then(|v| v.bytes.first().copied())
+        .is_some_and(|first| first & 1 == 1)
+}
+
 fn run_command() -> Option<String> {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN_KEY, KEY_READ)
         .and_then(|key| key.get_value::<String, _>(RUN_NAME))
         .ok()
+}
+
+fn has_active_run_autostart() -> bool {
+    run_command().is_some() && !is_startup_approved_disabled()
 }
 
 /// Decodes `schtasks /XML` output which Windows often emits as UTF-16LE.
@@ -389,11 +403,15 @@ fn task_enabled(name: &str) -> bool {
     !xml.contains("<enabled>false</enabled>")
 }
 
-fn has_enabled_startup_task() -> bool {
+fn enabled_startup_tasks() -> Vec<String> {
     onedrive_task_names()
         .into_iter()
-        .filter(|name| name.to_ascii_lowercase().contains("startup"))
-        .any(|name| task_enabled(&name))
+        .filter(|name| name.to_ascii_lowercase().contains("startup") && task_enabled(name))
+        .collect()
+}
+
+fn has_enabled_startup_task() -> bool {
+    !enabled_startup_tasks().is_empty()
 }
 
 fn disable_onedrive_tasks() -> Vec<String> {
@@ -409,6 +427,50 @@ fn disable_onedrive_tasks() -> Vec<String> {
             .is_ok_and(|s| s.success());
         if ok {
             disabled.push(name);
+        }
+    }
+    disabled
+}
+
+/// Prompts Windows UAC (`runas`) to disable administrator-owned OneDrive scheduled tasks
+/// (such as `\OneDrive Per-Machine Startup Task` or elevated-installer startup tasks)
+/// that reject non-elevated `schtasks /Change /DISABLE`.
+fn disable_tasks_elevated(tasks: &[String]) -> Vec<String> {
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let mut disabled = Vec::new();
+    let verb = wide_str("runas");
+    let file = wide_str("schtasks.exe");
+    for name in tasks {
+        // Guard against unexpected quotes or control chars in task names before building args.
+        if name.is_empty() || name.contains('"') || name.chars().any(char::is_control) {
+            continue;
+        }
+        let params = wide_str(&format!("/Change /TN \"{name}\" /DISABLE"));
+        // SAFETY: `SHELLEXECUTEINFOW` is a plain C POD struct where all-zeros is a valid initial state.
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = SW_HIDE;
+        // SAFETY: All pointers in `info` reference NUL-terminated UTF-16 buffers that outlive
+        // the `ShellExecuteExW` call; returned `hProcess` is waited on and closed below.
+        let launched = unsafe { ShellExecuteExW(&mut info) != 0 };
+        if launched && !info.hProcess.is_null() {
+            // SAFETY: Valid process handle returned by `ShellExecuteExW` with `SEE_MASK_NOCLOSEPROCESS`.
+            unsafe {
+                let _ = WaitForSingleObject(info.hProcess, 15_000);
+                CloseHandle(info.hProcess);
+            }
+        }
+        if !task_enabled(name) {
+            disabled.push(name.clone());
+        } else if !launched {
+            // User cancelled UAC or elevation is unavailable — stop prompting for additional tasks.
+            break;
         }
     }
     disabled
@@ -638,12 +700,26 @@ struct SyncEngineMount {
 struct DiscoveredSharePointLib {
     folder: PathBuf,
     email: Option<String>,
+    account_key_name: Option<String>,
     web_url: Option<String>,
     site_id: Option<String>,
     web_id: Option<String>,
     list_id: Option<String>,
     site_title: Option<String>,
     library_title: Option<String>,
+}
+
+/// Returns `%LOCALAPPDATA%\Microsoft\OneDrive\settings\<key_name>\SyncEngineDatabase.db`
+/// when present on disk (opened strictly read-only during migration).
+fn sync_engine_db_path(account_key_name: &str) -> Option<PathBuf> {
+    let local_app_data = dirs::data_local_dir()?;
+    let db = local_app_data
+        .join("Microsoft")
+        .join("OneDrive")
+        .join("settings")
+        .join(account_key_name)
+        .join("SyncEngineDatabase.db");
+    db.is_file().then_some(db)
 }
 
 /// Reads `HKCU\SOFTWARE\SyncEngines\Providers\OneDrive\*` to map mount paths to
@@ -748,6 +824,7 @@ fn discover_sharepoint_libraries(
                     libs.push(DiscoveredSharePointLib {
                         folder: p,
                         email: acc.email.clone(),
+                        account_key_name: Some(acc.key_name.clone()),
                         web_url: matched_ini.and_then(|e| e.url_namespace.clone()),
                         site_id: matched_ini.and_then(|e| e.site_id.clone()),
                         web_id: matched_ini.and_then(|e| e.web_id.clone()),
@@ -755,6 +832,36 @@ fn discover_sharepoint_libraries(
                         site_title: matched_ini.and_then(|e| e.site_title.clone()),
                         library_title: matched_ini.and_then(|e| e.library_title.clone()),
                     });
+                }
+            }
+        }
+        // Fallback: `Accounts\Business*\Tenants\<TenantName>` lists synced SharePoint library
+        // folders as value names even when `ScopeIdToMountPointPathCache` omits an entry.
+        let tenants_path = format!(r"{ONEDRIVE_KEY}\Accounts\{}\Tenants", acc.key_name);
+        if let Ok(tenants) = hkcu.open_subkey_with_flags(&tenants_path, KEY_READ) {
+            for tenant_name in tenants.enum_keys().flatten() {
+                let Ok(tenant_key) = tenants.open_subkey_with_flags(&tenant_name, KEY_READ) else {
+                    continue;
+                };
+                for (val_name, _) in tenant_key.enum_values().flatten() {
+                    let trimmed = val_name.trim().trim_matches('"');
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let p = PathBuf::from(trimmed);
+                    if p.is_dir() && !already_known(&p, &libs) {
+                        libs.push(DiscoveredSharePointLib {
+                            folder: p,
+                            email: acc.email.clone(),
+                            account_key_name: Some(acc.key_name.clone()),
+                            web_url: None,
+                            site_id: None,
+                            web_id: None,
+                            list_id: None,
+                            site_title: None,
+                            library_title: None,
+                        });
+                    }
                 }
             }
         }
@@ -783,10 +890,13 @@ fn discover_sharepoint_libraries(
             .is_some_and(|t| t.eq_ignore_ascii_case("teamsite"))
             && !already_known(&se.mount_point, &libs)
         {
-            let email = accounts.iter().find(|a| a.is_business).and_then(|a| a.email.clone());
+            let biz = accounts.iter().find(|a| a.is_business);
+            let email = biz.and_then(|a| a.email.clone());
+            let account_key_name = biz.map(|a| a.key_name.clone());
             libs.push(DiscoveredSharePointLib {
                 folder: se.mount_point.clone(),
                 email,
+                account_key_name,
                 web_url: se.url_namespace.clone(),
                 site_id: se.site_id.clone(),
                 web_id: se.web_id.clone(),
@@ -830,8 +940,20 @@ fn build_detected_drive(
     open_office_apps: &[String],
     gpo_policies: &[String],
     sync_roots: &[bd_cloudfiles::takeover::SyncRootRecord],
+    run_audit: bool,
 ) -> DetectedDrive {
-    let audit = bd_cloudfiles::takeover::audit_folder_with_sync_roots(&folder, sync_roots);
+    let audit = if run_audit {
+        bd_cloudfiles::takeover::audit_folder_with_sync_roots(&folder, sync_roots)
+    } else {
+        bd_cloudfiles::takeover::FolderAudit {
+            root: folder.clone(),
+            sync_root: sync_roots
+                .iter()
+                .find(|r| bd_cloudfiles::takeover::same_path_ci(&r.path, &folder))
+                .cloned(),
+            ..bd_cloudfiles::takeover::FolderAudit::default()
+        }
+    };
     let mut warnings = Vec::new();
     if audit.personal_vault_present {
         warnings.push(rust_i18n::t!("wizard.warn_personal_vault").into_owned());
@@ -879,35 +1001,55 @@ fn build_detected_drive(
         personal_vault: audit.personal_vault_present,
         office_locks: audit.office_lock_files.len(),
         can_take_over_in_place,
+        audit_pending: !run_audit,
         warnings,
         ..DetectedDrive::default()
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinDiscoveryScope {
+    StatusOnly,
+    QuickInventory,
+    WithDriveAudit,
+}
+
 pub fn find() -> Option<OneDriveFound> {
-    find_with_scope(OneDriveDiscovery::WithDriveAudit)
+    find_with_scope(WinDiscoveryScope::WithDriveAudit)
+}
+
+pub fn find_quick() -> Option<OneDriveFound> {
+    find_with_scope(WinDiscoveryScope::QuickInventory)
 }
 
 pub fn find_status() -> Option<OneDriveFound> {
-    find_with_scope(OneDriveDiscovery::StatusOnly)
+    find_with_scope(WinDiscoveryScope::StatusOnly)
 }
 
-fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
+fn find_with_scope(scope: WinDiscoveryScope) -> Option<OneDriveFound> {
     exe()?;
-    let with_audit = scope == OneDriveDiscovery::WithDriveAudit;
+    let include_drives = matches!(
+        scope,
+        WinDiscoveryScope::QuickInventory | WinDiscoveryScope::WithDriveAudit
+    );
+    let with_audit = scope == WinDiscoveryScope::WithDriveAudit;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let accounts_raw = onedrive_accounts_raw();
     let sync_mounts = sync_engine_mount_info();
-    let (is_running, open_office_apps) = detect_running_processes(with_audit);
-    let gpo_policies = if with_audit { detect_gpo_policies() } else { Vec::new() };
-    let sync_roots = if with_audit {
+    let (is_running, open_office_apps) = detect_running_processes(include_drives);
+    let gpo_policies = if include_drives {
+        detect_gpo_policies()
+    } else {
+        Vec::new()
+    };
+    let sync_roots = if include_drives {
         bd_cloudfiles::takeover::list_sync_roots().unwrap_or_default()
     } else {
         Vec::new()
     };
     let mut found = OneDriveFound {
         running: is_running,
-        autostart: run_command().is_some() || has_enabled_startup_task(),
+        autostart: has_active_run_autostart() || has_enabled_startup_task(),
         open_office_apps: open_office_apps.clone(),
         gpo_policies: gpo_policies.clone(),
         ..OneDriveFound::default()
@@ -923,7 +1065,7 @@ fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
             found.folders.push(acc.folder.clone());
         }
         roots.push((acc.email.clone(), acc.folder.clone()));
-        if with_audit {
+        if include_drives {
             let se_url = sync_mounts
                 .iter()
                 .find(|se| same_path(&se.mount_point, &acc.folder))
@@ -934,7 +1076,7 @@ fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
                 .map(|n| n.to_string_lossy().into_owned())
                 .or_else(|| acc.display_name.clone())
                 .unwrap_or_else(|| acc.key_name.clone());
-            found.drives.push(build_detected_drive(
+            let mut drive = build_detected_drive(
                 if acc.is_business {
                     DetectedDriveKind::Business
                 } else {
@@ -949,14 +1091,17 @@ fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
                 &open_office_apps,
                 &gpo_policies,
                 &sync_roots,
-            ));
+                with_audit,
+            );
+            drive.onedrive_db = sync_engine_db_path(&acc.key_name);
+            found.drives.push(drive);
         }
     }
     for lib in discover_sharepoint_libraries(&accounts_raw, &sync_mounts) {
         if !found.folders.iter().any(|f| same_path(f, &lib.folder)) {
             found.folders.push(lib.folder.clone());
         }
-        if with_audit {
+        if include_drives {
             let label = lib
                 .folder
                 .file_name()
@@ -974,12 +1119,14 @@ fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
                 &open_office_apps,
                 &gpo_policies,
                 &sync_roots,
+                with_audit,
             );
             drive.site_id = lib.site_id;
             drive.web_id = lib.web_id;
             drive.list_id = lib.list_id;
             drive.site_title = lib.site_title.or(Some(parsed_site));
             drive.library_title = lib.library_title.or(parsed_lib);
+            drive.onedrive_db = lib.account_key_name.as_deref().and_then(sync_engine_db_path);
             found.drives.push(drive);
         }
     }
@@ -1444,8 +1591,12 @@ fn restore_startup_approved(previous: Option<&[u8]>) {
     }
 }
 
-/// Unpins OneDrive's Explorer Navigation Pane CLSIDs (`System.IsPinnedToNameSpaceTree = 0`)
-/// so Explorer stops showing dead duplicate OneDrive sidebar icons that relaunch `OneDrive.exe`.
+/// Unpins OneDrive's and SharePoint's Explorer Navigation Pane CLSIDs
+/// (`System.IsPinnedToNameSpaceTree = 0`) so Explorer stops showing dead duplicate
+/// sidebar icons that COM-relaunch `OneDrive.exe`.
+///
+/// Caller notifies the shell AFTER OneDrive has exited so Explorer does not
+/// immediately re-activate OneDrive's shell extension mid-shutdown.
 fn unpin_onedrive_nav_clsids() -> Vec<String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let Ok(ns) = hkcu.open_subkey_with_flags(DESKTOP_NAMESPACE_KEY, KEY_READ) else {
@@ -1456,6 +1607,15 @@ fn unpin_onedrive_nav_clsids() -> Vec<String> {
         .into_iter()
         .filter(|r| r.is_betterdrive())
         .map(|r| r.path)
+        .collect();
+    // Collect OneDrive/SharePoint mountpoints & their tenant parent dirs (e.g. `C:\Users\Me\ACME`
+    // for `C:\Users\Me\ACME\Site - Documents`) so organization SharePoint CLSIDs are also caught.
+    let od_mount_paths: Vec<PathBuf> = sync_engine_mount_info()
+        .into_iter()
+        .flat_map(|m| {
+            let parent = m.mount_point.parent().map(Path::to_path_buf);
+            std::iter::once(m.mount_point).chain(parent)
+        })
         .collect();
     let mut unpinned = Vec::new();
     for guid in ns.enum_keys().flatten() {
@@ -1473,9 +1633,24 @@ fn unpin_onedrive_nav_clsids() -> Vec<String> {
         {
             continue;
         }
+        let icon_path = clsid
+            .open_subkey_with_flags("DefaultIcon", KEY_READ)
+            .and_then(|k| k.get_value::<String, _>(""))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let inproc_path = clsid
+            .open_subkey_with_flags("InProcServer32", KEY_READ)
+            .and_then(|k| k.get_value::<String, _>(""))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let bag_matches_od = !bag_path.is_empty() && od_mount_paths.iter().any(|p| same_path(p, Path::new(&bag_path)));
         let is_onedrive_clsid = guid.eq_ignore_ascii_case("{018D5C66-4533-4307-9B53-224DE2ED1FE6}")
             || default_name.to_ascii_lowercase().contains("onedrive")
-            || bag_path.to_ascii_lowercase().contains("onedrive");
+            || bag_path.to_ascii_lowercase().contains("onedrive")
+            || icon_path.contains("onedrive")
+            || inproc_path.contains("onedrive")
+            || inproc_path.contains("filesyncshell")
+            || bag_matches_od;
         if !is_onedrive_clsid {
             continue;
         }
@@ -1483,9 +1658,6 @@ fn unpin_onedrive_nav_clsids() -> Vec<String> {
         if pinned != 0 && clsid.set_value("System.IsPinnedToNameSpaceTree", &0u32).is_ok() {
             unpinned.push(guid);
         }
-    }
-    if !unpinned.is_empty() {
-        notify_shell_refresh();
     }
     unpinned
 }
@@ -1625,11 +1797,19 @@ pub fn clear_takeover_record(account_data_dir: &Path) {
 /// Shared per-account takeover cleanup used by both the in-app "Revert to OneDrive"
 /// action and the headless Windows uninstaller.
 ///
-/// Scrubs any surviving BetterDrive placeholders on `taken_folder`, clears queued
-/// post-takeover pins, resets the account's folder location back to BetterDrive's
-/// default, and removes `takeover-state.json`. Returns the reset default folder path
-/// when the user's home directory is available.
+/// Records the reset requirement, removes OneDrive's folder identity sentinel
+/// (`.849C9593-D756-4E56-8D6E-42412F2A707B`), scrubs any surviving BetterDrive
+/// placeholders on `taken_folder`, clears queued post-takeover pins, resets the
+/// account's folder location back to BetterDrive's default, and removes
+/// `takeover-state.json`. Returns the reset default folder path when the user's
+/// home directory is available.
 pub fn cleanup_takeover_account(account_data_dir: &Path, taken_folder: &Path) -> Option<PathBuf> {
+    let existing_sync_root_id = load_takeover_record(account_data_dir).and_then(|r| r.unregistered_sync_root_id);
+    #[cfg(test)]
+    neutralize_after_takeover_in(account_data_dir, taken_folder, existing_sync_root_id.as_deref(), None);
+    #[cfg(not(test))]
+    neutralize_after_takeover(account_data_dir, taken_folder, existing_sync_root_id.as_deref());
+
     let report = bd_cloudfiles::takeover::scrub_remaining_placeholders(taken_folder);
     if !report.locked_foreign_placeholders.is_empty() {
         eprintln!(
@@ -1690,6 +1870,11 @@ fn restore_on_uninstall_with(
         restored_anything = true;
     }
 
+    if crate::takeover_journal::has_active_takeover(shared_root) {
+        restored_anything = true;
+    }
+    crate::takeover_journal::clear_journal(shared_root);
+
     if migrated_path(shared_root).is_file() {
         match restore_folders(shared_root) {
             Ok(restored) => {
@@ -1703,7 +1888,7 @@ fn restore_on_uninstall_with(
         }
     }
 
-    if stopped(shared_root) {
+    if stopped(shared_root) || crate::onedrive_reset::is_required(shared_root) {
         match restore_onedrive(shared_root) {
             Ok(()) => {
                 restored_anything = true;
@@ -1721,10 +1906,228 @@ fn restore_on_uninstall_with(
     restored_anything
 }
 
+fn onedrive_settings_root() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("Microsoft").join("OneDrive").join("settings"))
+}
+
+/// Resolves the OneDrive account key(s) (`Business1`, `Personal`, …) associated
+/// with `folder` from its Windows Cloud Files `SyncRootId` and `HKCU\Software\Microsoft\OneDrive\Accounts`.
+pub fn resolve_account_keys_for_folder(folder: &Path, sync_root_id: Option<&str>) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push_key = |candidate: String| {
+        let trimmed = candidate.trim();
+        if !trimmed.is_empty() && !keys.iter().any(|k| k.eq_ignore_ascii_case(trimmed)) {
+            keys.push(trimmed.to_owned());
+        }
+    };
+    if let Some(id) = sync_root_id {
+        if let Some(parsed) = crate::onedrive_reset::parse_account_key_from_sync_root_id(id) {
+            push_key(parsed);
+        }
+    }
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(accounts) = hkcu.open_subkey_with_flags(format!(r"{ONEDRIVE_KEY}\Accounts"), KEY_READ) {
+        for name in accounts.enum_keys().flatten() {
+            let Ok(account) = accounts.open_subkey_with_flags(&name, KEY_READ) else {
+                continue;
+            };
+            let matches_user_folder = account
+                .get_value::<String, _>("UserFolder")
+                .ok()
+                .is_some_and(|uf| same_path(Path::new(uf.trim().trim_matches('"')), folder));
+            let matches_scope_cache = account
+                .open_subkey_with_flags("ScopeIdToMountPointPathCache", KEY_READ)
+                .ok()
+                .is_some_and(|cache| {
+                    cache.enum_values().flatten().any(|(_, val)| {
+                        let raw = val.to_string();
+                        let trimmed = raw.trim().trim_matches('"');
+                        !trimmed.is_empty() && same_path(Path::new(trimmed), folder)
+                    })
+                });
+            let matches_tenants = account
+                .open_subkey_with_flags("Tenants", KEY_READ)
+                .ok()
+                .is_some_and(|tenants| {
+                    tenants.enum_keys().flatten().any(|tenant_name| {
+                        tenants
+                            .open_subkey_with_flags(&tenant_name, KEY_READ)
+                            .ok()
+                            .is_some_and(|tk| {
+                                tk.enum_values().flatten().any(|(val_name, _)| {
+                                    let trimmed = val_name.trim().trim_matches('"');
+                                    !trimmed.is_empty() && same_path(Path::new(trimmed), folder)
+                                })
+                            })
+                    })
+                });
+            if matches_user_folder || matches_scope_cache || matches_tenants {
+                push_key(name);
+            }
+        }
+    }
+    keys
+}
+
+fn neutralize_after_takeover_in(
+    data_dir: &Path,
+    folder: &Path,
+    sync_root_id: Option<&str>,
+    settings_root: Option<&Path>,
+) {
+    let account_keys = resolve_account_keys_for_folder(folder, sync_root_id);
+    if let Err(err) = crate::onedrive_reset::record_scrubbed_root(data_dir, folder, &account_keys) {
+        tracing::warn!(
+            target: "bd::onedrive_win",
+            folder = %folder.display(),
+            error = %err,
+            "failed to record OneDrive reset requirement"
+        );
+    }
+    match crate::onedrive_reset::remove_folder_sentinel(folder) {
+        Ok(true) => tracing::info!(
+            target: "bd::onedrive_win",
+            folder = %folder.display(),
+            "removed OneDrive folder sentinel after takeover"
+        ),
+        Ok(false) => {}
+        Err(err) => tracing::warn!(
+            target: "bd::onedrive_win",
+            folder = %folder.display(),
+            error = %err,
+            "failed to remove OneDrive folder sentinel"
+        ),
+    }
+    if let Some(settings_root) = settings_root {
+        if !running() {
+            match crate::onedrive_reset::neutralize_onedrive_settings_dir(settings_root, &account_keys) {
+                Ok(report) => tracing::info!(
+                    target: "bd::onedrive_win",
+                    accounts = ?report.target_accounts,
+                    removed_files = report.removed_files,
+                    "neutralized stale OneDrive sync databases after takeover"
+                ),
+                Err(err) => tracing::warn!(
+                    target: "bd::onedrive_win",
+                    error = %err,
+                    "deferred OneDrive sync-database neutralization until restore"
+                ),
+            }
+        }
+    }
+}
+
+/// Records the reset requirement for `folder`, removes its `.849C9593-...`
+/// folder identity sentinel, and deletes OneDrive's stale sync-state databases
+/// immediately if OneDrive is stopped (defense against out-of-band OneDrive starts).
+pub fn neutralize_after_takeover(data_dir: &Path, folder: &Path, sync_root_id: Option<&str>) {
+    neutralize_after_takeover_in(data_dir, folder, sync_root_id, onedrive_settings_root().as_deref());
+}
+
+fn stop_processes_best_effort(exe: Option<&Path>) {
+    // 0. Terminate updater/helper processes BEFORE `/shutdown` so OneDriveStandaloneUpdater
+    //    cannot respawn OneDrive.exe while we shut it down cleanly.
+    let pre_helpers = session_pids(&["OneDriveStandaloneUpdater.exe", "OneDriveFileSyncHelper.exe"]);
+    if !pre_helpers.is_empty() {
+        terminate_pids(&pre_helpers);
+    }
+
+    // 1. Ask OneDrive.exe to shut down cleanly first.
+    if let Some(exe) = exe {
+        if !session_pids(&["OneDrive.exe"]).is_empty() {
+            let _ = std::process::Command::new(exe)
+                .arg("/shutdown")
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            for _ in 0..24 {
+                if session_pids(&["OneDrive.exe"]).is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+
+    // 2. Stop any lingering OneDrive sync/helper processes in this user session.
+    let leftover = session_pids(ALL_PROCS);
+    if !leftover.is_empty() {
+        terminate_pids(&leftover);
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn stop_running_onedrive_processes(exe: Option<&Path>) -> Result<(), String> {
+    if !session_pids(ALL_PROCS).is_empty() {
+        stop_processes_best_effort(exe);
+    }
+    if running() {
+        return Err(rust_i18n::t!("error.onedrive_running").into_owned());
+    }
+    Ok(())
+}
+
+/// Runs `OneDrive.exe /reset` and waits briefly for it to complete or relaunch.
+/// Returns `Ok(true)` if `OneDrive.exe` is already running again after `/reset`.
+fn run_onedrive_reset(exe: &Path) -> Result<bool, String> {
+    let started = std::time::Instant::now();
+    let mut child = std::process::Command::new(exe)
+        .arg("/reset")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("spawning OneDrive.exe /reset: {e}"))?;
+
+    let mut exited_code = None;
+    for _ in 0..60 {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exited_code = status.code();
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(250)),
+            Err(e) => {
+                tracing::warn!(target: "bd::onedrive_win", error = %e, "failed waiting on OneDrive.exe /reset");
+                break;
+            }
+        }
+    }
+
+    let mut is_running = running();
+    if !is_running {
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(250));
+            if running() {
+                is_running = true;
+                break;
+            }
+        }
+    }
+
+    tracing::info!(
+        target: "bd::onedrive_win",
+        duration_ms = started.elapsed().as_millis() as u64,
+        exit_code = ?exited_code,
+        running_after_reset = is_running,
+        "executed OneDrive.exe /reset"
+    );
+    Ok(is_running)
+}
+
 /// Quits OneDrive (including its sync/co-authoring helpers), removes its Run
 /// autostart entry, disables `StartupApproved\Run`, unpins duplicate Explorer
 /// Navigation Pane entries, and disables user-level OneDrive scheduled tasks.
 pub fn stop(data_dir: &Path) -> Result<(), String> {
+    stop_inner(data_dir, false)
+}
+
+/// Like [`stop`], additionally requesting Windows UAC elevation if an administrator-owned
+/// OneDrive startup scheduled task remains enabled after the non-elevated attempt.
+pub fn stop_interactive(data_dir: &Path) -> Result<(), String> {
+    stop_inner(data_dir, true)
+}
+
+fn stop_inner(data_dir: &Path, allow_uac_for_tasks: bool) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    tracing::info!(target: "bd::onedrive_win", allow_uac_for_tasks, "stopping Windows OneDrive");
     let exe = exe().ok_or_else(|| rust_i18n::t!("error.not_on_this_system").into_owned())?;
     let previous_run = run_command();
 
@@ -1736,6 +2139,11 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
         let _ = RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
             .and_then(|key| key.delete_value(RUN_NAME));
+    }
+    let od_mounts: Vec<PathBuf> = sync_engine_mount_info().into_iter().map(|m| m.mount_point).collect();
+    if !od_mounts.is_empty() {
+        let refs: Vec<&Path> = od_mounts.iter().map(PathBuf::as_path).collect();
+        bd_cloudfiles::takeover::redirect_explorer_away_from_paths(&refs);
     }
     let unpinned_nav = unpin_onedrive_nav_clsids();
 
@@ -1772,39 +2180,162 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(&undo).map_err(|e| e.to_string())?;
     std::fs::write(&undo_path, text).map_err(|e| e.to_string())?;
 
-    // 1. Ask OneDrive.exe to shut down cleanly first.
-    if !session_pids(&["OneDrive.exe"]).is_empty() {
-        let _ = std::process::Command::new(&exe)
-            .arg("/shutdown")
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        for _ in 0..24 {
-            if session_pids(&["OneDrive.exe"]).is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
+    // Stop any running OneDrive & updater processes via shared helper.
+    stop_processes_best_effort(Some(&exe));
+
+    // 3. Re-clear `Run\OneDrive`, `StartupApproved\Run`, and scheduled tasks AFTER exit
+    //    in case OneDrive.exe re-created its autostart entries while processing `/shutdown`.
+    let _ = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+        .and_then(|key| key.delete_value(RUN_NAME));
+    let _ = disable_startup_approved();
+    let mut post_disabled = disable_onedrive_tasks();
+    if allow_uac_for_tasks {
+        let remaining_startup = enabled_startup_tasks();
+        if !remaining_startup.is_empty() {
+            post_disabled.extend(disable_tasks_elevated(&remaining_startup));
         }
     }
-
-    // 2. Stop any lingering OneDrive sync/helper processes in this user session.
-    let leftover = session_pids(ALL_PROCS);
-    if !leftover.is_empty() {
-        terminate_pids(&leftover);
-        std::thread::sleep(Duration::from_millis(250));
+    if !post_disabled.is_empty() {
+        let mut changed = false;
+        for task in post_disabled {
+            if !undo.disabled_tasks.contains(&task) {
+                undo.disabled_tasks.push(task);
+                changed = true;
+            }
+        }
+        if changed {
+            if let Ok(text) = serde_json::to_vec_pretty(&undo) {
+                let _ = std::fs::write(&undo_path, text);
+            }
+        }
+    }
+    if !undo.unpinned_nav_clsids.is_empty() {
+        notify_shell_refresh();
     }
 
     if running() {
+        tracing::warn!(
+            target: "bd::onedrive_win",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "OneDrive still running after stop attempt"
+        );
         return Err(rust_i18n::t!("error.onedrive_running").into_owned());
     }
+    if allow_uac_for_tasks && has_enabled_startup_task() {
+        tracing::warn!(
+            target: "bd::onedrive_win",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "admin-owned OneDrive startup task still enabled"
+        );
+        return Err(rust_i18n::t!("error.onedrive_task_admin").into_owned());
+    }
+    tracing::info!(
+        target: "bd::onedrive_win",
+        disabled_tasks = undo.disabled_tasks.len(),
+        unpinned_nav_clsids = undo.unpinned_nav_clsids.len(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "stopped Windows OneDrive"
+    );
     Ok(())
 }
 
 /// Puts back what [`stop`] removed and starts OneDrive again.
+///
+/// When any OneDrive folder was previously scrubbed during an in-place takeover
+/// (`onedrive-reset-required.json`), this fails closed unless OneDrive is stopped,
+/// its folder sentinel and stale local sync databases (`SyncEngineDatabase.db`,
+/// `SafeDelete.db`, `OCSI.db`, `UXDatabase.db`) are verified removed, and
+/// `OneDrive.exe /reset` runs before relaunching OneDrive.
 pub fn restore(data_dir: &Path) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let undo_path = bd_ffi::profiles::shared_dir(data_dir).join(UNDO_FILE);
-    let undo: Undo = std::fs::read(&undo_path)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))?;
+    let reset_state = crate::onedrive_reset::load(data_dir);
+    let needs_reset = crate::onedrive_reset::is_required(data_dir) || reset_state.is_active();
+    let undo: Option<Undo> = match std::fs::read(&undo_path) {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && needs_reset => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    let od_exe = undo
+        .as_ref()
+        .and_then(|u| u.exe.is_file().then(|| u.exe.clone()))
+        .or_else(exe);
+
+    if needs_reset {
+        let fail_reset = |detail: String| rust_i18n::t!("error.onedrive_reset_failed", detail = detail).into_owned();
+
+        // 1. Ensure OneDrive and its updaters are completely stopped before touching DBs.
+        stop_running_onedrive_processes(od_exe.as_deref()).map_err(&fail_reset)?;
+
+        // 2. Remove the hidden folder identity sentinel from every scrubbed folder.
+        for folder in &reset_state.scrubbed_folders {
+            crate::onedrive_reset::remove_folder_sentinel(folder).map_err(&fail_reset)?;
+        }
+
+        // 3. Delete and verify removal of stale sync-state SQLite databases.
+        let reset_report = match onedrive_settings_root() {
+            Some(ref settings_root) => {
+                crate::onedrive_reset::neutralize_onedrive_settings_dir(settings_root, &reset_state.account_keys)
+                    .map_err(&fail_reset)?
+            }
+            None => crate::onedrive_reset::NeutralizeReport::default(),
+        };
+
+        // 4. Restore registry/autostart/NavPane/SyncEngines/tasks only after DB neutralization passed.
+        if let Some(ref u) = undo {
+            if let Some(command) = &u.run {
+                RegKey::predef(HKEY_CURRENT_USER)
+                    .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+                    .and_then(|key| key.set_value(RUN_NAME, command))
+                    .map_err(|e| e.to_string())?;
+            }
+            restore_startup_approved(u.startup_approved_previous.as_deref());
+            restore_nav_clsids(&u.unpinned_nav_clsids);
+            restore_sync_engine_keys(&u.removed_sync_engine_keys);
+            enable_tasks(&u.disabled_tasks);
+        }
+
+        // 5. Run official `OneDrive.exe /reset`, then ensure OneDrive is running again.
+        let mut launched = false;
+        if let Some(ref exe_path) = od_exe {
+            let already_running = run_onedrive_reset(exe_path).map_err(&fail_reset)?;
+            if already_running {
+                launched = true;
+            } else {
+                std::process::Command::new(exe_path)
+                    .arg("/background")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                launched = true;
+            }
+        }
+
+        // 6. Clear reset & undo markers now that OneDrive's cache reset succeeded.
+        crate::onedrive_reset::clear(data_dir)?;
+        match std::fs::remove_file(&undo_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+
+        tracing::info!(
+            target: "bd::onedrive_win",
+            safe_reset = true,
+            removed_db_files = reset_report.removed_files,
+            target_accounts = ?reset_report.target_accounts,
+            launched,
+            restored_tasks = undo.as_ref().map_or(0, |u| u.disabled_tasks.len()),
+            restored_nav_clsids = undo.as_ref().map_or(0, |u| u.unpinned_nav_clsids.len()),
+            restored_sync_keys = undo.as_ref().map_or(0, |u| u.removed_sync_engine_keys.len()),
+            duration_ms = started.elapsed().as_millis() as u64,
+            "restored Windows OneDrive with safe sync-cache reset"
+        );
+        return Ok(());
+    }
+
+    let undo = undo.expect("undo required when no cache reset is pending");
     if let Some(command) = &undo.run {
         RegKey::predef(HKEY_CURRENT_USER)
             .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
@@ -1815,17 +2346,29 @@ pub fn restore(data_dir: &Path) -> Result<(), String> {
     restore_nav_clsids(&undo.unpinned_nav_clsids);
     restore_sync_engine_keys(&undo.removed_sync_engine_keys);
     enable_tasks(&undo.disabled_tasks);
-    let exe = if undo.exe.is_file() { Some(undo.exe) } else { exe() };
-    if let Some(exe) = exe {
+    let mut launched = false;
+    if let Some(exe) = od_exe {
         if !running() {
             std::process::Command::new(exe)
                 .arg("/background")
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| e.to_string())?;
+            launched = true;
         }
     }
-    std::fs::remove_file(&undo_path).map_err(|e| e.to_string())
+    let res = std::fs::remove_file(&undo_path).map_err(|e| e.to_string());
+    tracing::info!(
+        target: "bd::onedrive_win",
+        safe_reset = false,
+        launched,
+        restored_tasks = undo.disabled_tasks.len(),
+        restored_nav_clsids = undo.unpinned_nav_clsids.len(),
+        restored_sync_keys = undo.removed_sync_engine_keys.len(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "restored Windows OneDrive"
+    );
+    res
 }
 
 // ---- Windows Known Folder migration -----------------------------------------
@@ -2358,6 +2901,22 @@ pub fn migrate_profile_folders(
 /// Restores Windows profile folders previously migrated by [`migrate_profile_folders`]
 /// back to their recorded previous paths.
 pub fn restore_profile_folders(data_dir: &Path) -> Result<Vec<String>, String> {
+    restore_profile_folders_with(
+        data_dir,
+        |src, dst| copy_unsynced_files(src, dst, None, None, 0),
+        set_known_folder_path,
+        notify_folder_changed,
+        notify_shell_refresh,
+    )
+}
+
+fn restore_profile_folders_with(
+    data_dir: &Path,
+    mut copy_unsynced: impl FnMut(&Path, &Path) -> (u64, Vec<(PathBuf, String)>),
+    mut set_path: impl FnMut(&GUID, &Path) -> Result<(), String>,
+    mut notify_changed: impl FnMut(&Path, &Path),
+    mut notify_refresh: impl FnMut(),
+) -> Result<Vec<String>, String> {
     let records = load_migrated(data_dir);
     if records.is_empty() {
         return Ok(Vec::new());
@@ -2377,9 +2936,27 @@ pub fn restore_profile_folders(data_dir: &Path) -> Result<Vec<String>, String> {
                 continue;
             }
         }
-        match set_known_folder_path(&kf.guid, &rec.previous) {
+        if rec.current.is_dir() && !same_path(&rec.current, &rec.previous) {
+            let (_copied, failed) = copy_unsynced(&rec.current, &rec.previous);
+            if !failed.is_empty() {
+                let count = failed.len();
+                eprintln!(
+                    "BetterDrive restore: skipping Known Folder restoration for {} because {} file(s) failed to copy",
+                    rec.id, count
+                );
+                let reason = if count == 1 {
+                    rust_i18n::t!("error.migration_copy_failed_one").into_owned()
+                } else {
+                    rust_i18n::t!("error.migration_copy_failed_many", count = count).into_owned()
+                };
+                last_err = Some(reason);
+                remaining.push(rec);
+                continue;
+            }
+        }
+        match set_path(&kf.guid, &rec.previous) {
             Ok(()) => {
-                notify_folder_changed(&rec.current, &rec.previous);
+                notify_changed(&rec.current, &rec.previous);
                 restored.push(rec.id);
             }
             Err(e) => {
@@ -2391,7 +2968,7 @@ pub fn restore_profile_folders(data_dir: &Path) -> Result<Vec<String>, String> {
 
     save_migrated(data_dir, &remaining)?;
     if !restored.is_empty() {
-        notify_shell_refresh();
+        notify_refresh();
     }
     if restored.is_empty() {
         if let Some(err) = last_err {
@@ -2875,7 +3452,14 @@ mod tests {
         assert!(!takeover_active(&third));
         assert!(!root.path().join("pending-pins.json").exists());
         assert!(!second.join("pending-pins.json").exists());
-        assert!(!restored_onedrive, "OneDrive must not be restored without undo state");
+        assert!(
+            crate::onedrive_reset::is_required(root.path()),
+            "cleanup must record OneDrive reset requirement"
+        );
+        assert!(
+            restored_onedrive,
+            "OneDrive must be safely reset after reverting active takeovers even without undo state"
+        );
         assert!(refreshed);
     }
 
@@ -3132,5 +3716,210 @@ unselectedFolder =
             scan_onedrive_settings_dir(&dir.path().join("does-not-exist"), &accounts);
         assert_eq!(empty_limits, BandwidthLimits::default());
         assert!(empty_exclusions.is_empty());
+    }
+
+    #[test]
+    fn restore_profile_folders_copies_unsynced_files_and_handles_missing_current() {
+        let root = TestDir::new("restore-copy-preserve");
+        let prev_docs = root.path().join("prev-docs");
+        let cur_docs = root.path().join("cur-docs");
+        let prev_desk = root.path().join("prev-desk");
+        let missing_cur_desk = root.path().join("missing-cur-desk");
+        std::fs::create_dir_all(&prev_docs).unwrap();
+        std::fs::create_dir_all(&cur_docs).unwrap();
+
+        // A local-only file created while redirected to BetterDrive.
+        std::fs::write(cur_docs.join("draft.txt"), b"important local edit").unwrap();
+
+        save_migrated(
+            root.path(),
+            &[
+                MigratedRecord {
+                    id: "Documents".into(),
+                    previous: prev_docs.clone(),
+                    current: cur_docs.clone(),
+                },
+                MigratedRecord {
+                    id: "Desktop".into(),
+                    previous: prev_desk.clone(),
+                    current: missing_cur_desk.clone(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let mut redirected = Vec::new();
+        let mut refreshed = false;
+        let restored = restore_profile_folders_with(
+            root.path(),
+            |src, dst| copy_unsynced_files(src, dst, None, None, 0),
+            |_guid, path| {
+                redirected.push(path.to_path_buf());
+                Ok(())
+            },
+            |_, _| {},
+            || refreshed = true,
+        )
+        .unwrap();
+
+        assert_eq!(restored, vec!["Documents", "Desktop"]);
+        assert_eq!(redirected, vec![prev_docs.clone(), prev_desk.clone()]);
+        assert!(refreshed);
+        assert_eq!(
+            std::fs::read(prev_docs.join("draft.txt")).unwrap(),
+            b"important local edit"
+        );
+        assert!(prev_desk.is_dir());
+        assert!(load_migrated(root.path()).is_empty());
+    }
+
+    #[test]
+    fn restore_profile_folders_defers_redirection_when_copy_fails() {
+        let root = TestDir::new("restore-copy-fail");
+        let prev_docs = root.path().join("prev-docs");
+        let cur_docs = root.path().join("cur-docs");
+        std::fs::create_dir_all(&prev_docs).unwrap();
+        std::fs::create_dir_all(&cur_docs).unwrap();
+
+        let rec = MigratedRecord {
+            id: "Documents".into(),
+            previous: prev_docs.clone(),
+            current: cur_docs.clone(),
+        };
+        save_migrated(root.path(), std::slice::from_ref(&rec)).unwrap();
+
+        let mut set_called = false;
+        let mut refreshed = false;
+        let err = restore_profile_folders_with(
+            root.path(),
+            |_, _| (0, vec![(cur_docs.join("locked.docx"), "sharing violation".into())]),
+            |_, _| {
+                set_called = true;
+                Ok(())
+            },
+            |_, _| {},
+            || refreshed = true,
+        )
+        .unwrap_err();
+
+        assert!(!err.is_empty());
+        assert!(!set_called, "must not redirect Known Folder when copy fails");
+        assert!(!refreshed);
+        assert_eq!(load_migrated(root.path()), vec![rec]);
+    }
+
+    #[test]
+    fn restore_on_uninstall_clears_takeover_journal_even_without_account_records() {
+        let root = TestDir::new("uninstall-journal-only");
+        crate::takeover_journal::upsert_root(
+            root.path(),
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: root.path().to_path_buf(),
+                folder: root.path().join("OneDrive"),
+                backup: None,
+                kind: Some("personal".into()),
+                phase: "mounted".into(),
+            },
+        )
+        .unwrap();
+        assert!(crate::takeover_journal::has_active_takeover(root.path()));
+
+        let mut refreshed = false;
+        let changed = restore_on_uninstall_with(
+            root.path(),
+            |_| Ok(()),
+            |_, _| {},
+            |_| Ok(Vec::new()),
+            |_| Ok(()),
+            || refreshed = true,
+        );
+
+        assert!(changed);
+        assert!(refreshed);
+        assert!(!crate::takeover_journal::has_active_takeover(root.path()));
+        assert!(!crate::takeover_journal::journal_path(root.path()).exists());
+    }
+
+    #[test]
+    fn cleanup_takeover_account_records_reset_state_and_removes_sentinel() {
+        let root = TestDir::new("cleanup-reset-sentinel");
+        let taken = root.path().join("OneDrive - Acme");
+        std::fs::create_dir_all(&taken).unwrap();
+        let sentinel = taken.join(crate::onedrive_reset::ONEDRIVE_FOLDER_SENTINEL);
+        std::fs::write(&sentinel, b"sentinel").unwrap();
+        let mut perms = std::fs::metadata(&sentinel).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&sentinel, perms).unwrap();
+
+        save_takeover_record(
+            root.path(),
+            &TakeoverRecord {
+                folder: taken.clone(),
+                phase: "mounted".into(),
+                unregistered_sync_root_id: Some("OneDrive!S-1-5-21-1!Business1|abc".into()),
+                pinned_relative_paths: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let _ = cleanup_takeover_account(root.path(), &taken);
+
+        assert!(!sentinel.exists(), "folder sentinel must be removed on cleanup");
+        assert!(crate::onedrive_reset::is_required(root.path()));
+        let reset_state = crate::onedrive_reset::load(root.path());
+        assert_eq!(reset_state.scrubbed_folders, vec![taken]);
+        assert_eq!(reset_state.account_keys, vec!["Business1"]);
+        assert!(!takeover_active(root.path()));
+    }
+
+    #[test]
+    fn restore_on_uninstall_triggers_restore_when_reset_required_without_undo_file() {
+        let root = TestDir::new("uninstall-reset-only");
+        crate::onedrive_reset::record_scrubbed_root(root.path(), &root.path().join("OneDrive"), &["Business1".into()])
+            .unwrap();
+        assert!(!stopped(root.path()));
+
+        let mut restored_onedrive = false;
+        let mut refreshed = false;
+        let changed = restore_on_uninstall_with(
+            root.path(),
+            |_| Ok(()),
+            |_, _| {},
+            |_| Ok(Vec::new()),
+            |_| {
+                restored_onedrive = true;
+                Ok(())
+            },
+            || refreshed = true,
+        );
+
+        assert!(changed);
+        assert!(restored_onedrive);
+        assert!(refreshed);
+    }
+
+    #[test]
+    fn neutralize_fails_closed_on_windows_exclusive_file_lock() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let root = TestDir::new("win-locked-db");
+        let business1 = root.path().join("Business1");
+        std::fs::create_dir_all(&business1).unwrap();
+        let db = business1.join("SyncEngineDatabase.db");
+        std::fs::write(&db, b"sqlite").unwrap();
+
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&db)
+            .unwrap();
+
+        let err =
+            crate::onedrive_reset::neutralize_onedrive_settings_dir(root.path(), &["Business1".into()]).unwrap_err();
+        assert!(
+            err.contains("SyncEngineDatabase.db"),
+            "locked DB must fail closed naming SyncEngineDatabase.db: {err}"
+        );
     }
 }

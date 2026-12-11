@@ -7,6 +7,7 @@ pub(crate) mod engine;
 mod migration;
 mod migration_match;
 mod migration_ops;
+mod migration_pipeline;
 mod polling;
 mod storage;
 mod sync;
@@ -36,9 +37,18 @@ use crate::i18n::{self, Language};
 use crate::settings::{Appearance, Settings};
 
 pub(crate) use engine::{call, call_detailed, EngineClient};
+pub(crate) use migration::collect_hydrated_parent_dirs;
+pub(crate) use migration::format_migration_outcome;
+pub(crate) use migration_match::drive_matches_account;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use migration_match::select_matching_takeover_drive;
-pub use migration_match::{onedrive_warning_count, show_overview_onedrive_card, show_settings_onedrive_section};
+pub use migration_match::{
+    onedrive_warning_count, show_macos_login_items_button, show_overview_onedrive_card, show_settings_onedrive_section,
+};
+pub(crate) use migration_pipeline::{
+    run_migration_pipeline, MigrationRunConfig, MigrationRunOutcome, MigrationTargetSpec,
+};
+pub(crate) use types::group_thousands_in_locale;
 pub(crate) use types::{activity_changed, task_belongs_to_account, SharedGlobalSnapshot};
 pub use types::{
     format_profile_folders, group_thousands, human_size, Account, DiskUsage, DownloadCheck, DownloadEstimate,
@@ -88,9 +98,11 @@ pub struct SyncState {
     pub(crate) log_seq: u64,
     /// Items received during the current file-list read (`watch_read`).
     pub reading_items: u64,
-    /// Expected total items for the current file-list read (from SharePoint `ItemCount`
-    /// or prior count during a full resync); 0 when unknown.
+    /// Expected total items for the current file-list read (`ItemCount` / prior count); 0 when unknown.
     pub reading_total: u64,
+    /// Cached visible total items (files + subfolders, excluding the root row) for this Space.
+    pub total_items: Option<u64>,
+    pub(super) total_items_in_flight: bool,
     pub folder_enabled: Option<bool>,
     /// The folder's name in the file manager; `None` where it cannot be chosen.
     pub folder_name: Option<SharedString>,
@@ -133,6 +145,8 @@ pub struct StorageState {
     /// Actual local disk space used by downloaded files on this computer.
     pub disk_usage: DiskUsage,
     pub(super) disk_usage_gen: u64,
+    pub(super) disk_usage_in_flight: bool,
+    pub(super) last_disk_usage_at: Option<std::time::Instant>,
 }
 
 /// App version, startup launch toggle, and update check/install state.
@@ -151,6 +165,8 @@ pub struct UpdateState {
     /// What the update check is doing or found, shown next to the version.
     pub update_note: Option<Status>,
     pub manual_updates: bool,
+    /// Unacknowledged crash report filename in `logs/` detected on startup.
+    pub unseen_crash: Option<SharedString>,
 }
 
 /// OneDrive detection, in-place takeover, profile folder migration, and setup choices.
@@ -175,6 +191,7 @@ pub struct MigrationState {
 pub struct AppState {
     pub(crate) host: Arc<dyn Host>,
     pub(super) bridge: Option<Arc<dyn EngineClient>>,
+    pub(super) closed: bool,
     pub settings: Settings,
     pub status: Status,
     pub busy: bool,
@@ -187,13 +204,13 @@ pub struct AppState {
 }
 
 /// The folder that holds the account's folder, as text.
-pub(super) fn place_of(host: &dyn Host) -> Option<SharedString> {
+pub(crate) fn place_of(host: &dyn Host) -> Option<SharedString> {
     host.folder_name()?;
     let folder = host.folder_path()?;
     Some(folder.parent()?.display().to_string().into())
 }
 
-pub(super) fn now() -> SharedString {
+pub(crate) fn now() -> SharedString {
     chrono::Local::now().format("%H:%M:%S").to_string().into()
 }
 
@@ -201,7 +218,7 @@ impl AppState {
     pub(crate) fn new(host: Arc<dyn Host>, shared: SharedGlobalSnapshot, cx: &mut Context<Self>) -> Self {
         let data_dir = host.data_dir();
         let secondary = !host.is_primary();
-        let settings = data_dir
+        let mut settings = data_dir
             .as_deref()
             .map(if secondary {
                 Settings::load_for_account
@@ -212,8 +229,31 @@ impl AppState {
             .with_overrides();
         if !secondary {
             i18n::apply(settings.language);
+            if std::env::var_os("BETTERDRIVE_LOG").is_none() {
+                let now_unix = chrono::Utc::now().timestamp();
+                let effective = settings.effective_log_level(now_unix);
+                if effective != settings.log_level {
+                    settings.log_level = effective;
+                    settings.trace_expires_at = None;
+                    settings.save();
+                } else if effective != crate::settings::LogLevel::Info {
+                    let _ = bd_log::reload_filter(effective.filter_spec());
+                }
+            }
         }
         let shared_dir = data_dir.as_deref().ok().map(bd_ffi::profiles::shared_dir);
+        let unseen_crash = (!secondary)
+            .then(|| {
+                let logs_dir = bd_log::logs_dir().or_else(|| shared_dir.as_ref().map(|d| d.join("logs")))?;
+                let latest = bd_log::latest_crash_report(&logs_dir)?;
+                let file_name = latest.file_name().and_then(|n| n.to_str())?.to_owned();
+                if settings.last_seen_crash.as_deref() == Some(file_name.as_str()) {
+                    None
+                } else {
+                    Some(SharedString::from(file_name))
+                }
+            })
+            .flatten();
         let (bridge, data_path, open_error): (Option<Arc<dyn EngineClient>>, String, Option<String>) = match data_dir {
             Ok(dir) => match Bridge::open_with_policy(&dir, host.policy()) {
                 Ok(bridge) => (Some(Arc::new(Arc::new(bridge))), dir.display().to_string(), None),
@@ -223,6 +263,7 @@ impl AppState {
         };
         let mut this = Self {
             bridge,
+            closed: false,
             settings,
             status: Status::info(t!("status.ready")),
             busy: false,
@@ -253,6 +294,8 @@ impl AppState {
                 log_seq: shared.log_seq,
                 reading_items: 0,
                 reading_total: 0,
+                total_items: None,
+                total_items_in_flight: false,
                 folder_enabled: host.folder_enabled(),
                 folder_name: host.folder_name().map(Into::into),
                 folder_place: place_of(host.as_ref()),
@@ -277,6 +320,8 @@ impl AppState {
                 op_progress: TaskProgressSnapshot::default(),
                 disk_usage: DiskUsage::Idle,
                 disk_usage_gen: 0,
+                disk_usage_in_flight: false,
+                last_disk_usage_at: None,
             },
             updates: UpdateState {
                 launch_at_login: host.launch_at_login(),
@@ -288,6 +333,7 @@ impl AppState {
                 update_asked: false,
                 update_note: None,
                 manual_updates: host.manual_updates(),
+                unseen_crash,
             },
             migration: MigrationState {
                 onedrive: None,
@@ -312,9 +358,7 @@ impl AppState {
                 .as_ref()
                 .and_then(Account::from_json);
         }
-        // A library added by version 0.1.2 next to the OneDrive of the same
-        // account was taken for a folder already shown: it never got its
-        // name nor its setup. It is set up now.
+        // Restore missing folder-name for disabled SharePoint libraries from `library.json`.
         if this.auth.library && this.settings.onboarded && this.sync.folder_enabled == Some(false) {
             let dir = this.host.data_dir().ok();
             let unnamed = dir.as_ref().is_some_and(|dir| !dir.join("folder-name").exists());
@@ -322,8 +366,6 @@ impl AppState {
                 let _ = this.host.set_folder_name(&library.title);
                 this.sync.folder_name = this.host.folder_name().map(Into::into);
                 this.sync.folder_place = place_of(this.host.as_ref());
-                this.settings.onboarded = false;
-                this.settings.save();
             }
         }
         // Someone who already uses the app is not asked to set it up again.
@@ -340,7 +382,10 @@ impl AppState {
         this.update_menu_labels();
         this.update_menu();
         this.load_account(cx);
-        if this.auth.signed_in && this.sync.folder_enabled == Some(true) {
+        if this.auth.signed_in {
+            this.refresh_total_items(cx);
+        }
+        if crate::is_window_open() && this.auth.signed_in && this.sync.folder_enabled == Some(true) {
             this.refresh_disk_usage(cx);
         }
         polling::spawn_initial_loops(&mut this, cx);
@@ -375,6 +420,123 @@ impl AppState {
         if let Ok(dir) = self.host.data_dir() {
             cx.open_with_system(&dir);
         }
+    }
+
+    pub fn open_logs_folder(&self, cx: &mut Context<Self>) {
+        let dir = bd_log::logs_dir()
+            .or_else(|| self.auth.shared_dir.as_ref().map(|d| d.join("logs")))
+            .or_else(|| self.host.data_dir().ok().map(|d| d.join("logs")));
+        if let Some(dir) = dir {
+            let _ = bd_model::private_fs::create_private_dir_all(&dir);
+            cx.open_with_system(&dir);
+        }
+    }
+
+    pub fn set_log_level(&mut self, level: crate::settings::LogLevel, cx: &mut Context<Self>) {
+        self.settings.log_level = level;
+        self.settings.trace_expires_at =
+            (level == crate::settings::LogLevel::Trace).then(|| chrono::Utc::now().timestamp() + 3600);
+        self.settings.save();
+        if std::env::var_os("BETTERDRIVE_LOG").is_none() {
+            let _ = bd_log::reload_filter(level.filter_spec());
+        }
+        cx.notify();
+    }
+
+    pub fn set_diagnostics_redact(&mut self, redact: bool, cx: &mut Context<Self>) {
+        self.settings.diagnostics_redact = redact;
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub fn dismiss_crash_banner(&mut self, cx: &mut Context<Self>) {
+        if let Some(name) = self.updates.unseen_crash.take() {
+            self.settings.last_seen_crash = Some(name.to_string());
+            self.settings.save();
+            cx.notify();
+        }
+    }
+
+    pub fn debug_snapshot(&self) -> crate::diagnostics::DebugAccountSnapshot {
+        let account_kind = if self.auth.library {
+            "sharepoint-library"
+        } else if let Some(a) = &self.auth.account {
+            if a.personal {
+                "personal"
+            } else {
+                "work"
+            }
+        } else {
+            "unknown"
+        }
+        .to_owned();
+        let (email, display_name) = self
+            .auth
+            .account
+            .as_ref()
+            .map(|a| (a.email.to_string(), a.name.to_string()))
+            .unwrap_or_default();
+        crate::diagnostics::DebugAccountSnapshot {
+            data_dir: self.auth.data_path.to_string(),
+            account_kind,
+            email,
+            display_name,
+            signed_in: self.auth.signed_in,
+            folder_enabled: self.sync.folder_enabled,
+            paused: self.transfers.prefs.paused,
+            exclusions: self.transfers.prefs.exclude.len(),
+            download_limit_kbps: self.transfers.prefs.download_limit_kbps,
+            upload_limit_kbps: self.transfers.prefs.upload_limit_kbps,
+            refusals: self.sync.refusals.len(),
+            last_sync: self.sync.last_sync.as_ref().map(|s| s.to_string()),
+            last_error: self.status.failed.then(|| self.status.text.to_string()),
+        }
+    }
+
+    pub fn export_debug_bundle(
+        &mut self,
+        accounts: Vec<crate::diagnostics::DebugAccountSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shared_dir) = self
+            .auth
+            .shared_dir
+            .clone()
+            .or_else(|| self.host.data_dir().ok().map(|d| bd_ffi::profiles::shared_dir(&d)))
+        else {
+            return;
+        };
+        let logs_dir = bd_log::logs_dir().unwrap_or_else(|| shared_dir.join("logs"));
+        let req = crate::diagnostics::DebugBundleRequest {
+            shared_dir,
+            logs_dir,
+            version: self.updates.version.to_string(),
+            redact_pii: self.settings.diagnostics_redact,
+            accounts,
+            output_dir: None,
+        };
+        self.tell(Status::info(t!("about.exporting_bundle")), cx);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_spawn(async move { crate::diagnostics::export_debug_bundle(req) })
+                .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(zip_path) => {
+                    let file_name = zip_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("betterdrive-debug.zip");
+                    if let Some(parent) = zip_path.parent() {
+                        cx.open_with_system(parent);
+                    }
+                    this.tell(Status::info(t!("about.bundle_exported", file = file_name)), cx);
+                }
+                Err(err) => {
+                    this.tell(Status::error(t!("about.bundle_failed", error = err)), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn copy_data_path(&mut self, cx: &mut Context<Self>) {
@@ -441,13 +603,15 @@ impl AppState {
 
     fn update_menu(&self) {
         let (summary, alert) = self.tray_status();
-        self.host.set_menu(&summary, alert);
+        self.host.set_menu(&summary, alert, self.transfers.prefs.paused);
     }
 
     fn update_menu_labels(&self) {
         self.host.set_menu_labels(&MenuLabels {
             show: t!("menu.show").into_owned(),
             folder: t!("menu.folder").into_owned(),
+            pause: t!("menu.pause").into_owned(),
+            resume: t!("menu.resume").into_owned(),
             refresh: t!("menu.refresh").into_owned(),
             updates: t!("menu.updates").into_owned(),
             quit: t!("menu.quit").into_owned(),
@@ -473,8 +637,11 @@ impl AppState {
         done: impl FnOnce(&mut Self, T) -> Status + 'static,
     ) {
         if self.busy {
+            tracing::debug!(target: "bd_app::action", op = "run_status", action = %label, outcome = "dropped_busy", "dropped UI action because state is busy");
             return;
         }
+        let started = std::time::Instant::now();
+        let action_label = label.clone();
         self.busy = true;
         self.status = Status::info(label);
         self.update_menu();
@@ -483,12 +650,34 @@ impl AppState {
         let host = self.host.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = cx.background_spawn(async move { work(bridge, host) }).await;
+            let duration_ms = started.elapsed().as_millis() as u64;
             let _ = this.update(cx, |this, cx| {
                 let prev_notice = this.sync.notice.as_ref().map(|n| n.text.clone());
                 this.busy = false;
                 this.status = match result {
-                    Ok(value) => done(this, value),
-                    Err(e) => Status::error(e),
+                    Ok(value) => {
+                        tracing::debug!(
+                            target: "bd_app::action",
+                            op = "run_status",
+                            action = %action_label,
+                            duration_ms,
+                            outcome = "ok",
+                            "UI background action completed"
+                        );
+                        done(this, value)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "bd_app::action",
+                            op = "run_status",
+                            action = %action_label,
+                            duration_ms,
+                            outcome = "error",
+                            err_msg = %e,
+                            "UI background action failed"
+                        );
+                        Status::error(e)
+                    }
                 };
                 if let Some(notice) = this.sync.notice.clone() {
                     if prev_notice.as_deref() != Some(notice.text.as_ref()) {
@@ -558,6 +747,12 @@ impl AppState {
 
     pub fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
         self.settings.appearance = appearance;
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub fn set_ui_zoom(&mut self, ui_zoom: crate::settings::UiZoom, cx: &mut Context<Self>) {
+        self.settings.ui_zoom = ui_zoom;
         self.settings.save();
         cx.notify();
     }

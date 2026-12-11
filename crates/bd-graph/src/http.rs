@@ -14,7 +14,7 @@ use bd_model::RemoteItem;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 
 use crate::limits::{self, Direction};
-use crate::wire::{parse_delta_page, parse_item, parse_items_page};
+use crate::wire::{parse_children_page, parse_delta_page, parse_item, parse_items_page, ChildrenPage};
 use crate::{
     CancelToken, DeltaSource, DownloadExpectation, DownloadReceipt, GraphError, PushSubscriptionSource, RemoteDrive,
     Result, SocketIoSubscription,
@@ -64,11 +64,25 @@ struct DownloadUrlKey {
     if_match: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CachedDownloadUrl {
     url: String,
     expires_at: tokio::time::Instant,
     seq: u64,
+}
+
+impl std::fmt::Debug for CachedDownloadUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedDownloadUrl")
+            .field("url", &bd_log::redact::sanitize_url(&self.url))
+            .field("expires_at", &self.expires_at)
+            .field("seq", &self.seq)
+            .finish()
+    }
+}
+
+fn sanitize_reqwest_err(e: &reqwest::Error) -> String {
+    bd_log::redact::sanitize_http_error(&e.to_string(), e.url().map(|u| u.as_str()))
 }
 
 #[derive(Default)]
@@ -371,7 +385,7 @@ impl GraphClient {
             match resp.bytes().await {
                 Ok(bytes) => return Ok(bytes.to_vec()),
                 Err(e) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_decode() || e.is_timeout()) => {
-                    tracing::warn!(attempt, error = %e, "body read interrupted, retrying");
+                    tracing::warn!(attempt, error = %sanitize_reqwest_err(&e), "body read interrupted, retrying");
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -396,8 +410,11 @@ impl GraphClient {
         cancel: Option<&CancelToken>,
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
+        let started = tokio::time::Instant::now();
         let mut refreshed = false;
         let mut backoff = Duration::from_secs(2);
+        let mut throttle_wait_ms = 0u64;
+        let mut sem_wait_ms = 0u64;
         for attempt in 1..=MAX_ATTEMPTS {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return Err(GraphError::Cancelled);
@@ -409,13 +426,17 @@ impl GraphClient {
                 .unwrap_or_else(|p| p.into_inner())
                 .and_then(|until| until.checked_duration_since(tokio::time::Instant::now()));
             if let Some(d) = shared_wait {
+                throttle_wait_ms = throttle_wait_ms.saturating_add(d.as_millis() as u64);
                 run_cancellable(cancel, tokio::time::sleep(d)).await?;
             }
             // Only cap authenticated Microsoft Graph API calls; pre-authenticated
             // CDN/storage URLs (range downloads, upload session chunks) do not count
             // against Graph API concurrency limits.
             let permit = if auth {
-                run_cancellable(cancel, self.limiter.acquire()).await?.ok()
+                let sem_start = tokio::time::Instant::now();
+                let p = run_cancellable(cancel, self.limiter.acquire()).await?.ok();
+                sem_wait_ms = sem_wait_ms.saturating_add(sem_start.elapsed().as_millis() as u64);
+                p
             } else {
                 None
             };
@@ -429,25 +450,119 @@ impl GraphClient {
             let resp = match sent {
                 Ok(r) => r,
                 Err(e) if attempt < MAX_ATTEMPTS && (e.is_timeout() || e.is_connect() || e.is_request()) => {
-                    tracing::warn!(attempt, error = %e, "network error, retrying");
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        attempt,
+                        backoff_ms = backoff.as_millis() as u64,
+                        err_msg = %sanitize_reqwest_err(&e),
+                        "network error, retrying"
+                    );
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        attempt,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        err_msg = %sanitize_reqwest_err(&e),
+                        "HTTP request failed"
+                    );
+                    return Err(e.into());
+                }
             };
             let status = resp.status();
+            let req_url = bd_log::redact::sanitize_url(resp.url().as_str());
+            let request_id = resp
+                .headers()
+                .get("request-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let duration_ms = started.elapsed().as_millis() as u64;
             if status.is_success() {
+                if duration_ms >= 2_000 {
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        http_status = status.as_u16(),
+                        request_id = %request_id,
+                        sem_wait_ms,
+                        throttle_wait_ms,
+                        duration_ms,
+                        url = %req_url,
+                        "slow Graph HTTP response"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "bd_graph::http",
+                        http_status = status.as_u16(),
+                        request_id = %request_id,
+                        sem_wait_ms,
+                        throttle_wait_ms,
+                        duration_ms,
+                        url = %req_url,
+                        "Graph HTTP response ok"
+                    );
+                }
                 return Ok(resp);
             }
             match status {
-                StatusCode::GONE => return Err(GraphError::DeltaTokenExpired),
-                StatusCode::NOT_FOUND => return Err(GraphError::NotFound),
-                StatusCode::CONFLICT => return Err(GraphError::NameConflict),
-                StatusCode::PRECONDITION_FAILED => return Err(GraphError::PreconditionFailed),
+                StatusCode::GONE => {
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        http_status = 410u16,
+                        request_id = %request_id,
+                        duration_ms,
+                        url = %req_url,
+                        "delta token expired (410 Gone)"
+                    );
+                    return Err(GraphError::DeltaTokenExpired);
+                }
+                StatusCode::NOT_FOUND => {
+                    tracing::debug!(
+                        target: "bd_graph::http",
+                        http_status = 404u16,
+                        request_id = %request_id,
+                        duration_ms,
+                        url = %req_url,
+                        "Graph resource not found"
+                    );
+                    return Err(GraphError::NotFound);
+                }
+                StatusCode::CONFLICT => {
+                    tracing::debug!(
+                        target: "bd_graph::http",
+                        http_status = 409u16,
+                        request_id = %request_id,
+                        duration_ms,
+                        url = %req_url,
+                        "Graph name conflict"
+                    );
+                    return Err(GraphError::NameConflict);
+                }
+                StatusCode::PRECONDITION_FAILED => {
+                    tracing::debug!(
+                        target: "bd_graph::http",
+                        http_status = 412u16,
+                        request_id = %request_id,
+                        duration_ms,
+                        url = %req_url,
+                        "Graph precondition failed (412)"
+                    );
+                    return Err(GraphError::PreconditionFailed);
+                }
                 StatusCode::UNAUTHORIZED if auth && !refreshed => {
                     refreshed = true;
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        attempt,
+                        http_status = 401u16,
+                        request_id = %request_id,
+                        url = %req_url,
+                        "Graph returned 401; invalidating token and retrying"
+                    );
                     run_cancellable(cancel, self.tokens.invalidate()).await?;
                     if attempt < MAX_ATTEMPTS {
                         continue;
@@ -455,6 +570,15 @@ impl GraphClient {
                 }
                 StatusCode::UNAUTHORIZED if auth => {
                     let body = run_cancellable(cancel, resp.text()).await?.unwrap_or_default();
+                    tracing::warn!(
+                        target: "bd_graph::http",
+                        attempt,
+                        http_status = 401u16,
+                        request_id = %request_id,
+                        duration_ms,
+                        url = %req_url,
+                        "Graph rejected refreshed token (401)"
+                    );
                     return Err(GraphError::Auth(bd_auth::AuthError::Rejected {
                         code: "unauthorized".into(),
                         description: body.chars().take(300).collect(),
@@ -481,9 +605,12 @@ impl GraphClient {
                     .map(|d| d.min(MAX_BACKOFF))
                     .unwrap_or_else(|| jittered(backoff));
                 tracing::warn!(
+                    target: "bd_graph::http",
                     attempt,
-                    status = status.as_u16(),
-                    wait_s = wait.as_secs(),
+                    http_status = status.as_u16(),
+                    request_id = %request_id,
+                    retry_after_ms = wait.as_millis() as u64,
+                    url = %req_url,
                     "Graph requested backoff"
                 );
                 // Share the Retry-After deadline so other in-flight/queued calls wait too.
@@ -501,10 +628,29 @@ impl GraphClient {
                 continue;
             }
             if retryable {
+                tracing::warn!(
+                    target: "bd_graph::http",
+                    attempt,
+                    http_status = status.as_u16(),
+                    request_id = %request_id,
+                    duration_ms,
+                    url = %req_url,
+                    "Graph retries exhausted"
+                );
                 return Err(GraphError::Throttled { attempts: MAX_ATTEMPTS });
             }
             let body = run_cancellable(cancel, resp.text()).await?.unwrap_or_default();
             let (code, message) = parse_graph_error(&body);
+            tracing::warn!(
+                target: "bd_graph::http",
+                http_status = status.as_u16(),
+                graph_code = code.as_deref().unwrap_or(""),
+                request_id = %request_id,
+                duration_ms,
+                url = %req_url,
+                err_msg = %bd_log::redact::sanitize_text(&message),
+                "Graph API returned error"
+            );
             match status {
                 StatusCode::FORBIDDEN => {
                     if matches!(code.as_deref(), Some("itemLocked" | "resourceLocked" | "locked")) {
@@ -554,6 +700,65 @@ impl GraphClient {
         };
         let body = self.get(url).await?;
         Ok(parse_items_page(&body)?)
+    }
+
+    /// Fetches the current `deltaLink` in a single O(1) request (`{drive_path}/root/delta?token=latest`)
+    /// without enumerating any items, preserving `DELTA_SELECT` so all subsequent incremental deltas
+    /// return full item metadata.
+    pub async fn delta_latest_link(&self) -> Result<String> {
+        let url = format!("{}/root/delta?token=latest&$select={DELTA_SELECT}", self.drive_path());
+        let body = self.get(&url).await?;
+        let page = parse_delta_page(&body)?;
+        page.delta_link.ok_or_else(|| GraphError::Status {
+            status: 502,
+            body: "delta?token=latest response missing @odata.deltaLink".into(),
+        })
+    }
+
+    /// Fetches the drive root item metadata (`{drive_path}/root`).
+    pub async fn root_item(&self) -> Result<RemoteItem> {
+        let url = format!("{}/root?$select={DELTA_SELECT}", self.drive_path());
+        let body = self.get(&url).await?;
+        parse_item(&body).map_err(Into::into)
+    }
+
+    /// Fetches one page of a folder's children together with `childCount == 0` empty-folder flags.
+    pub async fn list_children_page_meta(&self, item_id: &str, next_link: Option<&str>) -> Result<ChildrenPage> {
+        let mut first;
+        let url = match next_link {
+            Some(l) => {
+                if !same_origin(&self.base, l) {
+                    return Err(GraphError::Status {
+                        status: 400,
+                        body: "refusing to send credentials to children link with unexpected origin".into(),
+                    });
+                }
+                l
+            }
+            None => {
+                first = format!("{}/children?$select={}", self.item_url(item_id), DELTA_SELECT);
+                if let Some(top) = self.delta_top {
+                    first.push_str(&format!("&$top={top}"));
+                }
+                &first
+            }
+        };
+        let body = self.get(url).await?;
+        Ok(parse_children_page(&body)?)
+    }
+
+    /// Fetches all pages of direct children of `item_id`, returning `(RemoteItem, is_empty_folder)` pairs.
+    pub async fn list_all_children(&self, item_id: &str) -> Result<Vec<(RemoteItem, bool)>> {
+        let mut out = Vec::new();
+        let mut next: Option<String> = None;
+        loop {
+            let (page, next_link) = self.list_children_page_meta(item_id, next.as_deref()).await?;
+            out.extend(page);
+            match next_link {
+                Some(n) => next = Some(n),
+                None => return Ok(out),
+            }
+        }
     }
 
     /// Fetches all items shared directly with the signed-in user (`/me/drive/sharedWithMe`).
@@ -796,7 +1001,11 @@ impl GraphClient {
                 }
                 if let Some(e) = stream_err {
                     if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_decode() || e.is_timeout()) {
-                        tracing::warn!(attempt, error = %e, "range download stream interrupted, retrying");
+                        tracing::warn!(
+                            attempt,
+                            error = %sanitize_reqwest_err(&e),
+                            "range download stream interrupted, retrying"
+                        );
                         bd_activity::waiting(bd_activity::Wait::Network, backoff);
                         tokio::time::sleep(backoff).await;
                         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -864,7 +1073,11 @@ impl GraphClient {
                     return Ok(bytes.to_vec());
                 }
                 Err(e) if attempt < MAX_ATTEMPTS && (e.is_body() || e.is_decode() || e.is_timeout()) => {
-                    tracing::warn!(attempt, error = %e, "206 body read interrupted, retrying");
+                    tracing::warn!(
+                        attempt,
+                        error = %sanitize_reqwest_err(&e),
+                        "206 body read interrupted, retrying"
+                    );
                     bd_activity::waiting(bd_activity::Wait::Network, backoff);
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -981,6 +1194,24 @@ impl GraphClient {
             (_, Err(e)) => Err(e),
             _ => Err(GraphError::NotFound),
         }
+    }
+
+    /// Direct lookup of a SharePoint library drive by its Microsoft Graph drive ID
+    /// (e.g. from Linux `onedrive` config `drive_id` or `items.sqlite3`).
+    pub async fn library_drive_by_id(&self, drive_id: &str) -> Result<ResolvedLibraryDrive> {
+        let id = drive_id.trim();
+        if id.is_empty() {
+            return Err(GraphError::NotFound);
+        }
+        let body = self
+            .get(&format!(
+                "{}/drives/{}?$select=id,name,webUrl,driveType,sharePointIds",
+                self.base,
+                encode(id)
+            ))
+            .await?;
+        let v: serde_json::Value = serde_json::from_slice(&body)?;
+        resolved_library_drive_from_json(&v, "").ok_or(GraphError::NotFound)
     }
 
     /// Fallback lookup when local registry / `.ini` files lack SharePoint GUIDs:
@@ -1498,7 +1729,11 @@ impl GraphClient {
                                     .is_some_and(is_transient)
                         });
                     if retryable && attempt < MAX_ATTEMPTS {
-                        tracing::warn!(attempt, error = %e, "download interrupted or failed integrity check, retrying");
+                        tracing::warn!(
+                            attempt,
+                            error = %bd_log::redact::sanitize_text(&e.to_string()),
+                            "download interrupted or failed integrity check, retrying"
+                        );
                         bd_activity::waiting(bd_activity::Wait::Network, backoff);
                         run_cancellable(cancel, tokio::time::sleep(backoff)).await?;
                         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -2089,11 +2324,28 @@ impl RemoteDrive for GraphClient {
     }
 }
 
+/// Self-heals legacy v0.5.0–v0.5.2 `delta?token=latest&$select=id` links stored in SQLite
+/// by upgrading the bare `$select=id` parameter to `$select={DELTA_SELECT}` so incremental
+/// delta polls return full item metadata without forcing a full re-enumeration.
+fn upgrade_minimal_delta_select(link: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(prefix) = link.strip_suffix("$select=id") {
+        return std::borrow::Cow::Owned(format!("{prefix}$select={DELTA_SELECT}"));
+    }
+    if let Some(pos) = link.find("$select=id&") {
+        let mut upgraded = String::with_capacity(link.len() + DELTA_SELECT.len());
+        upgraded.push_str(&link[..pos]);
+        upgraded.push_str("$select=");
+        upgraded.push_str(DELTA_SELECT);
+        upgraded.push_str(&link[pos + "$select=id".len()..]);
+        return std::borrow::Cow::Owned(upgraded);
+    }
+    std::borrow::Cow::Borrowed(link)
+}
+
 #[async_trait]
 impl DeltaSource for GraphClient {
     async fn delta_page(&mut self, link: Option<&str>) -> Result<DeltaPage> {
-        let mut first;
-        let url = match link {
+        let url: std::borrow::Cow<'_, str> = match link {
             Some(l) => {
                 if !same_origin(&self.base, l) {
                     return Err(GraphError::Status {
@@ -2101,17 +2353,17 @@ impl DeltaSource for GraphClient {
                         body: "refusing to send credentials to delta link with unexpected origin".into(),
                     });
                 }
-                l
+                upgrade_minimal_delta_select(l)
             }
             None => {
-                first = format!("{}/root/delta?$select={}", self.drive_path(), DELTA_SELECT);
+                let mut first = format!("{}/root/delta?$select={}", self.drive_path(), DELTA_SELECT);
                 if let Some(top) = self.delta_top {
                     first.push_str(&format!("&$top={top}"));
                 }
-                &first
+                std::borrow::Cow::Owned(first)
             }
         };
-        let body = self.get(url).await?;
+        let body = self.get(url.as_ref()).await?;
         Ok(parse_delta_page(&body)?)
     }
 
@@ -2202,6 +2454,26 @@ fn format_library_title(site_title: &str, drive_name: &str) -> String {
     }
 }
 
+fn resolved_library_drive_from_json(d: &serde_json::Value, site_title: &str) -> Option<ResolvedLibraryDrive> {
+    let drive_id = d["id"].as_str().filter(|id| !id.is_empty())?.to_owned();
+    let name = d["name"].as_str().unwrap_or_default();
+    let web_url = d["webUrl"]
+        .as_str()
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .to_owned();
+    let list_id = d["sharePointIds"]["listId"]
+        .as_str()
+        .map(|s| s.trim_matches(|c| c == '{' || c == '}').to_lowercase())
+        .filter(|s| !s.is_empty());
+    Some(ResolvedLibraryDrive {
+        drive_id,
+        list_id,
+        title: format_library_title(site_title, name),
+        web_url,
+    })
+}
+
 fn select_library_drive(
     drives_json: &serde_json::Value,
     target_url: Option<&str>,
@@ -2221,25 +2493,7 @@ fn select_library_drive(
             .decode_utf8_lossy()
             .to_lowercase()
     };
-    let to_resolved = |d: &serde_json::Value| -> Option<ResolvedLibraryDrive> {
-        let drive_id = d["id"].as_str()?.to_owned();
-        let name = d["name"].as_str().unwrap_or_default();
-        let web_url = d["webUrl"]
-            .as_str()
-            .unwrap_or_default()
-            .trim_end_matches('/')
-            .to_owned();
-        let list_id = d["sharePointIds"]["listId"]
-            .as_str()
-            .map(|s| s.trim_matches(|c| c == '{' || c == '}').to_lowercase())
-            .filter(|s| !s.is_empty());
-        Some(ResolvedLibraryDrive {
-            drive_id,
-            list_id,
-            title: format_library_title(site_title, name),
-            web_url,
-        })
-    };
+    let to_resolved = |d: &serde_json::Value| resolved_library_drive_from_json(d, site_title);
 
     // 1. Exact or prefix URL match.
     if let Some(target) = target_url.map(normalize_url).filter(|u| !u.is_empty()) {
@@ -2575,6 +2829,54 @@ mod tests {
         assert_eq!(by_hint.list_id.as_deref(), Some("11111111-2222-3333-4444-555555555555"));
     }
 
+    #[tokio::test]
+    async fn library_drive_by_id_resolves_drive_and_handles_not_found() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/drives/{}", encode("b!drive-123"))))
+            .and(query_param("$select", "id,name,webUrl,driveType,sharePointIds"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "b!drive-123",
+                "name": "Engineering Documents",
+                "driveType": "documentLibrary",
+                "webUrl": "https://contoso.sharepoint.com/sites/Eng/Shared%20Documents/",
+                "sharePointIds": {
+                    "listId": "{11111111-2222-3333-4444-555555555555}"
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path(format!("/drives/{}", encode("b!missing"))))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let client = GraphClient::with_base(Arc::new(bd_auth::StaticToken("tok".into())), &server.uri()).unwrap();
+
+        let resolved = client.library_drive_by_id(" b!drive-123 ").await.unwrap();
+        assert_eq!(resolved.drive_id, "b!drive-123");
+        assert_eq!(
+            resolved.list_id.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(resolved.title, "Engineering Documents");
+        assert_eq!(
+            resolved.web_url,
+            "https://contoso.sharepoint.com/sites/Eng/Shared%20Documents"
+        );
+
+        let err = client.library_drive_by_id("b!missing").await.unwrap_err();
+        assert!(matches!(err, GraphError::NotFound), "got {err:?}");
+
+        let empty_err = client.library_drive_by_id("   ").await.unwrap_err();
+        assert!(matches!(empty_err, GraphError::NotFound), "got {empty_err:?}");
+    }
+
     #[test]
     fn download_url_cache_evicts_expired_then_oldest_at_capacity() {
         let mut cache = DownloadUrlCache::default();
@@ -2755,5 +3057,23 @@ mod tests {
             a.version_history,
             "https://contoso.sharepoint.com/sites/Team/_layouts/15/Versions.aspx?list=%7B1111%26injected%3D1%7D&ID=42%23frag%26x%3D1"
         );
+    }
+
+    #[test]
+    fn upgrade_minimal_delta_select_heals_bare_id_select_and_preserves_full_select() {
+        let trailing = "https://graph.microsoft.com/v1.0/me/drive/root/delta?token=abc&$select=id";
+        assert_eq!(
+            upgrade_minimal_delta_select(trailing),
+            format!("https://graph.microsoft.com/v1.0/me/drive/root/delta?token=abc&$select={DELTA_SELECT}")
+        );
+
+        let middle = "https://graph.microsoft.com/v1.0/me/drive/root/delta?$select=id&token=abc";
+        assert_eq!(
+            upgrade_minimal_delta_select(middle),
+            format!("https://graph.microsoft.com/v1.0/me/drive/root/delta?$select={DELTA_SELECT}&token=abc")
+        );
+
+        let full = format!("https://graph.microsoft.com/v1.0/me/drive/root/delta?token=abc&$select={DELTA_SELECT}");
+        assert_eq!(upgrade_minimal_delta_select(&full), full);
     }
 }

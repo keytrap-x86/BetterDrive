@@ -11,6 +11,7 @@ mod logs;
 mod settings;
 mod setup;
 mod setup_detected;
+mod setup_migration;
 mod setup_review;
 mod setup_steps;
 mod setup_visuals;
@@ -30,14 +31,15 @@ use gpui_kit::component::{
     h_flex, input::InputState, scroll::ScrollableElement as _, v_flex, ActiveTheme, TitleBar, VirtualListScrollHandle,
 };
 use gpui_kit::{
-    div, image_cache, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, RetainAllImageCache, SharedString,
-    Styled as _, Subscription, Window,
+    div, image_cache, prelude::FluentBuilder as _, px, AppContext as _, AsyncApp, Context, Entity, FocusHandle,
+    Focusable, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, RetainAllImageCache,
+    SharedString, Styled as _, Subscription, WeakEntity, Window, WindowBounds,
 };
 use rust_i18n::t;
 
 use crate::accounts::Accounts;
 use crate::i18n::Language;
+use crate::settings::SavedWindowBounds;
 use crate::state::{AppState, Status};
 use crate::theme::Tokens;
 use crate::ui::{sample_entrance, segmented};
@@ -45,26 +47,74 @@ use crate::ui::{sample_entrance, segmented};
 use components::{login_prompt, logo, text, titlebar_wordmark};
 use sidebar::TelemetryFooter;
 
-/// Responsive layout metrics derived from the current window width.
-#[derive(Clone, Copy)]
-pub(super) struct Layout {
+pub(super) const SHORT_VIEWPORT_HEIGHT: f32 = 560.0;
+
+/// Responsive layout metrics derived from the current window dimensions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Layout {
     /// Narrow desktop / half-screen split (< 860 px).
     pub(super) compact: bool,
     /// Wide enough for a single-line status hero with 3 trailing actions (>= 980 px).
     pub(super) wide_hero: bool,
+    /// Short viewport (< 560 px height) where vertical chrome compacts.
+    pub(super) short: bool,
     /// Sidebar rail width.
     pub(super) sidebar_w: f32,
+    /// Horizontal content column padding.
+    pub(super) content_px: f32,
 }
 
 impl Layout {
-    fn from_window(window: &Window) -> Self {
-        let w: f32 = window.viewport_size().width.into();
-        let compact = w < 860.;
+    /// Viewport width below which the layout switches to compact mode.
+    pub(crate) const COMPACT_THRESHOLD_PX: f32 = 860.0;
+    /// Viewport width at or above which the status hero uses a single-line wide layout.
+    pub(crate) const WIDE_HERO_THRESHOLD_PX: f32 = 980.0;
+    /// Sidebar width in compact mode.
+    pub(crate) const SIDEBAR_COMPACT_W: f32 = 212.0;
+    /// Sidebar width in standard and wide modes.
+    pub(crate) const SIDEBAR_DEFAULT_W: f32 = 248.0;
+    /// Horizontal content padding in compact mode.
+    pub(crate) const CONTENT_PAD_COMPACT_PX: f32 = 16.0;
+    /// Horizontal content padding in standard and wide modes.
+    pub(crate) const CONTENT_PAD_DEFAULT_PX: f32 = 24.0;
+    /// Maximum outer width of the main content column.
+    pub(crate) const CONTENT_MAX_W: f32 = 760.0;
+
+    /// Pure responsive layout calculation from a logical viewport width.
+    #[cfg(test)]
+    pub(crate) fn from_width(width: f32) -> Self {
+        Self::from_size(width, SHORT_VIEWPORT_HEIGHT)
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_size(w: f32, h: f32) -> Self {
+        Self::from_size_with_rem(w, h, crate::scale::BASE_REM_PX)
+    }
+
+    pub(super) fn from_size_with_rem(w: f32, h: f32, rem_px: f32) -> Self {
+        let (compact, wide_hero, sidebar_w) = crate::scale::layout_metrics(w, rem_px);
         Self {
             compact,
-            wide_hero: w >= 980.,
-            sidebar_w: if compact { 212. } else { 248. },
+            wide_hero,
+            short: h < SHORT_VIEWPORT_HEIGHT,
+            sidebar_w,
+            content_px: if compact {
+                Self::CONTENT_PAD_COMPACT_PX
+            } else {
+                Self::CONTENT_PAD_DEFAULT_PX
+            },
         }
+    }
+
+    pub(super) fn from_window(window: &Window) -> Self {
+        let viewport = window.viewport_size();
+        Self::from_size_with_rem(viewport.width.into(), viewport.height.into(), window.rem_size().into())
+    }
+
+    /// Available inner width of the main content column (excluding sidebar and horizontal padding).
+    #[cfg(test)]
+    pub(super) fn content_inner_width(self, window_w: f32) -> f32 {
+        (window_w - self.sidebar_w).min(Self::CONTENT_MAX_W) - 2.0 * self.content_px
     }
 }
 
@@ -198,8 +248,10 @@ pub(super) struct MotionState {
     pub(super) wizard_enter_at: Instant,
     pub(super) wizard_dir: f32,
     pub(super) wizard_last_signed_in: bool,
+    pub(super) wizard_seen_detected: bool,
     pub(super) wizard_bg_started_at: Instant,
     pub(super) wizard_theme_hover: Option<usize>,
+    pub(super) hovered_account: Option<usize>,
     /// Cached values so notice banners and sign-in panels can animate out cleanly.
     pub(super) last_notice: Option<Status>,
     pub(super) last_login_prompt: Option<LoginPrompt>,
@@ -229,6 +281,7 @@ pub struct MainView {
     activity_ui: ActivityPageUi,
     logs_ui: LogsPageUi,
     motion: MotionState,
+    bounds_save_gen: u64,
     subscriptions: ViewSubscriptions,
 }
 
@@ -267,17 +320,26 @@ impl MainView {
                 cx.notify();
             }),
         ];
-        // Follow the system when it switches between light and dark.
+        // Follow the system when it switches between light and dark or updates accessibility scaling.
         subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
-            let appearance = this.app.read(cx).settings.appearance;
+            let (appearance, ui_zoom) = {
+                let s = &this.app.read(cx).settings;
+                (s.appearance, s.ui_zoom)
+            };
             crate::apply_appearance(appearance, Some(window), cx);
             gpui_kit::base::apply_system_reduce_motion(cx);
+            crate::scale::refresh_system_text_scale(ui_zoom, Some(window), cx);
         }));
-        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 gpui_kit::base::apply_system_reduce_motion(cx);
+                let ui_zoom = this.app.read(cx).settings.ui_zoom;
+                crate::scale::refresh_system_text_scale(ui_zoom, Some(window), cx);
                 cx.notify();
             }
+        }));
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            this.on_window_bounds_changed(window, cx);
         }));
 
         let settings = app.read(cx).settings.clone();
@@ -289,6 +351,7 @@ impl MainView {
             .or_else(|| app.read(cx).sync.notice.clone());
         let initial_login_prompt = login_prompt(state.read(cx));
         crate::apply_appearance(settings.appearance, Some(window), cx);
+        crate::scale::refresh_system_text_scale(settings.ui_zoom, Some(window), cx);
         let env_page = std::env::var("BD_PAGE").ok();
         let page = match env_page.as_deref() {
             Some("activity" | "logs") => Page::Activity,
@@ -380,16 +443,70 @@ impl MainView {
                 wizard_enter_at: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
                 wizard_dir: 1.0,
                 wizard_last_signed_in: initial_signed_in,
+                wizard_seen_detected: initial_has_drives,
                 wizard_bg_started_at: now,
                 wizard_theme_hover: None,
+                hovered_account: None,
                 last_notice: initial_notice,
                 last_login_prompt: initial_login_prompt,
             },
+            bounds_save_gen: 0,
             subscriptions: ViewSubscriptions {
                 shown,
                 _all: subscriptions,
             },
         }
+    }
+
+    fn on_window_bounds_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let wb = window.window_bounds();
+        let (bounds, maximized) = match wb {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) => (b, true),
+            WindowBounds::Fullscreen(b) => (b, false),
+        };
+        let saved = SavedWindowBounds {
+            x: bounds.origin.x.into(),
+            y: bounds.origin.y.into(),
+            width: bounds.size.width.into(),
+            height: bounds.size.height.into(),
+            maximized,
+        };
+        // Ignore transient minimized/degenerate OS geometry reports.
+        if !saved.is_valid() || saved.width < 100.0 || saved.height < 100.0 {
+            return;
+        }
+        if self.app.read(cx).settings.window_bounds == Some(saved) {
+            return;
+        }
+        self.app.update(cx, |app, _| {
+            app.settings.window_bounds = Some(saved);
+        });
+        crate::mark_window_bounds_dirty(true, cx);
+
+        self.bounds_save_gen = self.bounds_save_gen.wrapping_add(1);
+        let gen = self.bounds_save_gen;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            let settings_to_save = this
+                .update(cx, |this, cx| {
+                    if this.bounds_save_gen == gen {
+                        crate::mark_window_bounds_dirty(false, cx);
+                        Some(this.app.read(cx).settings.clone())
+                    } else {
+                        None
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(settings) = settings_to_save {
+                cx.background_spawn(async move {
+                    settings.save();
+                })
+                .await;
+            }
+        })
+        .detach();
     }
 }
 
@@ -397,8 +514,13 @@ impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Tokens::from_theme(cx.theme());
         let layout = Layout::from_window(window);
-        let needs_setup = self.state.read(cx).needs_setup();
-        if !needs_setup && self.inputs.folder_name.is_some() {
+        let (needs_setup, folder_enabled) = {
+            let s = self.state.read(cx);
+            (s.needs_setup(), s.sync.folder_enabled)
+        };
+        let renaming_folder =
+            !needs_setup && self.motion.page == Page::Sync && self.sync_ui.open_offline && folder_enabled != Some(true);
+        if !needs_setup && !renaming_folder && self.inputs.folder_name.is_some() {
             self.inputs.folder_name = None;
         }
 
@@ -429,7 +551,20 @@ impl Render for MainView {
             cx,
         );
 
-        let content = if needs_setup {
+        let active_migration = {
+            let accounts_ref = self.accounts.read(cx);
+            accounts_ref
+                .migration
+                .running
+                .then(|| accounts_ref.migration.progress.clone())
+                .flatten()
+        };
+
+        let content = if let Some(progress) = active_migration {
+            // Dedicated live migration progress screen: hides the sidebar switcher so newly
+            // resolved libraries never expose half-configured "Add library" screens mid-batch.
+            self.render_migration_progress(&progress, palette, window, cx)
+        } else if needs_setup {
             // The other accounts stay within reach while one is being set up.
             let show_switcher = self.accounts.read(cx).list.len() > 1;
             match show_switcher
@@ -445,6 +580,7 @@ impl Render for MainView {
                             .w(px(layout.sidebar_w))
                             .flex_none()
                             .h_full()
+                            .min_h_0()
                             .p_3()
                             .bg(palette.sidebar)
                             .border_r_1()
@@ -522,7 +658,7 @@ impl Render for MainView {
             };
             let page_opacity = 0.20 + 0.80 * page_p;
 
-            let content_px = if layout.compact { px(16.) } else { px(24.) };
+            let content_px = px(layout.content_px);
             let page_body = if self.motion.page == Page::Activity {
                 let tab_p = sample_entrance(self.motion.activity_tab_enter_at, 160, window, cx);
                 let tab_shift_x = if cx.reduce_motion() {
@@ -535,11 +671,12 @@ impl Render for MainView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .items_center()
                     .overflow_hidden()
                     .child(
                         v_flex()
                             .w_full()
-                            .max_w(px(760.))
+                            .max_w(px(Layout::CONTENT_MAX_W))
                             .flex_1()
                             .min_h_0()
                             .px(content_px)
@@ -568,11 +705,12 @@ impl Render for MainView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .items_center()
                     .overflow_y_scrollbar()
                     .child(
                         v_flex()
                             .w_full()
-                            .max_w(px(760.))
+                            .max_w(px(Layout::CONTENT_MAX_W))
                             .px(content_px)
                             .pt(px(16. + page_shift_y))
                             .pb_8()

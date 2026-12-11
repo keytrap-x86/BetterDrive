@@ -121,7 +121,7 @@ impl Status {
             failed: false,
         }
     }
-    pub(super) fn error(message: impl std::fmt::Display) -> Self {
+    pub(crate) fn error(message: impl std::fmt::Display) -> Self {
         Self {
             text: t!("error.prefix", message = message.to_string()).into_owned().into(),
             failed: true,
@@ -319,6 +319,12 @@ impl OneDriveRefreshGate {
         Some(self.generation)
     }
 
+    /// Returns `true` while `token` is still the active in-flight refresh (used by
+    /// intermediate Phase 1 progressive updates before Phase 2 finishes).
+    pub(super) fn is_current(&self, token: u64) -> bool {
+        self.in_flight && self.generation == token
+    }
+
     /// Completes a refresh, returning `true` only if no newer mutation invalidated it.
     pub(super) fn finish(&mut self, token: u64) -> bool {
         if self.generation == token {
@@ -394,7 +400,12 @@ pub fn human_size(bytes: u64) -> String {
 
 /// 12345 → "12,345" in English, "12 345" in French.
 pub fn group_thousands(n: u64) -> String {
-    let separator = t!("number.thousands");
+    let locale = rust_i18n::locale();
+    group_thousands_in_locale(n, &locale)
+}
+
+pub(crate) fn group_thousands_in_locale(n: u64, locale: &str) -> String {
+    let separator = t!("number.thousands", locale = locale);
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {

@@ -26,6 +26,15 @@ pub(super) fn startup_discovery_scope(secondary: bool, library: bool, onboarded:
     }
 }
 
+pub(super) fn should_refresh_total_items(changed: bool, current_total: Option<u64>) -> bool {
+    changed || current_total.is_none()
+}
+
+enum AutoRefreshOutcome {
+    Refreshed { changed: bool },
+    SignedOut,
+}
+
 pub(super) fn update_check_delay(base: Duration, max_jitter: Duration) -> Duration {
     use std::hash::{BuildHasher as _, Hasher as _};
     let max_secs = max_jitter.as_secs();
@@ -52,6 +61,36 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
         if let Some(token) = state.migration.onedrive_refresh.try_begin() {
             let host = host.clone();
             cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| {
+                // Phase 1 (fast): for onboarding audits, publish registry/sync-root inventory
+                // immediately so the wizard shows detected OneDrive & SharePoint folders in
+                // milliseconds instead of waiting for a full recursive folder audit.
+                if scope == OneDriveDiscovery::WithDriveAudit {
+                    let quick_host = host.clone();
+                    let (quick_found, stopped, migrated) = cx
+                        .background_spawn(async move {
+                            let found = quick_host.find_onedrive_quick();
+                            if found.is_some() {
+                                (found, quick_host.onedrive_stopped(), quick_host.migrated_folders())
+                            } else {
+                                (None, false, Vec::new())
+                            }
+                        })
+                        .await;
+                    if let Some(quick_found) = quick_found {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.migration.onedrive_refresh.is_current(token) {
+                                if this.auth.login_hint.is_none() && quick_found.accounts.len() == 1 {
+                                    this.auth.login_hint = Some(quick_found.accounts[0].clone());
+                                }
+                                this.migration.onedrive = Some(quick_found);
+                                this.migration.onedrive_stopped = stopped;
+                                this.migration.migrated_folders = migrated;
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+                // Phase 2: run the full probe (or StatusOnly) and replace/enrich the inventory.
                 let (found, stopped, migrated) = cx
                     .background_spawn(async move {
                         let found = match scope {
@@ -109,7 +148,7 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
     // Automatic remote sync: Microsoft Graph Socket.IO push notifications with
     // 60 s safety polling while connected, reverting to 10 s polling when disconnected.
     cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| loop {
-        let Ok(job) = this.update(cx, |this, _| this.auto_refresh_job()) else {
+        let Ok(Some(job)) = this.update(cx, |this, _| (!this.closed).then(|| this.auto_refresh_job())) else {
             break;
         };
         let Some((bridge, _)) = job else {
@@ -122,16 +161,21 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
                 wait_bridge.wait_push(bd_ffi::SAFETY_POLL_INTERVAL, bd_ffi::FALLBACK_POLL_INTERVAL)
             })
             .await;
+        tracing::debug!(
+            target: "bd_app::poll",
+            op = "wait_push",
+            outcome = ?outcome,
+            "push wait woke"
+        );
         if outcome == bd_ffi::WaitOutcome::Stopped {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             continue;
         }
-        let Ok(job) = this.update(cx, |this, _| this.auto_refresh_job()) else {
+        let Ok(Some(job)) = this.update(cx, |this, _| (!this.closed).then(|| this.auto_refresh_job())) else {
             break;
         };
         let Some((bridge, host)) = job else { continue };
         let min_interval = if outcome == bd_ffi::WaitOutcome::Push { 1 } else { 8 };
-        // `Some(true)`: read. `Some(false)`: the sign-in is no longer valid.
         let done = cx
             .background_spawn(async move {
                 match call(bridge.as_ref(), "refresh", json!({ "min_interval": min_interval })) {
@@ -139,32 +183,49 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
                         if reply["skipped"].as_bool() == Some(true) {
                             return None;
                         }
-                        let changed = reply["upserted"].as_u64().unwrap_or(0)
-                            + reply["deleted"].as_u64().unwrap_or(0)
-                            + reply["permsUpdated"].as_u64().unwrap_or(0)
-                            > 0;
+                        let upserted = reply["upserted"].as_u64().unwrap_or(0);
+                        let deleted = reply["deleted"].as_u64().unwrap_or(0);
+                        let perms_updated = reply["permsUpdated"].as_u64().unwrap_or(0);
+                        let changed = upserted + deleted + perms_updated > 0;
                         if changed {
+                            tracing::info!(
+                                target: "bd_app::poll",
+                                op = "auto_refresh",
+                                upserted,
+                                deleted,
+                                perms_updated,
+                                "background refresh applied changes"
+                            );
                             host.signal();
                         }
-                        Some(true)
+                        Some(AutoRefreshOutcome::Refreshed { changed })
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "bd_app::poll",
+                            op = "auto_refresh",
+                            err_msg = %err,
+                            "background auto-refresh failed"
+                        );
                         let status = call(bridge.as_ref(), "status", json!({})).ok()?;
-                        (status["signedIn"].as_bool() == Some(false)).then_some(false)
+                        (status["signedIn"].as_bool() == Some(false)).then_some(AutoRefreshOutcome::SignedOut)
                     }
                 }
             })
             .await;
         let _ = this.update(cx, |this, cx| match done {
-            Some(true) => {
+            Some(AutoRefreshOutcome::Refreshed { changed }) => {
                 this.sync.last_sync = Some(now());
+                if !this.closed && should_refresh_total_items(changed, this.sync.total_items) {
+                    this.refresh_total_items(cx);
+                }
                 if !this.busy {
                     this.status = this.idle_status();
                 }
                 this.update_menu();
                 cx.notify();
             }
-            Some(false) if this.auth.signed_in => {
+            Some(AutoRefreshOutcome::SignedOut) if this.auth.signed_in => {
                 this.auth.signed_in = false;
                 this.status = this.idle_status();
                 if this.notification_settings().notify_sign_in {
@@ -182,7 +243,9 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
     // The extension logs its refusals in a shared file: read it regularly off the UI thread.
     cx.spawn(async move |this: WeakEntity<AppState>, cx: &mut AsyncApp| loop {
         cx.background_executor().timer(Duration::from_secs(4)).await;
-        let Ok((bridge, host)) = this.update(cx, |this, _| (this.bridge.clone(), this.host.clone())) else {
+        let Ok(Some((bridge, host))) = this.update(cx, |this, _| {
+            (!this.closed).then(|| (this.bridge.clone(), this.host.clone()))
+        }) else {
             break;
         };
         let (fetched_refusals, enabled, trouble) = cx
@@ -228,11 +291,12 @@ pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppStat
                 }
                 changed = true;
             }
-            if this.auth.signed_in
+            if crate::is_window_open()
+                && this.auth.signed_in
                 && this.sync.folder_enabled == Some(true)
                 && matches!(this.storage.disk_usage, DiskUsage::Idle)
             {
-                this.refresh_disk_usage(cx);
+                this.refresh_disk_usage_throttled(cx);
                 changed = true;
             }
             if let Some(trouble) = trouble {

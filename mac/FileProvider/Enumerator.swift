@@ -7,6 +7,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
     /// OneDrive identifier of the enumerated folder; `nil` for the working set.
     private let containerID: String?
     private let queue: DispatchQueue
+    private let domainID: String?
     private let onError: ((Error) -> Void)?
 
     init(
@@ -14,12 +15,14 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
         rootID: String,
         containerID: String?,
         queue: DispatchQueue,
+        domainID: String? = nil,
         onError: ((Error) -> Void)? = nil
     ) {
         self.engine = engine
         self.rootID = rootID
         self.containerID = containerID
         self.queue = queue
+        self.domainID = domainID
         self.onError = onError
     }
 
@@ -32,9 +35,11 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
                 observer.finishEnumerating(upTo: nil)
                 return
             }
+            let opId = BDLog.nextOpId("enum")
+            let started = CFAbsoluteTimeGetCurrent()
             do {
                 let cursor = Enumerator.cursor(from: page)
-                let reply = try self.engine.children(parent: container, cursor: cursor, limit: 500)
+                let reply = try self.engine.children(parent: container, cursor: cursor, limit: 500, opId: opId)
                 let items = reply.items.map { Item(engineItem: $0, rootID: self.rootID) }
                 observer.didEnumerate(items)
                 if let next = reply.next {
@@ -42,7 +47,15 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
                 } else {
                     observer.finishEnumerating(upTo: nil)
                 }
+                let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+                if ms >= 250 {
+                    BDLog.warn(target: "mac.fp.enum", domainId: self.domainID, opId: opId, "Slow enumerateItems", fields: ["container": container, "count": items.count, "has_next": reply.next != nil, "duration_ms": ms])
+                } else {
+                    BDLog.debug(target: "mac.fp.enum", domainId: self.domainID, opId: opId, "enumerateItems complete", fields: ["container": container, "count": items.count, "has_next": reply.next != nil, "duration_ms": ms])
+                }
             } catch {
+                let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+                BDLog.warn(target: "mac.fp.enum", domainId: self.domainID, opId: opId, "enumerateItems failed", fields: ["container": container, "duration_ms": ms, "err": error.localizedDescription])
                 self.onError?(error)
                 observer.finishEnumeratingWithError(Enumerator.providerError(error))
             }
@@ -51,18 +64,22 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
         queue.async {
+            let opId = BDLog.nextOpId("changes")
+            let started = CFAbsoluteTimeGetCurrent()
             do {
                 guard let from = Enumerator.number(from: anchor, expectedRoot: self.rootID) else {
                     // Unreadable or different-account anchor: Finder starts again from a full enumeration.
+                    BDLog.info(target: "mac.fp.enum", domainId: self.domainID, opId: opId, "sync anchor expired (unreadable or root changed)")
                     observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                     return
                 }
                 // Detect change_seq reset (e.g. sign-out + re-sign-in to the same account).
-                if let current = try? self.engine.anchor(), from > current {
+                if let current = try? self.engine.anchor(opId: opId), from > current {
+                    BDLog.info(target: "mac.fp.enum", domainId: self.domainID, opId: opId, "sync anchor expired (anchor ahead of store)", fields: ["from": from, "current": current])
                     observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                     return
                 }
-                let reply = try self.engine.changes(anchor: from, parent: self.containerID, limit: 500)
+                let reply = try self.engine.changes(anchor: from, parent: self.containerID, limit: 500, opId: opId)
                 let updated = reply.updated.map { Item(engineItem: $0, rootID: self.rootID) }
                 let deleted = reply.deleted.map { NSFileProviderItemIdentifier($0) }
                 if !updated.isEmpty { observer.didUpdate(updated) }
@@ -71,7 +88,15 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
                     upTo: Enumerator.anchor(for: reply.anchor, rootID: self.rootID),
                     moreComing: reply.more
                 )
+                let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+                if !updated.isEmpty || !deleted.isEmpty || ms >= 250 {
+                    BDLog.info(target: "mac.fp.enum", domainId: self.domainID, opId: opId, "enumerateChanges complete", fields: ["from": from, "to": reply.anchor, "updated": updated.count, "deleted": deleted.count, "more": reply.more, "duration_ms": ms])
+                } else {
+                    BDLog.debug(target: "mac.fp.enum", domainId: self.domainID, opId: opId, "enumerateChanges complete (no-op)", fields: ["from": from, "to": reply.anchor, "duration_ms": ms])
+                }
             } catch {
+                let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+                BDLog.warn(target: "mac.fp.enum", domainId: self.domainID, opId: opId, "enumerateChanges failed", fields: ["duration_ms": ms, "err": error.localizedDescription])
                 self.onError?(error)
                 observer.finishEnumeratingWithError(Enumerator.providerError(error))
             }
@@ -80,7 +105,11 @@ final class Enumerator: NSObject, NSFileProviderEnumerator, @unchecked Sendable 
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
         queue.async {
-            let value = try? self.engine.anchor()
+            let opId = BDLog.nextOpId("anchor")
+            let started = CFAbsoluteTimeGetCurrent()
+            let value = try? self.engine.anchor(opId: opId)
+            let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+            BDLog.debug(target: "mac.fp.enum", domainId: self.domainID, opId: opId, "currentSyncAnchor", fields: ["anchor": value ?? -1, "duration_ms": ms])
             completionHandler(value.map { Enumerator.anchor(for: $0, rootID: self.rootID) })
         }
     }

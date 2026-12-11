@@ -5,16 +5,16 @@ use bd_ffi::prefs::Prefs;
 use rust_i18n::t;
 use serde_json::json;
 
-use crate::host::{DetectedDrive, DetectedDriveKind, Host, MigrationReport, OneDriveFound};
+use crate::host::{DetectedDrive, DetectedDriveKind, Host, MigrationReport, OneDriveFound, UnsyncedCopyReport};
 
 use super::engine::{call, EngineClient};
 use super::types::human_size;
 use super::Account;
 
-pub(super) struct HostTakeoverSnapshot {
-    pub(super) onedrive: Option<OneDriveFound>,
-    pub(super) onedrive_stopped: bool,
-    pub(super) takeover_active: bool,
+pub(crate) struct HostTakeoverSnapshot {
+    pub(crate) onedrive: Option<OneDriveFound>,
+    pub(crate) onedrive_stopped: bool,
+    pub(crate) takeover_active: bool,
 }
 
 impl HostTakeoverSnapshot {
@@ -27,6 +27,32 @@ impl HostTakeoverSnapshot {
     }
 }
 
+/// Fail-closed resolution of the single OneDrive source folder eligible for macOS
+/// unsynced-file audit and copy for the active account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnsyncedSourceResolution {
+    /// Unambiguously resolved to a single source folder.
+    Matched(Box<DetectedDrive>),
+    /// No eligible OneDrive folder exists for this account.
+    None,
+    /// Could not safely identify a single source folder; fail closed and warn.
+    Ambiguous(String),
+}
+
+/// Outcome of macOS unsynced-file audit and optional copy during first-run setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnsyncedMigrationResult {
+    /// Audit and (if requested) copy completed cleanly with zero errors.
+    Completed { copied: u64, conflict_copies: u64 },
+    /// Automatic matching was skipped because the source folder could not be
+    /// unambiguously identified for the active account.
+    SkippedAmbiguous(String),
+    /// Auditing materialized files against `state.db` failed.
+    AuditFailed(String),
+    /// Copying unsynced files failed fatally or recorded per-file errors.
+    CopyFailed(UnsyncedCopyReport),
+}
+
 #[allow(clippy::large_enum_variant)]
 pub(super) enum SetupOutcome {
     Completed {
@@ -37,6 +63,7 @@ pub(super) enum SetupOutcome {
         migrated_folders: Vec<String>,
         takeover_notice: Option<String>,
         migrate_result: Option<Result<MigrationReport, String>>,
+        unsynced_result: Option<UnsyncedMigrationResult>,
         onedrive_err: Option<String>,
         onedrive_kept_running: bool,
         synced_items: u64,
@@ -160,7 +187,7 @@ fn personal_cid_from_web_url(raw: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(super) fn drive_matches_account(drive: &DetectedDrive, account: &Account) -> bool {
+pub(crate) fn drive_matches_account(drive: &DetectedDrive, account: &Account) -> bool {
     if !drive.can_take_over_in_place || drive.kind == Some(DetectedDriveKind::SharePointLibrary) {
         return false;
     }
@@ -273,24 +300,55 @@ pub(crate) fn match_takeover_drive(
 ) -> Option<DetectedDrive> {
     if is_library {
         let lib = library_meta?;
+        let target_drive_id = lib.drive_id.trim();
         let candidates: Vec<&DetectedDrive> = drives
             .iter()
             .filter(|d| d.can_take_over_in_place && d.kind == Some(DetectedDriveKind::SharePointLibrary))
+            .filter(|d| {
+                // Reject candidates whose non-empty drive_id conflicts with the library's drive_id.
+                match (
+                    (!target_drive_id.is_empty()).then_some(target_drive_id),
+                    d.drive_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+            })
             .collect();
         if candidates.is_empty() {
+            tracing::debug!(
+                target: "bd::migration",
+                is_library = true,
+                drives = drives.len(),
+                "match_takeover_drive: no SharePointLibrary candidates"
+            );
             return None;
         }
-        // 1. Match by SharePoint ListId GUID.
+        // 1. Match by Graph drive_id (e.g. Linux onedrive config / items.sqlite3).
+        if !target_drive_id.is_empty() {
+            if let Some(exact) = candidates.iter().find(|d| {
+                d.drive_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|id| id == target_drive_id)
+            }) {
+                tracing::debug!(target: "bd::migration", tier = "drive_id", "matched SharePoint library takeover drive");
+                return Some((*exact).clone());
+            }
+        }
+        // 2. Match by SharePoint ListId GUID.
         if !lib.list_id.is_empty() {
             if let Some(exact) = candidates.iter().find(|d| {
                 d.list_id
                     .as_deref()
                     .is_some_and(|id| id.eq_ignore_ascii_case(&lib.list_id))
             }) {
+                tracing::debug!(target: "bd::migration", tier = "list_id", "matched SharePoint library takeover drive");
                 return Some((*exact).clone());
             }
         }
-        // 2. Match by normalized webUrl.
+        // 3. Match by normalized webUrl.
         if !lib.web_url.is_empty() {
             let target = lib.web_url.trim_end_matches('/').to_lowercase();
             if let Some(exact) = candidates.iter().find(|d| {
@@ -301,23 +359,39 @@ pub(crate) fn match_takeover_drive(
                         u == target || u.starts_with(&format!("{target}/")) || target.starts_with(&format!("{u}/"))
                     })
             }) {
+                tracing::debug!(target: "bd::migration", tier = "web_url", "matched SharePoint library takeover drive");
                 return Some((*exact).clone());
             }
         }
-        // 3. Match by title + owning email.
+        // 4. Match by title + owning email.
         if !lib.title.is_empty() {
             if let Some(exact) = candidates.iter().find(|d| {
                 d.label.eq_ignore_ascii_case(&lib.title)
                     && (lib.email.is_empty() || d.email.as_deref().is_none_or(|e| e.eq_ignore_ascii_case(&lib.email)))
             }) {
+                tracing::debug!(target: "bd::migration", tier = "title_email", "matched SharePoint library takeover drive");
                 return Some((*exact).clone());
             }
         }
+        tracing::info!(
+            target: "bd::migration",
+            candidates = candidates.len(),
+            "match_takeover_drive: no SharePoint library match"
+        );
         return None;
     }
 
     let account = account?;
-    drives.iter().find(|d| drive_matches_account(d, account)).cloned()
+    let found = drives.iter().find(|d| drive_matches_account(d, account)).cloned();
+    if found.is_none() {
+        tracing::debug!(
+            target: "bd::migration",
+            is_library = false,
+            drives = drives.len(),
+            "match_takeover_drive: no OneDrive match"
+        );
+    }
+    found
 }
 
 /// Selects the unique detected OneDrive root that passes strict Graph-to-local identity
@@ -340,15 +414,19 @@ pub(crate) fn select_matching_takeover_drive(
 }
 
 /// Executes the folder setup step of `finish_setup`, re-verifying the takeover candidate
-/// against freshly loaded Graph `account` metadata before calling `host.take_over_onedrive_folder`.
+/// against freshly loaded Graph `account` or SharePoint `library_meta` before calling
+/// `host.take_over_onedrive_folder`.
 pub(super) fn apply_setup_folder(
     host: &dyn Host,
     enable_folder: bool,
     takeover_candidate: Option<&DetectedDrive>,
     loaded_account: Option<&Account>,
+    is_library: bool,
+    library_meta: Option<&bd_ffi::library::Library>,
 ) -> Result<Option<String>, String> {
-    let verified_drive =
-        takeover_candidate.filter(|drive| loaded_account.is_some_and(|acc| drive_matches_account(drive, acc)));
+    let verified_drive = takeover_candidate.filter(|drive| {
+        match_takeover_drive(std::slice::from_ref(drive), loaded_account, is_library, library_meta).is_some()
+    });
     if let Some(drive) = verified_drive {
         // In-place takeover is explicit: if it fails, surface the error directly
         // instead of silently creating a duplicate side-by-side folder.
@@ -359,7 +437,7 @@ pub(super) fn apply_setup_folder(
                 "status.takeover_done",
                 folder = drive.label,
                 size = human_size(summary.hydrated_kept_bytes),
-                pins = summary.pins_restored
+                pins = summary.pins_queued
             )
             .into_owned(),
         ))
@@ -369,6 +447,163 @@ pub(super) fn apply_setup_folder(
     } else {
         Ok(None)
     }
+}
+
+/// Resolves at most one OneDrive source folder for macOS unsynced-file audit and copy
+/// using fail-closed rules:
+/// - Rejects automatic matching when `account` is `None` (unknown account type).
+/// - Excludes SharePoint libraries.
+/// - Honors an explicit user selection when it matches the active account's kind.
+/// - Allows automatic selection when exactly one folder of the account's kind exists.
+/// - When multiple business folders exist without explicit selection, matches ONLY if
+///   exactly one folder's organization suffix matches Graph account metadata (`web_url`
+///   or `email` domain); otherwise fails closed with [`UnsyncedSourceResolution::Ambiguous`].
+pub(crate) fn resolve_unsynced_source_drive(
+    drives: &[DetectedDrive],
+    explicit_selected: Option<&DetectedDrive>,
+    account: Option<&Account>,
+    is_library: bool,
+) -> UnsyncedSourceResolution {
+    if is_library || drives.is_empty() {
+        return UnsyncedSourceResolution::None;
+    }
+    let has_non_library = drives
+        .iter()
+        .any(|d| d.kind != Some(DetectedDriveKind::SharePointLibrary));
+    if !has_non_library {
+        return UnsyncedSourceResolution::None;
+    }
+    let Some(account) = account else {
+        return UnsyncedSourceResolution::Ambiguous(t!("error.unsynced_account_unknown").into_owned());
+    };
+    let wanted_kind = if account.personal {
+        DetectedDriveKind::Personal
+    } else {
+        DetectedDriveKind::Business
+    };
+    let candidates: Vec<&DetectedDrive> = drives.iter().filter(|d| d.kind == Some(wanted_kind)).collect();
+    if candidates.is_empty() {
+        return UnsyncedSourceResolution::None;
+    }
+    if let Some(selected) = explicit_selected {
+        if selected.kind == Some(wanted_kind) && candidates.iter().any(|c| c.folder == selected.folder) {
+            return UnsyncedSourceResolution::Matched(Box::new(selected.clone()));
+        }
+    }
+    if candidates.len() == 1 {
+        return UnsyncedSourceResolution::Matched(Box::new(candidates[0].clone()));
+    }
+    if wanted_kind == DetectedDriveKind::Business {
+        let hints = account_org_hints(account);
+        if !hints.is_empty() {
+            let matched: Vec<&DetectedDrive> = candidates
+                .iter()
+                .copied()
+                .filter(|d| drive_org_token(d).is_some_and(|tok| hints.iter().any(|h| h == &tok)))
+                .collect();
+            if matched.len() == 1 {
+                return UnsyncedSourceResolution::Matched(Box::new(matched[0].clone()));
+            }
+        }
+    }
+    tracing::warn!(
+        target: "bd::migration",
+        candidates = candidates.len(),
+        kind = ?wanted_kind,
+        "resolve_unsynced_source_drive: ambiguous source drive"
+    );
+    UnsyncedSourceResolution::Ambiguous(t!("error.unsynced_ambiguous_business").into_owned())
+}
+
+fn normalize_org_token(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn drive_org_token(drive: &DetectedDrive) -> Option<String> {
+    if let Some(org) = drive.organization.as_deref().and_then(normalize_org_token) {
+        return Some(org);
+    }
+    let suffix = drive.label.strip_prefix("OneDrive-")?.trim();
+    if suffix.is_empty()
+        || suffix.eq_ignore_ascii_case("Personal")
+        || suffix.eq_ignore_ascii_case("Personnel")
+        || (suffix.len() >= "sharedlibraries-".len()
+            && suffix[.."sharedlibraries-".len()].eq_ignore_ascii_case("sharedlibraries-"))
+    {
+        return None;
+    }
+    normalize_org_token(suffix)
+}
+
+fn account_org_hints(account: &Account) -> Vec<String> {
+    const GENERIC_DOMAINS: &[&str] = &[
+        "outlook",
+        "hotmail",
+        "live",
+        "msn",
+        "gmail",
+        "yahoo",
+        "icloud",
+        "me",
+        "proton",
+        "protonmail",
+    ];
+
+    let mut hints = Vec::new();
+    if let Some(web_url) = account.web_url.as_deref() {
+        let trimmed = web_url.trim();
+        let after_scheme = trimmed.split_once("://").map(|(_, rest)| rest).unwrap_or(trimmed);
+        let host = after_scheme
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        for suffix in [
+            "-my.sharepoint.com",
+            "-my.sharepoint.us",
+            "-my.sharepoint.de",
+            "-my.sharepoint.cn",
+            ".sharepoint.com",
+            ".sharepoint.us",
+            ".sharepoint.de",
+            ".sharepoint.cn",
+        ] {
+            if let Some(org) = host.strip_suffix(suffix) {
+                if let Some(tok) = normalize_org_token(org) {
+                    hints.push(tok);
+                }
+                break;
+            }
+        }
+    }
+    if let Some((_, domain)) = account.email.trim().split_once('@') {
+        let domain_lower = domain.trim().to_ascii_lowercase();
+        if let Some(org) = domain_lower
+            .strip_suffix(".onmicrosoft.com")
+            .or_else(|| domain_lower.strip_suffix(".onmicrosoft.us"))
+        {
+            if let Some(tok) = normalize_org_token(org) {
+                if !hints.contains(&tok) {
+                    hints.push(tok);
+                }
+            }
+        } else if let Some(first_label) = domain_lower.split('.').next() {
+            if !GENERIC_DOMAINS.contains(&first_label) {
+                if let Some(tok) = normalize_org_token(first_label) {
+                    if !hints.contains(&tok) {
+                        hints.push(tok);
+                    }
+                }
+            }
+        }
+    }
+    hints
 }
 
 /// Counts active OneDrive migration warnings:
@@ -406,6 +641,13 @@ pub fn show_settings_onedrive_section(
     migrated_folders: &[String],
 ) -> bool {
     onedrive.is_some() || takeover_active || (supports_profile_migration && !migrated_folders.is_empty())
+}
+
+/// Whether the macOS "Login Items" shortcut button should be shown in Settings.
+/// Shown whenever OneDrive is detected on macOS so the user can disable OneDrive
+/// autostart even if BetterDrive could not stop OneDrive automatically.
+pub fn show_macos_login_items_button(onedrive: Option<&OneDriveFound>, is_macos: bool) -> bool {
+    is_macos && onedrive.is_some()
 }
 
 /// Resolves account-scoped selective sync folder exclusions to OneDrive item IDs

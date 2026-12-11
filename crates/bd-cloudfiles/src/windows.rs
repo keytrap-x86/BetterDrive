@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -26,6 +27,7 @@ use crate::acl_win::{
 };
 use crate::move_queue::{spawn_move_worker, MoveQueue, QueuedMove};
 use crate::pool::{DedupPool, EnqueueResult};
+use crate::swap_bases::{SwapBase, SwapBaseStore};
 use crate::{
     chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, safe_entry_path, Entry,
     Presentation, Refreshed, ReplaceOutcome, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE,
@@ -66,8 +68,8 @@ pub(crate) const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+pub(crate) const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+pub(crate) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// Set on a folder whose content Windows has not asked for yet.
 pub(crate) const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 /// Set on a file the user marked "Always keep on this device".
@@ -118,6 +120,7 @@ pub struct Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
+        let started = Instant::now();
         // Stop watching first, close background worker queues, then disconnect CFAPI
         // (cancelling any in-flight placeholder hydrations), and finally close the
         // delete/move mutation queues and join all workers.
@@ -135,6 +138,11 @@ impl Drop for Mount {
         if let Some(worker) = self.move_worker.take() {
             let _ = worker.join();
         }
+        tracing::info!(
+            target: "bd::cloudfiles",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "CloudFiles mount stopped"
+        );
     }
 }
 
@@ -155,24 +163,45 @@ impl Mount {
     /// changed files will be downloaded again. Folders never opened are not
     /// touched: Windows asks for them when they are opened.
     pub fn refresh(&self) -> Result<Refreshed, Error> {
+        let started = Instant::now();
         let filter = self.filter();
         filter.ctx.stale.store(false, Ordering::SeqCst);
         filter.refused_dirs.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        filter.skipped_folders.lock().unwrap_or_else(|p| p.into_inner()).clear();
         let mut done = Refreshed::default();
         if let Some(root_entry) = filter.source.root_entry() {
             let _ = set_dir_readonly_acl(&self.path, root_entry.read_only);
         }
-        reconcile(&self.path, &filter.root_id, filter, &mut done)?;
+        reconcile(&self.path, true, &filter.root_id, filter, &mut done)?;
         filter.prune_missing_swap_bases();
         log_refresh_summary(filter, done);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if done != Refreshed::default() || duration_ms >= 200 {
+            tracing::info!(
+                target: "bd::cloudfiles",
+                mode = "full",
+                created = done.created,
+                updated = done.updated,
+                renamed = done.renamed,
+                removed = done.removed,
+                skipped = done.skipped,
+                duration_ms,
+                "CloudFiles refresh complete"
+            );
+        } else {
+            tracing::debug!(target: "bd::cloudfiles", mode = "full", duration_ms, "CloudFiles refresh complete (no-op)");
+        }
         Ok(done)
     }
 
     /// Reconciles only the listed directories in `folders` (each `(rel_path, folder_id)`)
     /// without walking unchanged subtrees. Unlisted or missing directories are skipped.
     pub fn refresh_folders(&self, folders: &[(PathBuf, String)]) -> Result<Refreshed, Error> {
+        let started = Instant::now();
         let filter = self.filter();
+        filter.skipped_folders.lock().unwrap_or_else(|p| p.into_inner()).clear();
         let targets = deduplicate_refresh_folders(&self.path, folders);
+        let target_count = targets.len();
         let mut done = Refreshed::default();
         if targets.iter().any(|(dir, _)| same_path(dir, &self.path)) {
             if let Some(root_entry) = filter.source.root_entry() {
@@ -180,19 +209,49 @@ impl Mount {
             }
         }
         for (dir, folder_id) in targets {
-            let _ = reconcile_dir(&dir, &folder_id, filter, &mut done)?;
+            let _ = reconcile_dir(&dir, true, &folder_id, filter, &mut done)?;
         }
-        filter.prune_missing_swap_bases();
         log_refresh_summary(filter, done);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if done != Refreshed::default() || duration_ms >= 200 {
+            tracing::info!(
+                target: "bd::cloudfiles",
+                mode = "incremental",
+                targets = target_count,
+                created = done.created,
+                updated = done.updated,
+                renamed = done.renamed,
+                removed = done.removed,
+                skipped = done.skipped,
+                duration_ms,
+                "CloudFiles targeted refresh complete"
+            );
+        } else {
+            tracing::debug!(
+                target: "bd::cloudfiles",
+                mode = "incremental",
+                targets = target_count,
+                duration_ms,
+                "CloudFiles targeted refresh complete (no-op)"
+            );
+        }
         Ok(done)
+    }
+
+    /// Returns any relative `(rel_path, folder_id)` directories that reported
+    /// skipped items during the most recent `refresh()` or `refresh_folders()`.
+    pub fn take_skipped_folders(&self) -> Vec<(PathBuf, String)> {
+        std::mem::take(&mut *self.filter().skipped_folders.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// Dispatches settled local creations and modifications into the bounded
     /// upload worker pool without blocking on active transfers, creating new
     /// local folders first to preserve parent-before-child ordering.
     pub fn dispatch_local_changes(&self) -> Sent {
+        let started = Instant::now();
         let filter = self.filter();
-        if filter.scan_dirty.swap(false, Ordering::SeqCst) {
+        let dirty_scan = filter.scan_dirty.swap(false, Ordering::SeqCst);
+        if dirty_scan {
             filter.enqueue_dirty_under(&self.path);
         }
         let mut touched: Vec<PathBuf> = {
@@ -203,6 +262,7 @@ impl Mount {
             }
             items
         };
+        let touched_count = touched.len();
         // A folder before what it contains.
         touched.sort_by_key(|path| path.components().count());
         let mut sent = filter.ctx.take_completed();
@@ -232,6 +292,19 @@ impl Mount {
                         .insert(path);
                 }
             }
+        }
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if duration_ms >= 250 {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                dirty_scan,
+                touched_count,
+                created = sent.created,
+                waiting = sent.waiting,
+                refused = sent.refused,
+                duration_ms,
+                "slow dispatch_local_changes"
+            );
         }
         sent
     }
@@ -275,6 +348,7 @@ pub fn mount(
     source: Arc<dyn Source>,
     on_local_change: Option<Wakeup>,
 ) -> Result<Mount, Error> {
+    let mount_started = Instant::now();
     let id = identity(presentation)?;
     let registered = id.is_registered().map_err(system("reading the registration"))?;
     let wants_shared_prop = !presentation.shared_icon.is_empty();
@@ -320,7 +394,10 @@ pub fn mount(
             };
             let _ = info.add_item_property_definition(READONLY_PROP_ID, label);
         }
-        id.register(info).map_err(system("registering the folder"))?;
+        id.register(info).map_err(|e| {
+            tracing::warn!(target: "bd::cloudfiles", err = %e, "CloudFiles SyncRoot register failed");
+            system("registering the folder")(e)
+        })?;
     }
     if let Some(root_entry) = source.root_entry() {
         let _ = set_dir_readonly_acl(path, root_entry.read_only);
@@ -330,7 +407,7 @@ pub fn mount(
     let touched = Arc::new(Mutex::new(HashSet::new()));
     let deletes = Arc::new(DeleteQueue::new());
     let moves = Arc::new(MoveQueue::new());
-    let swap_bases = Arc::new(Mutex::new(HashMap::new()));
+    let swap_bases = Arc::new(Mutex::new(SwapBaseStore::default()));
     let ctx = Arc::new(WorkerContext {
         source: source.clone(),
         root: path.to_owned(),
@@ -387,6 +464,7 @@ pub fn mount(
         scan_dirty: scan_dirty.clone(),
         last_refusal: Mutex::new(None),
         refused_dirs: Mutex::new(HashSet::new()),
+        skipped_folders: Mutex::new(Vec::new()),
         deletes: deletes.clone(),
         moves: moves.clone(),
         shared_icon: presentation.shared_icon.clone(),
@@ -427,6 +505,9 @@ pub fn mount(
             return Err(system("watching the folder")(e));
         }
     };
+    if root_has_unmarked_entries(path, source.as_ref()) {
+        stale.store(true, Ordering::SeqCst);
+    }
     let delete_worker = spawn_delete_worker(
         deletes.clone(),
         source.clone(),
@@ -453,6 +534,12 @@ pub fn mount(
         } else {
             format!("Mounted folder {}", path.display())
         },
+    );
+    tracing::info!(
+        target: "bd::cloudfiles",
+        needs_register,
+        duration_ms = mount_started.elapsed().as_millis() as u64,
+        "CloudFiles mount ready"
     );
     Ok(Mount {
         watcher: Some(watcher),
@@ -721,7 +808,9 @@ pub fn unregister(presentation: &Presentation) -> Result<(), Error> {
     let id = identity(presentation)?;
     if id.is_registered().map_err(system("reading the registration"))? {
         if let Ok(info) = id.info() {
-            clear_all_readonly_state(&info.path());
+            let root_path = info.path();
+            crate::takeover::redirect_explorer_away_from_paths(&[root_path.as_path()]);
+            clear_all_readonly_state(&root_path);
         }
         id.unregister().map_err(system("removing the registration"))?;
     }
@@ -797,25 +886,98 @@ fn placeholder_is_cloud_in_sync(attrs: u32, reparse_tag: u32) -> bool {
         && state & CF_PLACEHOLDER_STATE_IN_SYNC != 0
 }
 
+/// Checks via attributes and reparse tag (zero file handles) whether a directory
+/// is already populated (`Some(true)`), unpopulated (`Some(false)`), or needs an
+/// explicit `listed()` check (`None`).
+pub(crate) fn dir_is_populated_from_attr_tag(attrs: u32, reparse_tag: u32) -> Option<bool> {
+    if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0 {
+        return Some(false);
+    }
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Some(true);
+    }
+    use windows_sys::Win32::Storage::CloudFilters::{
+        CfGetPlaceholderStateFromAttributeTag, CF_PLACEHOLDER_STATE_INVALID, CF_PLACEHOLDER_STATE_PARTIAL,
+    };
+    // SAFETY: inspects only the caller-supplied attribute and reparse tag integers.
+    let state = unsafe { CfGetPlaceholderStateFromAttributeTag(attrs, reparse_tag) };
+    if state == CF_PLACEHOLDER_STATE_INVALID {
+        None
+    } else {
+        Some(state & CF_PLACEHOLDER_STATE_PARTIAL == 0)
+    }
+}
+
 /// Lists direct children of `dir` using `FindFirstFileW`/`FindNextFileW`, returning
 /// `(name, dwFileAttributes, dwReserved0)` with zero per-child metadata syscalls.
 fn find_dir_entries(dir: &Path) -> Option<Vec<(String, u32, u32)>> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW};
+    find_dir_entries_with_size(dir)
+        .ok()
+        .map(|entries| entries.into_iter().map(|(n, a, r, _)| (n, a, r)).collect())
+}
 
-    let mut pattern: Vec<u16> = dir.as_os_str().encode_wide().collect();
-    if !matches!(pattern.last().copied(), Some(b) if b == b'\\' as u16 || b == b'/' as u16) {
+/// Builds a NUL-terminated UTF-16 `\\?\` extended-length search pattern (`<dir>\*`)
+/// so `FindFirstFileW` handles paths exceeding `MAX_PATH` (260 UTF-16 code units)
+/// as well as trailing dots/spaces in SharePoint/OneDrive folder names.
+fn extended_find_pattern(dir: &Path) -> std::io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let abs = std::path::absolute(dir)?;
+    let raw: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let verbatim_disk = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let verbatim_dev = [b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
+    let unc = [b'\\' as u16, b'\\' as u16];
+
+    let mut pattern = Vec::with_capacity(raw.len() + 10);
+    if raw.starts_with(&verbatim_disk) || raw.starts_with(&verbatim_dev) {
+        pattern.extend_from_slice(&raw);
+    } else if raw.starts_with(&unc) {
+        pattern.extend_from_slice(&[
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            b'\\' as u16,
+        ]);
+        pattern.extend(
+            raw[2..]
+                .iter()
+                .map(|&c| if c == b'/' as u16 { b'\\' as u16 } else { c }),
+        );
+    } else {
+        pattern.extend_from_slice(&verbatim_disk);
+        pattern.extend(raw.iter().map(|&c| if c == b'/' as u16 { b'\\' as u16 } else { c }));
+    }
+    if !matches!(pattern.last().copied(), Some(b) if b == b'\\' as u16) {
         pattern.push(b'\\' as u16);
     }
     pattern.push(b'*' as u16);
     pattern.push(0);
+    Ok(pattern)
+}
+
+/// Lists direct children of `dir` using `FindFirstFileW`/`FindNextFileW`, returning
+/// `(name, dwFileAttributes, dwReserved0, file_size)` with zero per-child metadata syscalls.
+pub(crate) fn find_dir_entries_with_size(dir: &Path) -> std::io::Result<Vec<(String, u32, u32, u64)>> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW};
+
+    let pattern = extended_find_pattern(dir)?;
 
     let mut data = WIN32_FIND_DATAW::default();
     // SAFETY: `pattern` is NUL-terminated UTF-16 and `data` is a valid `WIN32_FIND_DATAW`.
     let handle = unsafe { FindFirstFileW(pattern.as_ptr(), &mut data) };
     if handle == INVALID_HANDLE_VALUE {
-        return None;
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
+            || err.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32)
+        {
+            return Ok(Vec::new());
+        }
+        return Err(err);
     }
     let mut entries = Vec::new();
     loop {
@@ -826,7 +988,8 @@ fn find_dir_entries(dir: &Path) -> Option<Vec<(String, u32, u32)>> {
             .unwrap_or(data.cFileName.len());
         let name = String::from_utf16_lossy(&data.cFileName[..len]);
         if name != "." && name != ".." {
-            entries.push((name, data.dwFileAttributes, data.dwReserved0));
+            let file_size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+            entries.push((name, data.dwFileAttributes, data.dwReserved0, file_size));
         }
         // SAFETY: `handle` is valid and `data` is writable.
         if unsafe { FindNextFileW(handle, &mut data) } == 0 {
@@ -837,7 +1000,7 @@ fn find_dir_entries(dir: &Path) -> Option<Vec<(String, u32, u32)>> {
     unsafe {
         FindClose(handle);
     }
-    Some(entries)
+    Ok(entries)
 }
 
 /// Reads a placeholder's metadata without hydrating it or acquiring an oplock.
@@ -967,6 +1130,78 @@ fn mark_file_state(path: &Path, blob: Vec<u8>, in_sync: bool) -> Result<(), Stri
     Err(said.join("; "))
 }
 
+/// Converts an existing plain NTFS directory into a BetterDrive Cloud Files placeholder.
+///
+/// Empty directories are marked with `CF_CONVERT_FLAG_ENABLE_ON_DEMAND_POPULATION` so
+/// Windows asks [`Filter::fetch_placeholders`] when opened; non-empty directories fall back
+/// to a populated placeholder so existing resident children remain accessible.
+/// Returns `Ok(true)` when on-demand population was enabled.
+fn adopt_existing_dir_placeholder(path: &Path, entry: &Entry) -> Result<bool, String> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::CloudFilters::{
+        CfConvertToPlaceholder, CF_CONVERT_FLAG_ENABLE_ON_DEMAND_POPULATION, CF_CONVERT_FLAG_MARK_IN_SYNC,
+    };
+
+    let is_empty = std::fs::read_dir(path)
+        .map(|mut rd| rd.next().is_none())
+        .unwrap_or(false);
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | WRITE_DAC)
+        .share_mode(0x7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let blob = mark(entry);
+    if is_empty {
+        // SAFETY: `handle` is an open directory handle with attribute/DAC write access
+        // and `blob` points to `blob.len()` valid bytes for the duration of the call.
+        let hr = unsafe {
+            CfConvertToPlaceholder(
+                handle.as_raw_handle() as HANDLE,
+                blob.as_ptr().cast(),
+                blob.len() as u32,
+                CF_CONVERT_FLAG_MARK_IN_SYNC | CF_CONVERT_FLAG_ENABLE_ON_DEMAND_POPULATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if hr >= 0 {
+            return Ok(true);
+        }
+    }
+    // SAFETY: `handle` is an open directory handle with attribute/DAC write access
+    // and `blob` points to `blob.len()` valid bytes for the duration of the call.
+    let hr = unsafe {
+        CfConvertToPlaceholder(
+            handle.as_raw_handle() as HANDLE,
+            blob.as_ptr().cast(),
+            blob.len() as u32,
+            CF_CONVERT_FLAG_MARK_IN_SYNC,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if hr >= 0 {
+        Ok(false)
+    } else {
+        Err(std::io::Error::from_raw_os_error(hr).to_string())
+    }
+}
+
+fn root_has_unmarked_entries(root: &Path, source: &dyn Source) -> bool {
+    if !listed(root) {
+        return false;
+    }
+    let Ok(entries) = find_dir_entries_with_size(root) else {
+        return false;
+    };
+    entries.into_iter().any(|(name, attrs, reparse_tag, _)| {
+        let is_symlink = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && (reparse_tag == IO_REPARSE_TAG_SYMLINK || reparse_tag == IO_REPARSE_TAG_MOUNT_POINT);
+        !is_symlink && attrs & FILE_ATTRIBUTE_REPARSE_POINT == 0 && !source.stays_local(&name)
+    })
+}
+
 fn mark_file(path: &Path, blob: Vec<u8>) -> Result<(), String> {
     mark_file_state(path, blob, true)
 }
@@ -1032,6 +1267,53 @@ pub fn is_placeholder_in_sync(path: &Path) -> bool {
     placeholder_info(path).is_some_and(|i| !i.blob().is_empty() && i.is_in_sync() && i.modified_data_size() == 0)
 }
 
+/// Hydrates a dehydrated Cloud Files file placeholder on demand so its full bytes
+/// are cached locally and Explorer updates its icon from cloud to local in-sync.
+///
+/// Safe to invoke from a short-lived helper process: skips files that are already
+/// hydrated locally (`Ok(false)`), runs `Placeholder::hydrate(..)`, and notifies the
+/// Windows Shell synchronously (`Ok(true)`).
+pub fn hydrate_placeholder(path: &Path) -> Result<bool, String> {
+    use windows_sys::Win32::UI::Shell::{
+        SHChangeNotify, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW,
+    };
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Ok(false);
+    };
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == 0 {
+        return Ok(false);
+    }
+    let placeholder = open_attr_placeholder(path, false)
+        .or_else(|_| std::fs::File::open(path).map(Placeholder::from))
+        .map_err(|e| e.to_string())?;
+    let mut placeholder = placeholder;
+    placeholder.hydrate(..).map_err(|e| e.to_string())?;
+    let wide = shell_path_wide(path);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path living through the synchronous call.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM as _,
+            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+            wide.as_ptr().cast(),
+            std::ptr::null(),
+        );
+    }
+    if let Some(parent) = path.parent() {
+        let parent_wide = shell_path_wide(parent);
+        // SAFETY: `parent_wide` is a NUL-terminated UTF-16 path living through the synchronous call.
+        unsafe {
+            SHChangeNotify(
+                SHCNE_UPDATEDIR as _,
+                SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                parent_wide.as_ptr().cast(),
+                std::ptr::null(),
+            );
+        }
+    }
+    Ok(true)
+}
+
 /// Frees the disk space of every file under `root` that is safely at the
 /// source: its content is removed here and downloaded again when opened.
 /// Files changed here and not sent, and files in use, are left alone.
@@ -1095,46 +1377,113 @@ pub fn free_space_with_progress(root: &Path, mut on_progress: impl FnMut(u64, u6
 /// without triggering Cloud Files hydration or populating unpopulated folders.
 /// Returns `(files_on_disk, bytes_on_disk)`.
 pub fn disk_usage(root: &Path) -> (u64, u64) {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileFullDirectoryInfo, GetFileInformationByHandleEx, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY,
+    };
+
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
+    let started = Instant::now();
+    if !listed(root) {
+        return (0, 0);
+    }
+
     let mut files = 0u64;
     let mut bytes = 0u64;
-    let mut folders = vec![root.to_owned()];
-    while let Some(dir) = folders.pop() {
+    // 64 KiB 8-byte-aligned buffer reused across every directory to avoid heap churn.
+    let mut buf = vec![0u64; 8192];
+    let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
+    let mut folders: Vec<(PathBuf, bool)> = vec![(root.to_owned(), false)];
+
+    while let Some((dir, check_listed)) = folders.pop() {
         // An unpopulated folder holds nothing on disk; never force-list it.
-        if !listed(&dir) {
+        if check_listed && !listed(&dir) {
             continue;
         }
-        let Ok(children) = std::fs::read_dir(&dir) else {
+        let Ok(dir_handle) = std::fs::OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&dir)
+        else {
             continue;
         };
-        for child in children.flatten() {
-            let Ok(ft) = child.file_type() else {
-                continue;
+        let handle = dir_handle.as_raw_handle() as HANDLE;
+
+        loop {
+            // SAFETY: `handle` is an open directory handle and `buf` is 8-byte aligned with size `buf_bytes`.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(handle, FileFullDirectoryInfo, buf.as_mut_ptr().cast(), buf_bytes)
             };
-            if ft.is_symlink() {
-                continue;
+            if ok == 0 {
+                break;
             }
-            let path = child.path();
-            if ft.is_dir() {
-                folders.push(path);
-            } else if ft.is_file() {
-                let Ok(meta) = child.metadata() else {
-                    continue;
-                };
-                let attrs = meta.file_attributes();
-                let on_disk = if attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE) == 0 {
-                    meta.len()
-                } else {
-                    placeholder_info(&path)
-                        .map(|info| info.on_disk_data_size().max(0) as u64)
-                        .unwrap_or(0)
-                };
-                if on_disk > 0 {
-                    files += 1;
-                    bytes = bytes.saturating_add(on_disk);
+            let base = buf.as_ptr().cast::<u8>();
+            let mut offset = 0usize;
+            loop {
+                if offset + std::mem::size_of::<FILE_FULL_DIR_INFO>() > buf_bytes as usize {
+                    break;
                 }
+                // SAFETY: `offset` points to an 8-byte-aligned `FILE_FULL_DIR_INFO` inside `buf`.
+                let info = unsafe { &*(base.add(offset).cast::<FILE_FULL_DIR_INFO>()) };
+                let name_len = (info.FileNameLength / 2) as usize;
+                // SAFETY: `FileName` holds `name_len` UTF-16 code units inside `buf`.
+                let name_u16 = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_len) };
+                let is_dot = name_u16 == [b'.' as u16] || name_u16 == [b'.' as u16, b'.' as u16];
+                if !is_dot {
+                    let attrs = info.FileAttributes;
+                    let reparse_tag = if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        info.EaSize
+                    } else {
+                        0
+                    };
+                    let is_known_symlink = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                        && (reparse_tag == IO_REPARSE_TAG_SYMLINK || reparse_tag == IO_REPARSE_TAG_MOUNT_POINT);
+                    if !is_known_symlink {
+                        let sub_path = dir.join(OsString::from_wide(name_u16));
+                        let symlink_fallback = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                            && reparse_tag == 0
+                            && std::fs::symlink_metadata(&sub_path).is_ok_and(|m| m.file_type().is_symlink());
+                        if !symlink_fallback {
+                            if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                                match dir_is_populated_from_attr_tag(attrs, reparse_tag) {
+                                    Some(true) => folders.push((sub_path, false)),
+                                    Some(false) => {}
+                                    None => folders.push((sub_path, true)),
+                                }
+                            } else {
+                                let on_disk =
+                                    if attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE) == 0 {
+                                        info.EndOfFile.max(0) as u64
+                                    } else if info.AllocationSize <= 0 {
+                                        0
+                                    } else {
+                                        placeholder_info(&sub_path)
+                                            .map(|pi| pi.on_disk_data_size().max(0) as u64)
+                                            .unwrap_or(0)
+                                    };
+                                if on_disk > 0 {
+                                    files += 1;
+                                    bytes = bytes.saturating_add(on_disk);
+                                }
+                            }
+                        }
+                    }
+                }
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                offset += info.NextEntryOffset as usize;
             }
         }
+    }
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if duration_ms >= 250 {
+        tracing::warn!(target: "bd::cloudfiles", files, bytes, duration_ms, "slow disk_usage walk");
+    } else {
+        tracing::debug!(target: "bd::cloudfiles", files, bytes, duration_ms, "disk_usage complete");
     }
     (files, bytes)
 }
@@ -1373,25 +1722,35 @@ fn deduplicate_refresh_folders(root: &Path, targets: &[(PathBuf, String)]) -> Ve
     deduped
 }
 
-fn reconcile(dir: &Path, folder_id: &str, filter: &Filter, done: &mut Refreshed) -> Result<(), Error> {
-    let subdirs = reconcile_dir(dir, folder_id, filter, done)?;
+fn reconcile(
+    dir: &Path,
+    check_listed: bool,
+    folder_id: &str,
+    filter: &Filter,
+    done: &mut Refreshed,
+) -> Result<(), Error> {
+    let subdirs = reconcile_dir(dir, check_listed, folder_id, filter, done)?;
     // Drop `wanted`, `by_id` and `present` before recursing so peak RAM stays O(single dir).
-    for (sub_path, sub_id) in subdirs {
-        reconcile(&sub_path, &sub_id, filter, done)?;
+    for (sub_path, sub_id, sub_check_listed) in subdirs {
+        reconcile(&sub_path, sub_check_listed, &sub_id, filter, done)?;
     }
     Ok(())
 }
 
 fn reconcile_dir(
     dir: &Path,
+    check_listed: bool,
     folder_id: &str,
     filter: &Filter,
     done: &mut Refreshed,
-) -> Result<Vec<(PathBuf, String)>, Error> {
-    if !listed(dir) {
+) -> Result<Vec<(PathBuf, String, bool)>, Error> {
+    if check_listed && !listed(dir) {
         return Ok(Vec::new());
     }
-    let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+    let dir_started = Instant::now();
+    let before = *done;
+    let skipped_before = done.skipped;
+    let mut subdirs: Vec<(PathBuf, String, bool)> = Vec::new();
     {
         let mut dir_changed = false;
         let mut updated_items: Vec<PathBuf> = Vec::new();
@@ -1400,9 +1759,23 @@ fn reconcile_dir(
         let by_id: HashMap<&str, &Entry> = wanted.iter().map(|e| (e.id.as_str(), e)).collect();
         let mut present = HashSet::new();
         let _dir_guard = WritableDirGuard::acquire(dir);
-        for item in std::fs::read_dir(dir).map_err(system("reading the folder"))? {
-            let item = item.map_err(system("reading the folder"))?;
-            let mut path = item.path();
+        let dir_entries = match find_dir_entries_with_size(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && dir != filter.root.as_path() => {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(system("reading the folder")(err)),
+        };
+        for (item_name, attrs, reparse_tag, file_size) in dir_entries {
+            let is_symlink = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                && (reparse_tag == IO_REPARSE_TAG_SYMLINK || reparse_tag == IO_REPARSE_TAG_MOUNT_POINT);
+            if is_symlink {
+                continue;
+            }
+            let mut path = dir.join(&item_name);
+            let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let is_hydrated = attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == 0;
+            let is_pinned = attrs & FILE_ATTRIBUTE_PINNED != 0;
             // Anything without a mark was put there by someone else: leave it.
             let Some(info) = placeholder_info(&path) else { continue };
             if info.blob().is_empty() {
@@ -1412,7 +1785,6 @@ fn reconcile_dir(
             let Some((id, version)) = read_mark(found) else {
                 continue;
             };
-            let item_name = item.file_name().to_string_lossy().into_owned();
             // Never touch a placeholder temporarily renamed to a backup name during an
             // atomic safe-save (`ReplaceFileW` / Office): keep `id` in `present` so we
             // neither rename the backup back over the replacement nor create a duplicate.
@@ -1423,7 +1795,7 @@ fn reconcile_dir(
             let Some(entry) = by_id.get(id).copied() else {
                 // Provisional offline folder (`local:<seq>`) that was replayed and remapped to
                 // a real OneDrive ID: update its placeholder mark in-place instead of removing it.
-                if id.starts_with("local:") && path.is_dir() {
+                if id.starts_with("local:") && is_dir {
                     if let Some(real) = wanted
                         .iter()
                         .find(|e| e.is_folder && !present.contains(&e.id) && same_name(&item_name, &e.name))
@@ -1438,7 +1810,11 @@ fn reconcile_dir(
                             present.insert(real.id.clone());
                             apply_item_permissions(&path, real, filter);
                             updated_items.push(path.clone());
-                            subdirs.push((path, real.id.clone()));
+                            match dir_is_populated_from_attr_tag(attrs, reparse_tag) {
+                                Some(true) => subdirs.push((path, real.id.clone(), false)),
+                                Some(false) => {}
+                                None => subdirs.push((path, real.id.clone(), true)),
+                            }
                             continue;
                         }
                     }
@@ -1455,7 +1831,7 @@ fn reconcile_dir(
                 continue;
             };
             present.insert(id.to_owned());
-            if item.file_name().to_string_lossy() != entry.name.as_str() && !filter.is_moving(id) {
+            if item_name != entry.name.as_str() && !filter.is_moving(id) {
                 let Some(target) = safe_entry_path(dir, entry) else {
                     filter.note(format!(
                         "skipped renaming {} to unsafe remote name {:?}",
@@ -1521,11 +1897,12 @@ fn reconcile_dir(
                     );
                     updated_items.push(path.clone());
                 }
-                subdirs.push((path, entry.id.clone()));
-            } else if version != entry.version
-                || (in_sync(&path)
-                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() != entry.size))
-            {
+                match dir_is_populated_from_attr_tag(attrs, reparse_tag) {
+                    Some(true) => subdirs.push((path, entry.id.clone(), false)),
+                    Some(false) => {}
+                    None => subdirs.push((path, entry.id.clone(), true)),
+                }
+            } else if version != entry.version || (info.is_in_sync() && !is_dir && file_size != entry.size) {
                 // Never dehydrate or take an exclusive placeholder lock on an Office
                 // document while Word/Excel/PowerPoint holds a `~$` companion lock file:
                 // doing so disrupts active AutoSave / Co-Authoring saves. The next sync
@@ -1535,16 +1912,14 @@ fn reconcile_dir(
                     continue;
                 }
                 let new_mark = mark(entry);
-                let is_pinned =
-                    std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
                 // Cohabitation with Office direct uploads (AutoSave / Co-Authoring):
                 // if Office uploaded the new version to OneDrive AND wrote the identical
                 // bytes locally, adopt the new mark in-sync without dehydrating or conflicting.
-                let office_cohabit_match = (entry.size == 0
-                    && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0))
-                    || (!in_sync(&path)
+                let office_cohabit_match = (entry.size == 0 && !is_dir && file_size == 0)
+                    || (!info.is_in_sync()
                         && !entry.version.is_empty()
-                        && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == entry.size)
+                        && !is_dir
+                        && file_size == entry.size
                         && bd_hash::hash_file(&path).ok().is_some_and(|h| h == entry.version));
                 let changed: Result<(), String> = if office_cohabit_match {
                     let _ro = WritableFileGuard::acquire(&path);
@@ -1579,7 +1954,11 @@ fn reconcile_dir(
                 };
                 match changed {
                     Ok(()) => {
-                        filter.record_swap_base(&path, &entry.id, &entry.version);
+                        if office_cohabit_match || is_pinned {
+                            filter.record_swap_base(&path, &entry.id, &entry.version);
+                        } else {
+                            filter.clear_swap_base(&path_key(&path));
+                        }
                         let ro_badge = entry.read_only || entry.locked;
                         set_file_readonly_keep_sync(&path, ro_badge);
                         if flags_changed {
@@ -1620,19 +1999,17 @@ fn reconcile_dir(
                     &filter.readonly_icon,
                     &filter.readonly_label,
                 );
-                if in_sync(&path) {
+                if is_hydrated && info.is_in_sync() {
                     filter.record_swap_base(&path, &entry.id, &entry.version);
                 }
                 updated_items.push(path);
             } else if info.is_in_sync() {
-                filter.record_swap_base(&path, &entry.id, &entry.version);
-            } else if info.modified_data_size() == 0
-                && std::fs::symlink_metadata(&path)
-                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0)
-            {
+                if is_hydrated {
+                    filter.record_swap_base(&path, &entry.id, &entry.version);
+                }
+            } else if !is_hydrated && info.modified_data_size() == 0 {
                 // Heal cloud-only placeholders whose in-sync bit was cleared by attribute/badge writes.
                 if with_mark(&path, |p| p.mark_in_sync(true, None).map(|_| ())).is_ok() {
-                    filter.record_swap_base(&path, &entry.id, &entry.version);
                     updated_items.push(path);
                 }
             }
@@ -1654,15 +2031,14 @@ fn reconcile_dir(
             // Adopt an existing unmarked local directory that matches a remote folder
             // instead of failing placeholder creation with ERROR_ALREADY_EXISTS.
             if entry.is_folder && std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_dir()) {
-                let converted = Placeholder::options().write_access().open(&local).and_then(|mut p| {
-                    p.convert_to_placeholder(ConvertOptions::default().blob(mark(entry)).mark_in_sync(), None)
-                        .map(|_| ())
-                });
-                match converted {
-                    Ok(()) => {
+                match adopt_existing_dir_placeholder(&local, entry) {
+                    Ok(on_demand) => {
                         apply_item_permissions(&local, entry, filter);
                         updated_items.push(local.clone());
-                        subdirs.push((local, entry.id.clone()));
+                        done.updated += 1;
+                        if !on_demand {
+                            subdirs.push((local, entry.id.clone(), false));
+                        }
                         continue;
                     }
                     Err(e) => {
@@ -1703,11 +2079,7 @@ fn reconcile_dir(
             }
             match placeholder(entry).create(dir) {
                 Ok(_) => {
-                    if entry.is_folder {
-                        filter.clear_swap_base(&path_key(&local));
-                    } else {
-                        filter.record_swap_base(&local, &entry.id, &entry.version);
-                    }
+                    filter.clear_swap_base(&path_key(&local));
                     apply_item_permissions(&local, entry, filter);
                     done.created += 1;
                     dir_changed = true;
@@ -1725,6 +2097,27 @@ fn reconcile_dir(
                 tell_shell_item(item_path);
             }
         }
+    }
+    if done.skipped > skipped_before {
+        let rel = dir.strip_prefix(&filter.root).unwrap_or(Path::new("")).to_path_buf();
+        let mut skipped = filter.skipped_folders.lock().unwrap_or_else(|p| p.into_inner());
+        if skipped.len() < 256 && !skipped.iter().any(|(_, existing)| existing == folder_id) {
+            skipped.push((rel, folder_id.to_owned()));
+        }
+    }
+    let dir_ms = dir_started.elapsed().as_millis() as u64;
+    if dir_ms >= 50 {
+        tracing::warn!(
+            target: "bd::cloudfiles",
+            folder_id,
+            subdirs = subdirs.len(),
+            created = done.created.saturating_sub(before.created),
+            updated = done.updated.saturating_sub(before.updated),
+            removed = done.removed.saturating_sub(before.removed),
+            skipped = done.skipped.saturating_sub(before.skipped),
+            duration_ms = dir_ms,
+            "slow reconcile_dir"
+        );
     }
     Ok(subdirs)
 }
@@ -2257,6 +2650,12 @@ fn spawn_root_watcher(
                     if wait != WAIT_OBJECT_0 + 1 {
                         cancel_guard.cancel_and_drain();
                         scan_dirty.store(true, Ordering::SeqCst);
+                        tracing::warn!(
+                            target: "bd::cloudfiles",
+                            wait,
+                            backoff_ms,
+                            "RootWatcher wait failed; scheduling rescan"
+                        );
                         bd_activity::log_warn(
                             "folder",
                             &label_for_thread,
@@ -2286,8 +2685,19 @@ fn spawn_root_watcher(
                             wake();
                         }
                         if err == ERROR_NOTIFY_ENUM_DIR {
+                            tracing::warn!(
+                                target: "bd::cloudfiles",
+                                reason = "ERROR_NOTIFY_ENUM_DIR",
+                                "RootWatcher buffer overflow; falling back to dirty scan"
+                            );
                             continue;
                         }
+                        tracing::warn!(
+                            target: "bd::cloudfiles",
+                            win32 = err,
+                            backoff_ms,
+                            "RootWatcher GetOverlappedResult failed; scheduling rescan"
+                        );
                         bd_activity::log_warn(
                             "folder",
                             &label_for_thread,
@@ -2306,6 +2716,12 @@ fn spawn_root_watcher(
                     backoff_ms = WATCHER_BACKOFF_INITIAL_MS;
                     if bytes == 0 || bytes as usize > std::mem::size_of_val(&*buffer) {
                         // Kernel buffer overflow: let `enqueue_dirty_under` walk only `listed` dirs.
+                        tracing::warn!(
+                            target: "bd::cloudfiles",
+                            bytes,
+                            reason = "buffer_overflow",
+                            "RootWatcher notification overflow; falling back to dirty scan"
+                        );
                         scan_dirty.store(true, Ordering::SeqCst);
                         if let Some(wake) = &on_local_change {
                             wake();
@@ -2316,6 +2732,12 @@ fn spawn_root_watcher(
                     // `ReadDirectoryChangesW` initialized the first `bytes` bytes of `buffer`.
                     let slice = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), bytes as usize) };
                     let Some(paths) = parse_notify_changes(&root, slice) else {
+                        tracing::warn!(
+                            target: "bd::cloudfiles",
+                            bytes,
+                            reason = "parse_notify_changes_failed",
+                            "RootWatcher parse failed; falling back to dirty scan"
+                        );
                         scan_dirty.store(true, Ordering::SeqCst);
                         if let Some(wake) = &on_local_change {
                             wake();
@@ -2328,6 +2750,13 @@ fn spawn_root_watcher(
                     {
                         let mut set = touched.lock().unwrap_or_else(|p| p.into_inner());
                         if set.len().saturating_add(paths.len()) > MAX_TOUCHED_PATHS {
+                            tracing::warn!(
+                                target: "bd::cloudfiles",
+                                pending = set.len(),
+                                incoming = paths.len(),
+                                max = MAX_TOUCHED_PATHS,
+                                "RootWatcher touched set saturated; falling back to dirty scan"
+                            );
                             set.clear();
                             set.shrink_to(128);
                             scan_dirty.store(true, Ordering::SeqCst);
@@ -2357,22 +2786,12 @@ struct SwapBackup {
     base_version: String,
 }
 
-/// Base item identity and version remembered for a local file placeholder (across
-/// normal lifecycle, renames, atomic safe-saves, and `CREATE_ALWAYS` overwrites)
-/// so `Filter::send_one` checks `Source::replace` against the last-known synced
-/// version instead of the live catalog version.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SwapBase {
-    id: String,
-    base_version: String,
-}
-
 /// Captures previous `swap_backups` and `swap_bases` state so a failed `ticket.pass()`
 /// in `Filter::rename` can restore both maps cleanly.
 #[derive(Default)]
 struct SwapUndo {
     backup: Option<Option<SwapBackup>>,
-    bases: Vec<(String, Option<SwapBase>)>,
+    bases: Vec<(String, Option<(SwapBase, bool)>)>,
 }
 
 enum UploadJob {
@@ -2416,8 +2835,8 @@ struct WorkerContext {
     touched: Arc<Mutex<HashSet<PathBuf>>>,
     /// Per-path backoff for transient pin/dehydrate/hydrate failures.
     pin_retries: Arc<Mutex<HashMap<String, PinRetry>>>,
-    /// Shared last-known synced file placeholder `(id, base_version)` map.
-    swap_bases: Arc<Mutex<HashMap<String, SwapBase>>>,
+    /// Shared bounded last-known synced file placeholder `(id, base_version)` cache.
+    swap_bases: Arc<Mutex<SwapBaseStore>>,
     on_local_change: Option<Wakeup>,
     /// Completed upload counts accumulated by upload workers between calls.
     completed: Arc<Mutex<Sent>>,
@@ -3106,14 +3525,15 @@ struct Filter {
     /// Lock ordering: always acquire `swap_backups` before `swap_bases`.
     swap_backups: Mutex<HashMap<String, SwapBackup>>,
     /// Last-known synced file placeholder `(id, base_version)` keyed by normalized
-    /// path (`path_key`), updated whenever a file placeholder is created, reconciled
-    /// in-sync, renamed, uploaded, or starts an atomic safe-save swap.
-    swap_bases: Arc<Mutex<HashMap<String, SwapBase>>>,
+    /// path (`path_key`), populated only for hydrated/uploaded/swapped files.
+    swap_bases: Arc<Mutex<SwapBaseStore>>,
     /// Set on startup and on watcher overflow so unsent local edits are rescanned safely.
     scan_dirty: Arc<AtomicBool>,
     last_refusal: Mutex<Option<(String, Instant)>>,
     /// Local directories whose creation was permanently refused (avoids 2s spin loops on children).
     refused_dirs: Mutex<HashSet<PathBuf>>,
+    /// Folders that reported skipped items during the latest reconcile pass.
+    skipped_folders: Mutex<Vec<(PathBuf, String)>>,
     /// Coalesced delete queue that collapses bottom-up child deletes into their parent folder.
     deletes: Arc<DeleteQueue>,
     /// Ordered background queue for remote renames and moves.
@@ -3179,10 +3599,13 @@ impl Filter {
     /// Walks already-listed directories under `root` to pick up unsent local
     /// creations or edits left behind across a restart or watcher overflow.
     fn enqueue_dirty_under(&self, root: &Path) {
-        let mut stack = vec![root.to_owned()];
+        if !listed(root) {
+            return;
+        }
+        let mut stack: Vec<(PathBuf, bool)> = vec![(root.to_owned(), false)];
         let mut found = Vec::new();
-        while let Some(dir) = stack.pop() {
-            if !listed(&dir) {
+        while let Some((dir, check_listed)) = stack.pop() {
+            if check_listed && !listed(&dir) {
                 continue;
             }
             let Some(children) = find_dir_entries(&dir) else {
@@ -3200,13 +3623,23 @@ impl Filter {
                     continue;
                 }
                 let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
-                // Fast-path untouched cloud-only files and unpopulated directories without
-                // opening a placeholder handle, while still surfacing cloud-only files whose
-                // `IN_SYNC` bit was cleared (`🔄` stuck sync icon) so `send_one` heals them.
+                // Fast-path untouched cloud-only files, unpopulated directories, and synced
+                // cloud directory placeholders without opening any Win32 metadata handle.
                 if is_dir {
                     if attrs & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
                         && attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
                     {
+                        continue;
+                    }
+                    if attrs & (FILE_ATTRIBUTE_PINNED | FILE_ATTRIBUTE_UNPINNED) == 0
+                        && placeholder_is_cloud_in_sync(attrs, reparse_tag)
+                    {
+                        let path = dir.join(&name);
+                        match dir_is_populated_from_attr_tag(attrs, reparse_tag) {
+                            Some(true) => stack.push((path, false)),
+                            Some(false) => {}
+                            None => stack.push((path, true)),
+                        }
                         continue;
                     }
                 } else if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0
@@ -3222,8 +3655,12 @@ impl Filter {
                     if !has_mark || attrs & FILE_ATTRIBUTE_UNPINNED != 0 {
                         found.push(path.clone());
                     }
-                    if has_mark && listed(&path) {
-                        stack.push(path);
+                    if has_mark {
+                        match dir_is_populated_from_attr_tag(attrs, reparse_tag) {
+                            Some(true) => stack.push((path, false)),
+                            Some(false) => {}
+                            None => stack.push((path, true)),
+                        }
                     }
                 } else if !has_mark
                     || info.as_ref().is_some_and(|i| !i.is_in_sync())
@@ -3404,22 +3841,20 @@ impl Filter {
                 .flatten()
                 .filter(|e| e.is_folder);
             if let Some(entry) = existing {
-                let converted = Placeholder::options()
-                    .write_access()
-                    .open(path)
-                    .and_then(|mut placeholder| {
-                        placeholder
-                            .convert_to_placeholder(ConvertOptions::default().blob(mark(&entry)).mark_in_sync(), None)
-                            .map(|_| ())
-                    });
-                match converted {
-                    Ok(()) => tell_shell_item(path.to_owned()),
-                    Err(e) => self.note(format!("marking folder {}: {e}", path.display())),
-                }
-                // Reconcile this folder so any cloud-only siblings appear alongside local files.
-                self.ctx.stale.store(true, Ordering::SeqCst);
-                if let Ok(children) = std::fs::read_dir(path) {
-                    queue.extend(children.flatten().map(|child| child.path()));
+                match adopt_existing_dir_placeholder(path, &entry) {
+                    Ok(on_demand) => {
+                        tell_shell_item(path.to_owned());
+                        if !on_demand {
+                            self.ctx.stale.store(true, Ordering::SeqCst);
+                            if let Ok(children) = std::fs::read_dir(path) {
+                                queue.extend(children.flatten().map(|child| child.path()));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.note(format!("marking folder {}: {e}", path.display()));
+                        self.ctx.stale.store(true, Ordering::SeqCst);
+                    }
                 }
                 return Outcome::Nothing;
             }
@@ -3500,7 +3935,9 @@ impl Filter {
                 };
                 if info.is_in_sync() {
                     let key = path_key(path);
-                    self.record_swap_base(path, id, version);
+                    if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == 0 {
+                        self.record_swap_base(path, id, version);
+                    }
                     if attrs & (FILE_ATTRIBUTE_UNPINNED | FILE_ATTRIBUTE_PINNED) == 0 {
                         self.clear_pin_retry(&key);
                         return Outcome::Nothing;
@@ -3517,7 +3954,9 @@ impl Filter {
                     if let Err(e) = with_mark(path, |p| p.mark_in_sync(true, None).map(|_| ())) {
                         return self.record_pin_failure(key, path, "marking in sync", &e);
                     }
-                    self.record_swap_base(path, id, version);
+                    if attrs & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS == 0 {
+                        self.record_swap_base(path, id, version);
+                    }
                     tell_shell_item(path.to_owned());
                     return self.apply_pin_intent(path, &meta, info);
                 }
@@ -3565,6 +4004,12 @@ impl Filter {
                     match dehydrate_file(path, info.blob()) {
                         Ok(()) => {
                             self.clear_pin_retry(&key);
+                            let _ = self
+                                .ctx
+                                .swap_bases
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .clear_if_unprotected(&key);
                             bd_activity::log_info(
                                 "folder",
                                 &self.folder_label(),
@@ -3741,19 +4186,26 @@ impl Filter {
             },
         );
         let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
-        let preserve_existing = bases
-            .get(&orig_key)
-            .is_some_and(|existing| existing.id == id && !existing.base_version.is_empty());
+        let prev_entry = bases.get_entry(&orig_key);
+        let preserve_existing = prev_entry
+            .as_ref()
+            .is_some_and(|(existing, _)| existing.id == id && !existing.base_version.is_empty());
         let mut undo_bases = Vec::new();
-        if !preserve_existing && !base_version.is_empty() {
-            let prev_base = bases.insert(
+        if preserve_existing {
+            if prev_entry.as_ref().is_some_and(|(_, prot)| !prot) {
+                undo_bases.push((orig_key.clone(), prev_entry));
+                bases.set_protected(&orig_key, true);
+            }
+        } else if !base_version.is_empty() {
+            bases.insert_protected(
                 orig_key.clone(),
                 SwapBase {
                     id: id.to_owned(),
                     base_version,
                 },
+                true,
             );
-            undo_bases.push((orig_key, prev_base));
+            undo_bases.push((orig_key, prev_entry));
         }
         SwapUndo {
             backup: Some(None),
@@ -3762,14 +4214,26 @@ impl Filter {
     }
 
     fn take_swap_backup(&self, id: &str) -> Option<SwapBackup> {
-        self.swap_backups.lock().unwrap_or_else(|p| p.into_inner()).remove(id)
+        let removed = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+        if let Some(ref orig) = removed {
+            self.swap_bases
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set_protected(&orig.original_path_key, false);
+        }
+        removed
     }
 
     fn restore_swap_backup(&self, id: String, backup: SwapBackup) {
+        let orig_key = backup.original_path_key.clone();
         self.swap_backups
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(id, backup);
+        self.swap_bases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set_protected(&orig_key, true);
     }
 
     /// Completes a swap rollback (restoring a backup placeholder to its original path),
@@ -3783,21 +4247,26 @@ impl Filter {
             backup.base_version.as_str()
         };
         let mut undo_bases = Vec::new();
-        if !version.is_empty() {
-            let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
-            let already_tracked = bases
-                .get(&orig_key)
-                .is_some_and(|existing| existing.id == id && !existing.base_version.is_empty());
-            if !already_tracked {
-                let prev = bases.insert(
-                    orig_key.clone(),
-                    SwapBase {
-                        id: id.to_owned(),
-                        base_version: version.to_owned(),
-                    },
-                );
-                undo_bases.push((orig_key, prev));
+        let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+        let prev_entry = bases.get_entry(&orig_key);
+        let already_tracked = prev_entry
+            .as_ref()
+            .is_some_and(|(existing, _)| existing.id == id && !existing.base_version.is_empty());
+        if already_tracked {
+            if prev_entry.as_ref().is_some_and(|(_, prot)| *prot) {
+                undo_bases.push((orig_key.clone(), prev_entry));
+                bases.set_protected(&orig_key, false);
             }
+        } else if !version.is_empty() {
+            bases.insert_protected(
+                orig_key.clone(),
+                SwapBase {
+                    id: id.to_owned(),
+                    base_version: version.to_owned(),
+                },
+                false,
+            );
+            undo_bases.push((orig_key, prev_entry));
         }
         SwapUndo {
             backup: Some(Some(backup)),
@@ -3822,11 +4291,12 @@ impl Filter {
         let mut fallback_version = String::new();
         if let Some(orig) = prev_swap.as_ref() {
             if orig.original_path_key != target_key && bases.get(&orig.original_path_key).is_some_and(|b| b.id == id) {
+                let prev_entry = bases.get_entry(&orig.original_path_key);
                 if let Some(removed) = bases.remove(&orig.original_path_key) {
                     if fallback_version.is_empty() {
-                        fallback_version = removed.base_version.clone();
+                        fallback_version = removed.base_version;
                     }
-                    undo_bases.push((orig.original_path_key.clone(), Some(removed)));
+                    undo_bases.push((orig.original_path_key.clone(), prev_entry));
                 }
             }
             if fallback_version.is_empty() {
@@ -3834,11 +4304,12 @@ impl Filter {
             }
         }
         if source_key != target_key && bases.get(&source_key).is_some_and(|b| b.id == id) {
+            let prev_entry = bases.get_entry(&source_key);
             if let Some(removed) = bases.remove(&source_key) {
                 if fallback_version.is_empty() {
-                    fallback_version = removed.base_version.clone();
+                    fallback_version = removed.base_version;
                 }
-                undo_bases.push((source_key, Some(removed)));
+                undo_bases.push((source_key, prev_entry));
             }
         }
         let version = if !base_version.is_empty() {
@@ -3847,12 +4318,14 @@ impl Filter {
             fallback_version
         };
         if !version.is_empty() {
-            let prev_target = bases.insert(
+            let prev_target = bases.get_entry(&target_key);
+            bases.insert_protected(
                 target_key.clone(),
                 SwapBase {
                     id: id.to_owned(),
                     base_version: version,
                 },
+                false,
             );
             undo_bases.push((target_key, prev_target));
         }
@@ -3872,22 +4345,20 @@ impl Filter {
         let source_prefix = format!("{}\\", source_key.trim_end_matches(['\\', '/']));
         let target_prefix = format!("{}\\", target_key.trim_end_matches(['\\', '/']));
         let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
-        let moving: Vec<String> = bases
-            .keys()
-            .filter(|k| k.starts_with(&source_prefix))
-            .cloned()
-            .collect();
+        let moving = bases.keys_with_prefix(&source_prefix);
         let mut undo_bases = Vec::with_capacity(moving.len() * 2);
         let mut relocated = Vec::with_capacity(moving.len());
         for old_key in moving {
-            if let Some(base) = bases.remove(&old_key) {
+            if let Some((base, prot)) = bases.get_entry(&old_key) {
+                bases.remove(&old_key);
                 let new_key = format!("{target_prefix}{}", &old_key[source_prefix.len()..]);
-                undo_bases.push((old_key, Some(base.clone())));
-                relocated.push((new_key, base));
+                undo_bases.push((old_key, Some((base.clone(), prot))));
+                relocated.push((new_key, base, prot));
             }
         }
-        for (new_key, base) in relocated {
-            let prev = bases.insert(new_key.clone(), base);
+        for (new_key, base, prot) in relocated {
+            let prev = bases.get_entry(&new_key);
+            bases.insert_protected(new_key.clone(), base, prot);
             undo_bases.push((new_key, prev));
         }
         SwapUndo {
@@ -3902,9 +4373,9 @@ impl Filter {
         let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
         let mut undo_bases = Vec::new();
         if bases.get(&key).is_some_and(|b| b.id == id) {
-            if let Some(removed) = bases.remove(&key) {
-                undo_bases.push((key, Some(removed)));
-            }
+            let prev = bases.get_entry(&key);
+            bases.remove(&key);
+            undo_bases.push((key, prev));
         }
         SwapUndo {
             backup: None,
@@ -3917,11 +4388,12 @@ impl Filter {
         let dir_key = path_key(dir);
         let prefix = format!("{}\\", dir_key.trim_end_matches(['\\', '/']));
         let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
-        let removing: Vec<String> = bases.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
+        let removing = bases.keys_with_prefix(&prefix);
         let mut undo_bases = Vec::with_capacity(removing.len());
         for key in removing {
-            if let Some(removed) = bases.remove(&key) {
-                undo_bases.push((key, Some(removed)));
+            let prev = bases.get_entry(&key);
+            if bases.remove(&key).is_some() {
+                undo_bases.push((key, prev));
             }
         }
         SwapUndo {
@@ -3931,28 +4403,31 @@ impl Filter {
     }
 
     fn restore_swap_undo(&self, id: &str, undo: SwapUndo) {
-        if let Some(prev_backup) = undo.backup {
-            let mut swaps = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner());
-            match prev_backup {
-                Some(orig) => {
-                    swaps.insert(id.to_owned(), orig);
-                }
-                None => {
-                    swaps.remove(id);
-                }
-            }
-        }
         if !undo.bases.is_empty() {
             let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
-            for (key, prev_base) in undo.bases.into_iter().rev() {
-                match prev_base {
-                    Some(base) => {
-                        bases.insert(key, base);
+            for (key, prev_entry) in undo.bases.into_iter().rev() {
+                bases.restore_entry(key, prev_entry);
+            }
+        }
+        if let Some(prev_backup) = undo.backup {
+            let mut protected_key = None;
+            {
+                let mut swaps = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner());
+                match prev_backup {
+                    Some(orig) => {
+                        protected_key = Some(orig.original_path_key.clone());
+                        swaps.insert(id.to_owned(), orig);
                     }
                     None => {
-                        bases.remove(&key);
+                        swaps.remove(id);
                     }
                 }
+            }
+            if let Some(key) = protected_key {
+                self.swap_bases
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .set_protected(&key, true);
             }
         }
     }
@@ -3971,12 +4446,28 @@ impl Filter {
     }
 
     /// Prunes orphaned `swap_bases` entries whose paths no longer exist on disk
-    /// and are not backed by an in-progress `swap_backups` entry.
+    /// and are not backed by an in-progress `swap_backups` entry. Stats run outside locks.
     fn prune_missing_swap_bases(&self) {
+        let candidates: Vec<String> = {
+            let swaps = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner());
+            let active_keys: HashSet<&str> = swaps.values().map(|b| b.original_path_key.as_str()).collect();
+            let bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
+            bases.candidate_prune_keys(&active_keys)
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let missing: Vec<String> = candidates
+            .into_iter()
+            .filter(|key| std::fs::symlink_metadata(Path::new(key)).is_err())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
         let swaps = self.swap_backups.lock().unwrap_or_else(|p| p.into_inner());
         let active_keys: HashSet<&str> = swaps.values().map(|b| b.original_path_key.as_str()).collect();
         let mut bases = self.swap_bases.lock().unwrap_or_else(|p| p.into_inner());
-        bases.retain(|key, _| active_keys.contains(key.as_str()) || std::fs::symlink_metadata(Path::new(key)).is_ok());
+        bases.remove_keys_if_not_active(&missing, &active_keys);
     }
 
     /// Windows did what was allowed: repeat it in the source.
@@ -4085,16 +4576,23 @@ impl SyncFilter for Filter {
         ticket: ticket::FetchPlaceholders,
         _info: info::FetchPlaceholders,
     ) -> CResult<()> {
+        let started = Instant::now();
         // Never let our own process (in particular `cloud-filter`'s internal overflow `Scan`)
         // populate unpopulated Cloud Files directory placeholders via `fs::read_dir`.
         if Self::ours(&request) {
             return Err(CloudErrorKind::NotSupported);
         }
         let id = self.id_of(&request)?;
-        let entries = self
-            .source
-            .children(&id)
-            .map_err(|_| CloudErrorKind::NetworkUnavailable)?;
+        let entries = self.source.children(&id).map_err(|err| {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                op = "fetch_placeholders",
+                folder_id = %id,
+                err = %err,
+                "CFAPI fetch_placeholders source lookup failed"
+            );
+            CloudErrorKind::NetworkUnavailable
+        })?;
         let mut safe_entries = Vec::with_capacity(entries.len());
         for entry in entries {
             if bd_model::names::is_safe_filename(&entry.name) {
@@ -4113,15 +4611,42 @@ impl SyncFilter for Filter {
                 .iter()
                 .any(|p| p.result().is_err_and(|e| !ALREADY_THERE.contains(&(e.code().0 as u32))));
             if real_failure {
+                tracing::warn!(
+                    target: "bd::cloudfiles",
+                    op = "fetch_placeholders",
+                    folder_id = %id,
+                    items = safe_entries.len(),
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "CFAPI fetch_placeholders pass_with_placeholders failed"
+                );
                 return Err(CloudErrorKind::Unsuccessful);
             }
         }
         let dir_path = request.path();
-        for (entry, created) in safe_entries.iter().zip(placeholders.iter()) {
-            if let Some(child_path) = safe_entry_path(&dir_path, entry) {
-                if !entry.is_folder && created.result().is_ok() {
-                    self.record_swap_base(&child_path, &entry.id, &entry.version);
+        for (entry, p) in safe_entries.iter().zip(placeholders.iter()) {
+            if p.result().is_err_and(|e| ALREADY_THERE.contains(&(e.code().0 as u32))) {
+                if let Some(child_path) = safe_entry_path(&dir_path, entry) {
+                    if placeholder_info(&child_path).is_none() {
+                        if entry.is_folder && std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.is_dir()) {
+                            match adopt_existing_dir_placeholder(&child_path, entry) {
+                                Ok(on_demand) => {
+                                    apply_item_permissions(&child_path, entry, self);
+                                    if !on_demand {
+                                        self.ctx.stale.store(true, Ordering::SeqCst);
+                                    }
+                                    tell_shell_item(child_path);
+                                }
+                                Err(e) => self.note(format!("marking folder {}: {e}", child_path.display())),
+                            }
+                        } else if !entry.is_folder && std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.is_file())
+                        {
+                            self.ctx.stale.store(true, Ordering::SeqCst);
+                        }
+                    }
                 }
+                continue;
+            }
+            if let Some(child_path) = safe_entry_path(&dir_path, entry) {
                 apply_item_permissions(&child_path, entry, self);
             }
         }
@@ -4138,11 +4663,32 @@ impl SyncFilter for Filter {
                 safe_entries.len()
             ),
         );
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if duration_ms >= 200 {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                op = "fetch_placeholders",
+                folder_id = %id,
+                items = safe_entries.len(),
+                duration_ms,
+                "slow CFAPI fetch_placeholders"
+            );
+        } else {
+            tracing::debug!(
+                target: "bd::cloudfiles",
+                op = "fetch_placeholders",
+                folder_id = %id,
+                items = safe_entries.len(),
+                duration_ms,
+                "CFAPI fetch_placeholders complete"
+            );
+        }
         tell_shell(dir_path);
         Ok(())
     }
 
     fn fetch_data(&self, request: Request, ticket: ticket::FetchData, info: info::FetchData) -> CResult<()> {
+        let started = Instant::now();
         let id = self.id_of(&request)?;
         let range = info.required_file_range();
         let total = range.end.saturating_sub(range.start);
@@ -4171,11 +4717,50 @@ impl SyncFilter for Filter {
                 let _ = ticket.report_progress(total, (offset + expected).saturating_sub(range.start));
                 Ok(())
             });
-        if stream_res.is_err() {
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if let Err(err) = stream_res {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                op = "fetch_data",
+                id = %id,
+                offset = range.start,
+                bytes = total,
+                duration_ms,
+                err = %err,
+                "CFAPI fetch_data failed"
+            );
             return Err(cloud_err.unwrap_or(CloudErrorKind::NetworkUnavailable));
         }
+        if range.start == 0 || duration_ms >= 200 {
+            tracing::info!(
+                target: "bd::cloudfiles",
+                op = "fetch_data",
+                id = %id,
+                offset = range.start,
+                bytes = total,
+                duration_ms,
+                "CFAPI fetch_data complete"
+            );
+        } else {
+            tracing::debug!(
+                target: "bd::cloudfiles",
+                op = "fetch_data",
+                id = %id,
+                offset = range.start,
+                bytes = total,
+                duration_ms,
+                "CFAPI fetch_data complete"
+            );
+        }
+        let path = request.path();
+        let blob = request.file_blob();
+        if !blob.is_empty() {
+            if let Some((file_id, version)) = read_mark(blob) {
+                self.record_swap_base(&path, file_id, version);
+            }
+        }
         // Let Explorer refresh the Status icon once hydration finishes.
-        tell_shell_item(request.path());
+        tell_shell_item(path);
         Ok(())
     }
 
@@ -4196,6 +4781,12 @@ impl SyncFilter for Filter {
 
     fn dehydrated(&self, request: Request, _info: info::Dehydrated) {
         let path = request.path();
+        let _ = self
+            .ctx
+            .swap_bases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_if_unprotected(&path_key(&path));
         bd_activity::log_info(
             "folder",
             &self.folder_label(),
@@ -4230,6 +4821,13 @@ impl SyncFilter for Filter {
             }
         }
         if ticket.pass().is_err() {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                op = "delete",
+                id = %id,
+                undelete = info.is_undelete(),
+                "CFAPI delete ticket.pass() failed"
+            );
             if recorded {
                 self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             }
@@ -4238,6 +4836,14 @@ impl SyncFilter for Filter {
             }
             return Err(CloudErrorKind::Unsuccessful);
         }
+        tracing::debug!(
+            target: "bd::cloudfiles",
+            op = "delete",
+            id = %id,
+            undelete = info.is_undelete(),
+            recorded,
+            "CFAPI delete passed"
+        );
         Ok(())
     }
 
@@ -4315,6 +4921,13 @@ impl SyncFilter for Filter {
             }
         }
         if ticket.pass().is_err() {
+            tracing::warn!(
+                target: "bd::cloudfiles",
+                op = "rename",
+                id = %id,
+                in_scope = info.target_in_scope(),
+                "CFAPI rename ticket.pass() failed"
+            );
             if recorded {
                 self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             }
@@ -4323,6 +4936,15 @@ impl SyncFilter for Filter {
             }
             return Err(CloudErrorKind::Unsuccessful);
         }
+        tracing::debug!(
+            target: "bd::cloudfiles",
+            op = "rename",
+            id = %id,
+            in_scope = info.target_in_scope(),
+            is_dir = info.is_directory(),
+            recorded,
+            "CFAPI rename passed"
+        );
         Ok(())
     }
 
@@ -4598,7 +5220,7 @@ mod tests {
     }
 
     fn test_filter(root: PathBuf, source: Arc<dyn Source>) -> Filter {
-        let swap_bases = Arc::new(Mutex::new(HashMap::new()));
+        let swap_bases = Arc::new(Mutex::new(SwapBaseStore::default()));
         let ctx = Arc::new(WorkerContext {
             source: source.clone(),
             root: root.clone(),
@@ -4646,6 +5268,7 @@ mod tests {
             scan_dirty: Arc::new(AtomicBool::new(false)),
             last_refusal: Mutex::new(None),
             refused_dirs: Mutex::new(HashSet::new()),
+            skipped_folders: Mutex::new(Vec::new()),
             deletes: Arc::new(DeleteQueue::new()),
             moves: Arc::new(MoveQueue::new()),
             shared_icon: String::new(),
@@ -5112,5 +5735,38 @@ mod tests {
         let deduped = deduplicate_refresh_folders(root, &targets);
         let ids: Vec<&str> = deduped.iter().map(|(_, id)| id.as_str()).collect();
         assert_eq!(ids, vec!["root", "docs", "sub1", "deep"]);
+    }
+
+    #[test]
+    fn find_dir_entries_with_size_handles_long_paths_beyond_max_path() {
+        let dir = temp_test_dir("long-find");
+        let seg = "long_segment_1234567890_abcdefghijklmnopqrstuvwxyz_0123456789_pad";
+        let deep_dir = dir.join(seg).join(seg).join(seg).join(seg);
+        assert!(
+            deep_dir.as_os_str().len() > 270,
+            "expected >270 char test path, got {}",
+            deep_dir.as_os_str().len()
+        );
+        let abs_deep = std::path::absolute(&deep_dir).unwrap();
+        let raw = abs_deep.to_string_lossy();
+        let verbatim_deep = if raw.starts_with(r"\\?\") {
+            abs_deep.clone()
+        } else if let Some(unc) = raw.strip_prefix(r"\\") {
+            PathBuf::from(format!(r"\\?\UNC\{unc}"))
+        } else {
+            PathBuf::from(format!(r"\\?\{raw}"))
+        };
+        std::fs::create_dir_all(&verbatim_deep).unwrap();
+        std::fs::write(verbatim_deep.join("deep.txt"), b"hello").unwrap();
+
+        let entries = find_dir_entries_with_size(&deep_dir).expect("long path FindFirstFileW should succeed");
+        let found = entries
+            .iter()
+            .find(|(name, _, _, _)| name == "deep.txt")
+            .expect("deep.txt should be listed");
+        assert_eq!(found.3, 5);
+
+        let _ = std::fs::remove_dir_all(verbatim_deep.join("..").join("..").join("..").join(".."));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

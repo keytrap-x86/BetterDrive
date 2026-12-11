@@ -120,6 +120,9 @@ impl MainView {
         };
         let mut sections: Vec<AnyElement> = Vec::new();
         sections.push(self.sync_hero_section(&snap, palette, layout, window, cx));
+        if let Some(crash) = self.sync_crash_banner_section(palette, cx) {
+            sections.push(crash);
+        }
         if let Some(el) = self.sync_overview_migration_section(palette, cx) {
             sections.push(el);
         }
@@ -136,6 +139,76 @@ impl MainView {
         sections.push(self.sync_transfer_rules_section(&snap, palette, window, cx));
         sections.push(self.sync_account_section(&snap, palette, window, cx));
         sections
+    }
+
+    fn sync_crash_banner_section(&mut self, palette: Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let crash_name = self.app.read(cx).updates.unseen_crash.clone()?;
+        let banner = alert_card(palette.warning, palette)
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_2p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(palette.warning.opacity(if palette.dark { 0.22 } else { 0.18 }))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.warning)
+                            .child(text(t!("crash.banner_title"))),
+                    )
+                    .child(
+                        btn_icon("dismiss-crash-banner", IconName::Close, text(t!("action.dismiss")))
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.app.update(cx, |a, cx| a.dismiss_crash_banner(cx));
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .text_xs()
+                            .text_color(palette.fg)
+                            .child(text(t!("crash.banner_detail", file = crash_name))),
+                    )
+                    .child(
+                        actions()
+                            .gap_1p5()
+                            .child(
+                                btn_ghost("crash-open-logs", palette, cx)
+                                    .label(text(t!("about.open_logs_folder")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.app.update(cx, |a, cx| a.open_logs_folder(cx));
+                                    })),
+                            )
+                            .child(
+                                btn_secondary("crash-export-bundle")
+                                    .label(text(t!("about.export_bundle")))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let snapshots = this.accounts.read(cx).debug_account_snapshots(cx);
+                                        this.app.update(cx, |a, cx| {
+                                            a.export_debug_bundle(snapshots, cx);
+                                            a.dismiss_crash_banner(cx);
+                                        });
+                                    })),
+                            ),
+                    ),
+            );
+        Some(banner.into_any_element())
     }
 
     fn sync_hero_section(

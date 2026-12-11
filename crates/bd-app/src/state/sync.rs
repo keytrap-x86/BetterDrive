@@ -23,6 +23,18 @@ pub(super) fn read_remote(bridge: &dyn EngineClient, host: &dyn Host) -> Result<
     ))
 }
 
+/// Computes total visible items (files + subfolders, excluding the synthetic root folder row).
+pub(crate) fn visible_total_items(files: u64, folders: u64) -> u64 {
+    files.saturating_add(folders.saturating_sub(1))
+}
+
+fn read_total_items_via_bridge(bridge: &dyn EngineClient) -> Option<u64> {
+    let reply = call(bridge, "drive_stats", json!({})).ok()?;
+    let files = reply["files"].as_u64()?;
+    let folders = reply["folders"].as_u64()?;
+    Some(visible_total_items(files, folders))
+}
+
 impl AppState {
     pub fn folder_path_display(&self) -> Option<SharedString> {
         self.host.folder_path().map(|p| p.display().to_string().into())
@@ -125,8 +137,14 @@ impl AppState {
     }
 
     pub(super) fn auto_refresh_job(&self) -> Option<(Arc<dyn EngineClient>, Arc<dyn Host>)> {
-        // Nothing is read before the person starts the first sync.
-        if !self.auth.signed_in || self.busy || self.transfers.prefs.paused || !self.settings.onboarded {
+        // Nothing is read before the person starts the first sync or while the folder is disabled.
+        if self.closed
+            || !self.auth.signed_in
+            || self.busy
+            || self.transfers.prefs.paused
+            || !self.settings.onboarded
+            || self.sync.folder_enabled == Some(false)
+        {
             return None;
         }
         Some((self.bridge.clone()?, self.host.clone()))
@@ -170,7 +188,26 @@ impl AppState {
                         this.sync.reading_total = total;
                         if items > 0 {
                             let formatted = group_thousands(items);
-                            this.status = Status::info(if first {
+                            this.status = Status::info(if total > 0 {
+                                let shown_total = total.max(items);
+                                let pct = ((items as f64 / shown_total as f64) * 100.0).clamp(1.0, 99.0).round() as u64;
+                                let formatted_total = group_thousands(shown_total);
+                                if first {
+                                    t!(
+                                        "status.first_read_progress_total",
+                                        items = formatted,
+                                        total = formatted_total,
+                                        pct = pct
+                                    )
+                                } else {
+                                    t!(
+                                        "status.reading_progress_total",
+                                        items = formatted,
+                                        total = formatted_total,
+                                        pct = pct
+                                    )
+                                }
+                            } else if first {
                                 t!("status.first_read_progress", items = formatted)
                             } else {
                                 t!("status.reading_progress", items = formatted)
@@ -423,11 +460,14 @@ impl AppState {
                     p
                 ))
             });
-            let sidebar_label: SharedString = match pct {
-                Some(p) => t!("sync.sidebar_reading_pct", pct = format!("{p:.0}%"))
+            let sidebar_label: SharedString = match (pct, read_items > 0) {
+                (Some(p), _) => t!("sync.sidebar_reading_pct", pct = format!("{p:.0}%"))
                     .into_owned()
                     .into(),
-                None => t!("sync.sidebar_reading").into_owned().into(),
+                (None, true) => t!("sync.sidebar_reading_items", items = group_thousands(read_items))
+                    .into_owned()
+                    .into(),
+                (None, false) => t!("sync.sidebar_reading").into_owned().into(),
             };
             return Some(SyncOverview {
                 title,
@@ -649,6 +689,32 @@ impl AppState {
         }
     }
 
+    /// Refreshes the cached visible total item count (`files + subfolders`) off the UI thread.
+    pub fn refresh_total_items(&mut self, cx: &mut Context<Self>) {
+        if self.closed || !self.auth.signed_in || self.sync.total_items_in_flight {
+            return;
+        }
+        let Some(bridge) = self.bridge.clone() else {
+            return;
+        };
+        self.sync.total_items_in_flight = true;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let total = cx
+                .background_spawn(async move { read_total_items_via_bridge(bridge.as_ref()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync.total_items_in_flight = false;
+                if let Some(count) = total {
+                    if this.sync.total_items != Some(count) {
+                        this.sync.total_items = Some(count);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if !self.auth.signed_in || !self.settings.onboarded || self.transfers.prefs.paused || self.busy {
             return;
@@ -657,9 +723,17 @@ impl AppState {
         self.run(
             t!("status.reading").into_owned(),
             cx,
-            |bridge, host| read_remote(engine(bridge)?.as_ref(), host.as_ref()),
-            |this, read| {
+            |bridge, host| {
+                let engine = engine(bridge)?;
+                let read = read_remote(engine.as_ref(), host.as_ref())?;
+                let total = read_total_items_via_bridge(engine.as_ref());
+                Ok((read, total))
+            },
+            |this, (read, total)| {
                 this.sync.last_sync = Some(now());
+                if let Some(count) = total {
+                    this.sync.total_items = Some(count);
+                }
                 read_summary(read)
             },
         );

@@ -38,6 +38,24 @@ impl AppState {
         .detach();
     }
 
+    /// Renames the account's disabled folder while keeping its existing profile & database intact.
+    pub fn rename_folder(&mut self, name: String, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        match self.host.set_folder_name(trimmed) {
+            Ok(()) => {
+                self.sync.folder_name = self.host.folder_name().map(Into::into);
+                self.sync.folder_place = place_of(self.host.as_ref());
+                self.status = self.idle_status();
+                self.update_menu_labels();
+                self.update_menu();
+            }
+            Err(e) => {
+                self.status = Status::error(e);
+            }
+        }
+        cx.notify();
+    }
+
     /// Number of active OneDrive migration warnings (running/autostarting OneDrive
     /// and/or Windows profile folders still redirected into the old OneDrive folder).
     pub fn onedrive_warning_count(&self) -> usize {
@@ -77,7 +95,9 @@ impl AppState {
     /// Concurrent calls are deduplicated so rapid Settings / Diagnostics clicks never
     /// launch overlapping probes.
     pub fn refresh_onedrive(&mut self, cx: &mut Context<Self>) {
-        if self.auth.secondary {
+        // Never overwrite pre-flight onboarding discovery (which populates `drives`) with a
+        // lightweight `StatusOnly` probe while first-run setup is still active.
+        if self.auth.secondary || !self.settings.onboarded {
             return;
         }
         let Some(token) = self.migration.onedrive_refresh.try_begin() else {
@@ -96,7 +116,7 @@ impl AppState {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if !this.migration.onedrive_refresh.finish(token) {
+                if !this.migration.onedrive_refresh.finish(token) || !this.settings.onboarded {
                     return;
                 }
                 if this.migration.onedrive != found
@@ -121,7 +141,17 @@ impl AppState {
             t!("status.stopping_onedrive").into_owned(),
             cx,
             |_, host| {
-                host.stop_onedrive()?;
+                let started = std::time::Instant::now();
+                host.stop_onedrive_interactive().map_err(|err| {
+                    tracing::warn!(target: "bd::migration", op = "stop_onedrive", err = %err, "stop OneDrive failed");
+                    err
+                })?;
+                tracing::info!(
+                    target: "bd::migration",
+                    op = "stop_onedrive",
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "stopped OneDrive"
+                );
                 Ok((
                     host.find_onedrive_status(),
                     host.onedrive_stopped(),
@@ -154,11 +184,31 @@ impl AppState {
             t!("status.restoring_onedrive").into_owned(),
             cx,
             move |_, host| {
-                if active_takeover {
-                    host.revert_onedrive_takeover()?;
+                let started = std::time::Instant::now();
+                let res = if active_takeover {
+                    host.revert_onedrive_takeover()
                 } else {
-                    host.restore_onedrive()?;
+                    host.restore_onedrive()
+                };
+                if let Err(ref err) = res {
+                    tracing::warn!(
+                        target: "bd::migration",
+                        op = "restore_onedrive",
+                        active_takeover,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        err = %err,
+                        "restore OneDrive failed"
+                    );
+                } else {
+                    tracing::info!(
+                        target: "bd::migration",
+                        op = "restore_onedrive",
+                        active_takeover,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "restored OneDrive"
+                    );
                 }
+                res?;
                 Ok((
                     host.find_onedrive_status(),
                     host.onedrive_stopped(),
@@ -172,6 +222,8 @@ impl AppState {
                 this.migration.onedrive_stopped = stopped;
                 this.migration.takeover_active = takeover;
                 this.sync.folder_enabled = this.host.folder_enabled().or(this.sync.folder_enabled);
+                this.sync.folder_name = this.host.folder_name().map(Into::into);
+                this.sync.folder_place = place_of(this.host.as_ref());
                 this.migration.migrated_folders = migrated;
                 t!("status.onedrive_restored").into_owned()
             },
@@ -197,8 +249,19 @@ impl AppState {
             t!("status.migrating_folders").into_owned(),
             cx,
             move |_, host| {
+                let started = std::time::Instant::now();
                 let report =
-                    host.migrate_profile_folders(&account_data_dir, &target_folder, account_email.as_deref())?;
+                    host.migrate_profile_folders(&account_data_dir, &target_folder, account_email.as_deref())
+                        .map_err(|err| {
+                            tracing::warn!(target: "bd::migration", op = "migrate_profile_folders", err = %err, "Known Folder migration failed");
+                            err
+                        })?;
+                tracing::info!(
+                    target: "bd::migration",
+                    op = "migrate_profile_folders",
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "Known Folder migration complete"
+                );
                 Ok((
                     report,
                     host.find_onedrive_status(),
@@ -211,7 +274,7 @@ impl AppState {
                 this.migration.onedrive = onedrive;
                 this.migration.onedrive_stopped = stopped;
                 this.migration.migrated_folders = migrated;
-                let outcome = format_migration_outcome(Some(&Ok(report)), None, false);
+                let outcome = format_migration_outcome(Some(&Ok(report)), None, None, false);
                 if let Some(err) = outcome.error {
                     this.sync.notice = Some(Status::error(err));
                 }
@@ -227,7 +290,18 @@ impl AppState {
             t!("status.restoring_folders").into_owned(),
             cx,
             |_, host| {
-                let restored = host.restore_profile_folders()?;
+                let started = std::time::Instant::now();
+                let restored = host.restore_profile_folders().map_err(|err| {
+                    tracing::warn!(target: "bd::migration", op = "restore_profile_folders", err = %err, "restore profile folders failed");
+                    err
+                })?;
+                tracing::info!(
+                    target: "bd::migration",
+                    op = "restore_profile_folders",
+                    restored = restored.len(),
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "restored profile folders"
+                );
                 Ok((
                     restored,
                     host.find_onedrive_status(),

@@ -315,8 +315,8 @@ mod win_spike {
             false,
             PinState::Unspecified,
         )?;
-        let (restored, skipped) = restore_pin_states(&sandbox, &report.pre_audit.pinned_relative_paths);
-        println!("  Pin restoration: restored={restored}, skipped={skipped}");
+        let (restored, remaining) = restore_pin_states(&sandbox, &report.pre_audit.pinned_relative_paths);
+        println!("  Pin restoration: restored={restored}, remaining={}", remaining.len());
         if restored != 1 || pin_state_of(&pinned_path) != Some(PinState::Pinned) {
             return Err("PinState::Pinned was not restored on BetterDrive placeholder".into());
         }

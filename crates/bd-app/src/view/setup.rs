@@ -13,11 +13,40 @@ use rust_i18n::t;
 use crate::settings::Appearance;
 use crate::state::human_size;
 use crate::theme::Tokens;
-use crate::ui::{btn_ghost, hero_card, sample_entrance, ButtonCursorExt as _};
+use crate::ui::{
+    animated_switch, btn_ghost, btn_secondary, card, divider, hero_card, sample_entrance, ButtonCursorExt as _,
+};
 
 use super::components::{login_prompt, logo, service_hero_badge, service_icon, text, wordmark};
-use super::setup_visuals::{render_shiny_logo, wizard_primary};
+use super::setup_visuals::{pill, render_shiny_logo, wizard_primary};
 use super::{MainView, WizardStep};
+
+/// Returns all drives eligible for in-place takeover on this host by combining the
+/// primary `takeover_drive` (if any) with `selected_drives` that have
+/// `can_take_over_in_place`, deduplicated by normalized folder path.
+/// Returns an empty list on hosts where `supports_in_place_takeover` is false (e.g. macOS).
+pub(crate) fn compute_takeover_eligible_drives(
+    supports_in_place_takeover: bool,
+    takeover_drive: Option<&crate::host::DetectedDrive>,
+    selected_drives: &[crate::host::DetectedDrive],
+) -> Vec<crate::host::DetectedDrive> {
+    if !supports_in_place_takeover {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    if let Some(drive) = takeover_drive.filter(|d| d.can_take_over_in_place) {
+        if seen.insert(crate::accounts::folder_key(&drive.folder)) {
+            out.push(drive.clone());
+        }
+    }
+    for drive in selected_drives {
+        if drive.can_take_over_in_place && seen.insert(crate::accounts::folder_key(&drive.folder)) {
+            out.push(drive.clone());
+        }
+    }
+    out
+}
 
 pub(super) struct WizardCtx {
     pub(super) busy: bool,
@@ -32,6 +61,7 @@ pub(super) struct WizardCtx {
     pub(super) found: Option<crate::host::OneDriveFound>,
     pub(super) selected_drive: Option<crate::host::DetectedDrive>,
     pub(super) takeover_drive: Option<crate::host::DetectedDrive>,
+    pub(super) takeover_eligible_drives: Vec<crate::host::DetectedDrive>,
     pub(super) detected_drives: Vec<crate::host::DetectedDrive>,
     pub(super) selected_drives: Vec<crate::host::DetectedDrive>,
     pub(super) all_drives_selected: bool,
@@ -51,18 +81,43 @@ impl MainView {
                 -1.0
             };
             self.motion.wizard_step = next;
-            self.motion.wizard_enter_at = Instant::now();
+            let now = Instant::now();
+            self.motion.wizard_enter_at = now;
+            if next == WizardStep::Welcome {
+                self.motion.wizard_bg_started_at = now;
+            }
             cx.notify();
         }
     }
 
     pub(super) fn render_setup(&mut self, palette: Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (active_auth_entity, active_auth_email, migration_running) = {
+            let accounts_ref = self.accounts.read(cx);
+            let active = accounts_ref.migration.active_auth.as_ref();
+            (
+                active.map(|a| a.entity.clone()),
+                active.and_then(|a| a.expected_email.clone()),
+                accounts_ref.migration.running,
+            )
+        };
+        let (active_auth_busy, active_auth_prompt, active_auth_failed) = active_auth_entity
+            .as_ref()
+            .map(|entity| {
+                let auth_state = entity.read(cx);
+                (auth_state.busy, login_prompt(auth_state), auth_state.status.failed)
+            })
+            .unwrap_or((false, None, false));
+        if let Some(ref prompt) = active_auth_prompt {
+            self.motion.last_login_prompt = Some(prompt.clone());
+        }
+
         let state = self.state.read(cx);
-        let busy = state.busy;
+        let busy = state.busy || active_auth_busy || migration_running;
         let signed_in = state.auth.signed_in;
         let found = state.migration.onedrive.clone();
         let selected_drive = state.selected_migration_drive();
         let takeover_drive = state.matching_takeover_drive();
+        let supports_in_place_takeover = state.migration.supports_in_place_takeover;
         let choices = state.migration.setup;
         let place = state.sync.folder_place.clone();
         let library = state.auth.library;
@@ -72,8 +127,8 @@ impl MainView {
         let account = state.auth.account.clone();
         let file_manager = state.file_manager();
         let login_hint = state.preferred_login_hint();
-        let login_prompt_now = login_prompt(state);
-        let show_status = busy || state.status.failed;
+        let login_prompt_now = login_prompt(state).or_else(|| active_auth_prompt.clone());
+        let show_status = busy || state.status.failed || active_auth_failed;
 
         let detected_drives = found
             .as_ref()
@@ -91,6 +146,7 @@ impl MainView {
 
         // Keep wizard step synced with sign-in transitions (e.g. completing OAuth in browser).
         if !signed_in {
+            self.motion.wizard_seen_detected = false;
             if !matches!(self.motion.wizard_step, WizardStep::Welcome | WizardStep::SignIn) {
                 self.motion.wizard_dir = -1.0;
                 self.motion.wizard_step = WizardStep::SignIn;
@@ -110,6 +166,15 @@ impl MainView {
             self.motion.wizard_enter_at = Instant::now();
         } else if self.motion.wizard_step == WizardStep::Detected && !show_detected {
             self.motion.wizard_step = WizardStep::Mode;
+        } else if self.motion.wizard_step == WizardStep::Mode && show_detected && !self.motion.wizard_seen_detected {
+            // If OneDrive/SharePoint discovery finished right after sign-in landed on Mode,
+            // bring the user to the Detected step once so they can review all discovered drives.
+            self.motion.wizard_dir = 1.0;
+            self.motion.wizard_step = WizardStep::Detected;
+            self.motion.wizard_enter_at = Instant::now();
+        }
+        if self.motion.wizard_step == WizardStep::Detected {
+            self.motion.wizard_seen_detected = true;
         }
         self.motion.wizard_last_signed_in = signed_in;
 
@@ -125,9 +190,9 @@ impl MainView {
         };
         let active_idx = steps.iter().position(|&s| s == self.motion.wizard_step).unwrap_or(0);
 
-        let using_takeover = choices.folder
-            && choices.take_over_in_place
-            && (takeover_drive.is_some() || selected_drives.iter().any(|d| d.can_take_over_in_place));
+        let takeover_eligible_drives =
+            compute_takeover_eligible_drives(supports_in_place_takeover, takeover_drive.as_ref(), &selected_drives);
+        let using_takeover = choices.folder && choices.take_over_in_place && !takeover_eligible_drives.is_empty();
         let can_migrate_setup = !using_takeover
             && supports_profile_migration
             && !secondary
@@ -264,6 +329,7 @@ impl MainView {
             found: found.clone(),
             selected_drive: selected_drive.clone(),
             takeover_drive: takeover_drive.clone(),
+            takeover_eligible_drives,
             detected_drives: detected_drives.clone(),
             selected_drives: selected_drives.clone(),
             all_drives_selected,
@@ -342,7 +408,6 @@ impl MainView {
 
                 v_flex()
                     .w_full()
-                    .pb_8()
                     .gap_6()
                     .items_center()
                     .child(emblem)
@@ -456,6 +521,237 @@ impl MainView {
                                 cx,
                             )),
                     )
+                    .when(secondary && !library, |col| {
+                        let (staged_import, import_err, discovered_folders, signed_owner_email) = {
+                            let accounts_ref = self.accounts.read(cx);
+                            let owner_email = accounts_ref
+                                .list
+                                .iter()
+                                .filter_map(|e| {
+                                    let s = e.read(cx);
+                                    (!s.auth.library && s.auth.signed_in)
+                                        .then(|| s.auth.account.as_ref().map(|a| a.email.to_string()))
+                                        .flatten()
+                                })
+                                .next();
+                            (
+                                accounts_ref.folder_import.clone(),
+                                accounts_ref.folder_import_error.clone(),
+                                accounts_ref.importable_db_folders.clone(),
+                                owner_email,
+                            )
+                        };
+                        let mut import_body = v_flex().w_full().p_4().gap_3().child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.fg)
+                                        .child(text(t!("import_folder.title"))),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.muted)
+                                        .child(text(t!("import_folder.subtitle"))),
+                                ),
+                        );
+
+                        if let Some(candidate) = staged_import {
+                            let is_sp = candidate.is_sharepoint_library;
+                            let can_confirm = !busy && candidate.has_cloud_target();
+                            let show_in_place_toggle = supports_in_place_takeover && candidate.folder.is_dir() && is_sp;
+                            let mut pills_row = h_flex().gap_1p5().items_center().flex_wrap();
+                            if candidate.db_path.is_some() {
+                                pills_row = pills_row.child(pill(
+                                    text(t!("import_folder.db_matched")),
+                                    palette.success,
+                                    palette.success.opacity(0.14),
+                                ));
+                            } else {
+                                pills_row = pills_row.child(pill(
+                                    text(t!("import_folder.db_missing")),
+                                    palette.warning,
+                                    palette.warning.opacity(0.14),
+                                ));
+                            }
+                            if let Some(ref email) = signed_owner_email {
+                                if is_sp {
+                                    pills_row = pills_row.child(pill(
+                                        text(t!("import_folder.via_account", email = email.as_str())),
+                                        palette.muted,
+                                        palette.surface_subtle,
+                                    ));
+                                }
+                            }
+                            import_body = import_body
+                                .child(divider(palette))
+                                .child(
+                                    h_flex()
+                                        .gap_3()
+                                        .items_start()
+                                        .child(service_hero_badge(is_sp, 36., palette))
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(palette.fg)
+                                                        .truncate()
+                                                        .child(candidate.label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.muted)
+                                                        .truncate()
+                                                        .child(candidate.folder.display().to_string()),
+                                                )
+                                                .when_some(candidate.web_url.clone(), |c, url| {
+                                                    c.child(
+                                                        div().text_xs().text_color(palette.muted).truncate().child(url),
+                                                    )
+                                                })
+                                                .child(pills_row),
+                                        ),
+                                )
+                                .when(show_in_place_toggle, |c| {
+                                    let accounts = self.accounts.clone();
+                                    c.child(
+                                        h_flex()
+                                            .pt_1()
+                                            .gap_3()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.fg)
+                                                    .child(text(t!("import_folder.in_place_toggle"))),
+                                            )
+                                            .child(animated_switch(
+                                                "import-folder-inplace-switch",
+                                                candidate.in_place,
+                                                busy,
+                                                palette,
+                                                window,
+                                                cx,
+                                                move |next, _, cx| {
+                                                    accounts.update(cx, |a, cx| {
+                                                        a.toggle_folder_import_in_place(next, cx);
+                                                    });
+                                                },
+                                            )),
+                                    )
+                                })
+                                .when_some(import_err, |c, err| {
+                                    c.child(div().text_xs().text_color(palette.danger).child(err))
+                                })
+                                .child(
+                                    h_flex()
+                                        .pt_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
+                                            wizard_primary("import-confirm")
+                                                .px_4()
+                                                .label(text(t!("import_folder.confirm")))
+                                                .disabled_cursor(!can_confirm)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.accounts.update(cx, |a, cx| a.confirm_folder_import(cx));
+                                                })),
+                                        )
+                                        .when(candidate.db_path.is_none(), |bar| {
+                                            bar.child(
+                                                btn_secondary("import-pick-db")
+                                                    .label(text(t!("import_folder.pick_db")))
+                                                    .disabled_cursor(busy)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.accounts.update(cx, |a, cx| a.pick_onedrive_db_file(cx));
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            btn_ghost("import-cancel", palette, cx)
+                                                .label(text(t!("action.cancel")))
+                                                .disabled_cursor(busy)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.accounts.update(cx, |a, cx| a.cancel_folder_import(cx));
+                                                })),
+                                        ),
+                                );
+                        } else {
+                            for (idx, cand) in discovered_folders.into_iter().take(4).enumerate() {
+                                let select_cand = cand.clone();
+                                let is_sp = cand.is_sharepoint_library;
+                                import_body = import_body.child(divider(palette)).child(
+                                    h_flex()
+                                        .gap_3()
+                                        .items_center()
+                                        .child(service_hero_badge(is_sp, 32., palette))
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(palette.fg)
+                                                        .truncate()
+                                                        .child(cand.label.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.muted)
+                                                        .truncate()
+                                                        .child(cand.folder.display().to_string()),
+                                                ),
+                                        )
+                                        .when(cand.db_path.is_some(), |r| {
+                                            r.child(pill(
+                                                text(t!("import_folder.db_badge")),
+                                                palette.success,
+                                                palette.success.opacity(0.14),
+                                            ))
+                                        })
+                                        .child(
+                                            btn_secondary(("import-select-candidate", idx))
+                                                .label(text(t!("import_folder.select")))
+                                                .disabled_cursor(busy)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let c = select_cand.clone();
+                                                    this.accounts.update(cx, |a, cx| a.select_importable_folder(c, cx));
+                                                })),
+                                        ),
+                                );
+                            }
+                            if let Some(err) = import_err {
+                                import_body = import_body.child(div().text_xs().text_color(palette.danger).child(err));
+                            }
+                            import_body = import_body.child(
+                                h_flex().pt_1().child(
+                                    btn_secondary("import-pick-folder")
+                                        .label(text(t!("import_folder.pick_folder")))
+                                        .disabled_cursor(busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.accounts.update(cx, |a, cx| a.pick_existing_onedrive_folder(cx));
+                                        })),
+                                ),
+                            );
+                        }
+
+                        col.child(card(palette).child(import_body))
+                    })
                     .when(!secondary && !library, |col| {
                         col.child(
                             h_flex().pt_1().child(
@@ -489,34 +785,95 @@ impl MainView {
             let theme_chooser = self.render_icon_theme_picker(appearance_idx, palette, window, cx);
 
             return v_flex()
-                .relative()
                 .flex_1()
                 .min_h_0()
                 .size_full()
-                .overflow_hidden()
-                .items_center()
-                .justify_center()
+                .overflow_y_scrollbar()
                 .child(
                     v_flex()
                         .w_full()
-                        .max_w(px(520.))
-                        .px_6()
-                        .opacity(eased)
-                        .ml(px(slide_x))
-                        .child(step_content),
-                )
-                .child(
-                    h_flex()
-                        .absolute()
-                        .bottom_5()
-                        .left_0()
-                        .right_0()
-                        .justify_center()
+                        .min_h_full()
                         .items_center()
-                        .child(theme_chooser),
+                        .justify_center()
+                        .px_6()
+                        .py_6()
+                        .gap_6()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(520.))
+                                .opacity(eased)
+                                .ml(px(slide_x))
+                                .child(step_content),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .justify_center()
+                                .items_center()
+                                .child(theme_chooser),
+                        ),
                 )
                 .into_any_element();
         }
+
+        let show_migration_auth_step = matches!(self.motion.wizard_step, WizardStep::Detected | WizardStep::Review);
+        let migration_auth_panel: Option<AnyElement> = if show_migration_auth_step {
+            let login_box_target = active_auth_entity.as_ref().unwrap_or(&self.state);
+            let login_box = self.render_login_box_for(
+                login_box_target,
+                "wizard-migration-login-box",
+                active_auth_prompt.clone(),
+                palette,
+                false,
+                window,
+                cx,
+            );
+            let auth_requesting = active_auth_entity.is_some() && active_auth_busy && active_auth_prompt.is_none();
+            if login_box.is_some() || auth_requesting {
+                let cancel_target = active_auth_entity.clone();
+                Some(
+                    v_flex()
+                        .gap_2()
+                        .when(auth_requesting, |col| {
+                            col.child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_1()
+                                    .child(
+                                        div().flex_1().min_w_0().text_xs().text_color(palette.muted).children(
+                                            active_auth_email
+                                                .as_deref()
+                                                .map(|email| text(t!("wizard.batch_sign_in_required", email = email))),
+                                        ),
+                                    )
+                                    .when_some(cancel_target.clone(), |bar, target| {
+                                        bar.child(
+                                            btn_ghost("wizard-migration-cancel-request", palette, cx)
+                                                .label(text(t!("action.cancel")))
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    target.update(cx, |s, cx| s.cancel_sign_in(cx));
+                                                })),
+                                        )
+                                    }),
+                            )
+                        })
+                        .children(login_box)
+                        .into_any_element(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let status_source = match (&active_auth_entity, show_migration_auth_step) {
+            (Some(auth_entity), true) if active_auth_busy || active_auth_failed => auth_entity.clone(),
+            _ => self.state.clone(),
+        };
 
         v_flex()
             .flex_1()
@@ -534,7 +891,10 @@ impl MainView {
                     .child(header)
                     .child(stepper)
                     .child(div().opacity(eased).ml(px(slide_x)).child(step_content))
-                    .when(show_status, |column| column.child(self.status_line(palette, cx).px_1()))
+                    .children(migration_auth_panel)
+                    .when(show_status, |column| {
+                        column.child(self.status_line_for(&status_source, palette, cx).px_1())
+                    })
                     .when(!secondary && !library && signed_in, |column| {
                         column.child(
                             h_flex().w_full().justify_center().pt_1().child(

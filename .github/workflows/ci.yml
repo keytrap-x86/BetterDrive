@@ -254,7 +254,10 @@ jobs:
           cargo build -p bd-ffi
           cargo build -p bd-app --lib --features mac-host
       - name: Tests
-        run: cargo test --workspace --exclude bd-app
+        run: |
+          cargo test --workspace --exclude bd-app
+          cargo test -p bd-app --lib
+          cargo test -p bd-app --lib --features mac-host
 
   # On a version tag: a draft release with the Windows and Linux files and
   # the notes of that version from CHANGELOG.md. The release stays a draft so

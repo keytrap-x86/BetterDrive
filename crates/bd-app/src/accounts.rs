@@ -12,7 +12,20 @@ use bd_ffi::prefs::Prefs;
 use gpui_kit::{AppContext, Context, Entity, EntityId, Subscription};
 
 use crate::host::{DetectedDrive, DetectedDriveKind, Host, OneDriveFound, TakeoverSummary};
-use crate::state::{activity_changed, task_belongs_to_account, AppState, EngineClient, SharedGlobalSnapshot, Status};
+use crate::state::{
+    activity_changed, format_migration_outcome, now, run_migration_pipeline, task_belongs_to_account, AppState,
+    EngineClient, MigrationRunConfig, MigrationRunOutcome, MigrationTargetSpec, SharedGlobalSnapshot, Status,
+};
+
+/// Attempts once to remove a forgotten profile directory, treating already-missing
+/// directories as clean success.
+fn try_remove_profile_dir(dir: &Path) -> std::io::Result<()> {
+    match bd_ffi::profiles::remove(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
 
 /// Normalizes a folder path into a comparable key for selection tracking.
 pub(crate) fn folder_key(path: &Path) -> String {
@@ -98,9 +111,96 @@ pub(crate) fn should_stop_onedrive(
     want_stop_or_takeover && (all_selected || confirm_stop_with_unselected)
 }
 
+/// Tracks an in-flight (or recently failed) OAuth sign-in or SharePoint consent flow
+/// initiated during multi-drive migration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveMigrationAuth<E = Entity<AppState>> {
+    pub entity: E,
+    pub expected_email: Option<String>,
+    /// Snapshot of `auth.sign_in_seq` when this OAuth flow started so we can distinguish
+    /// a newly completed sign-in/consent from cancellation or failure.
+    pub start_sign_in_seq: u64,
+}
+
+/// Snapshot of an observed account's OAuth state used to drive [`MigrationOrchestrator`]
+/// transitions in `Accounts::watch_account`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AuthProgressSnapshot {
+    pub busy: bool,
+    pub signed_in: bool,
+    pub sign_in_seq: u64,
+    pub account_email: Option<String>,
+    pub has_login_prompt: bool,
+    pub failed: bool,
+}
+
+/// Outcome of evaluating an observed [`ActiveMigrationAuth`] update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MigrationAuthTransition {
+    /// Sign-in is still running or waiting for `load_account` to populate `auth.account`.
+    Pending,
+    /// Sign-in completed for the expected account; resume batch migration if `resume_folder` is `Some`.
+    Completed { resume_folder: Option<Option<String>> },
+    /// Sign-in failed (`pending_resume` cleared; `active_auth` kept so the error remains visible).
+    Failed,
+    /// Sign-in was cancelled (`pending_resume` and `active_auth` cleared).
+    Cancelled,
+    /// Sign-in completed for a different email than requested (`pending_resume` and `active_auth`
+    /// cleared immediately to prevent retry loops).
+    MismatchedEmail {
+        expected: String,
+        actual: String,
+        had_pending_resume: bool,
+    },
+}
+
+/// Overall phase of an active multi-drive migration batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationOverallPhase {
+    Resolving,
+    Indexing,
+    StoppingOneDrive,
+    TakingOver,
+}
+
+/// Per-drive live stage during an active multi-drive migration batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MigrationDriveStage {
+    Pending,
+    Resolving,
+    Indexing {
+        items: u64,
+        total: u64,
+    },
+    Indexed,
+    TakingOver {
+        progress: Option<crate::host::TakeoverStageProgress>,
+    },
+    Done,
+    Failed(String),
+}
+
+/// Live UI progress entry for one drive in a running batch migration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationDriveProgress {
+    pub label: String,
+    pub folder: PathBuf,
+    pub is_sharepoint: bool,
+    pub stage: MigrationDriveStage,
+}
+
+/// Snapshot rendered by the dedicated migration progress screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationProgress {
+    pub phase: MigrationOverallPhase,
+    pub drives: Vec<MigrationDriveProgress>,
+    /// True during Phases 1 & 2 (before OneDrive is stopped), when cancelling is 100% safe.
+    pub cancellable: bool,
+    pub cancelling: bool,
+}
+
 /// Cross-account migration orchestrator state owned by [`Accounts`].
-#[derive(Debug, Default)]
-pub struct MigrationOrchestrator {
+pub struct MigrationOrchestrator<E = Entity<AppState>> {
     /// Normalized folder keys explicitly unchecked by the user in `WizardStep::Detected`.
     /// All detected drives are selected by default.
     deselected_folders: HashSet<String>,
@@ -110,9 +210,49 @@ pub struct MigrationOrchestrator {
     pub running: bool,
     /// Current human-readable phase status during batch execution.
     pub phase_status: Option<String>,
+    /// Active (or recently failed) migration OAuth target account and expected email.
+    pub active_auth: Option<ActiveMigrationAuth<E>>,
+    /// Saved `folder_name` continuation for a paused `finish_batch_migration` call waiting on `active_auth`.
+    pub pending_resume: Option<Option<String>>,
+    /// Structured per-drive live progress for the active batch migration screen.
+    pub progress: Option<MigrationProgress>,
+    /// Cooperative cancel signal for in-flight Phase 1/2 batch migration work.
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Bridges currently running Phase 2 `refresh`, signalled on cancel.
+    cancel_bridges: Vec<Arc<dyn EngineClient>>,
 }
 
-impl MigrationOrchestrator {
+impl<E: std::fmt::Debug> std::fmt::Debug for MigrationOrchestrator<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MigrationOrchestrator")
+            .field("deselected_folders", &self.deselected_folders)
+            .field("confirm_stop_with_unselected", &self.confirm_stop_with_unselected)
+            .field("running", &self.running)
+            .field("phase_status", &self.phase_status)
+            .field("active_auth", &self.active_auth)
+            .field("pending_resume", &self.pending_resume)
+            .field("progress", &self.progress)
+            .finish()
+    }
+}
+
+impl<E> Default for MigrationOrchestrator<E> {
+    fn default() -> Self {
+        Self {
+            deselected_folders: HashSet::new(),
+            confirm_stop_with_unselected: false,
+            running: false,
+            phase_status: None,
+            active_auth: None,
+            pending_resume: None,
+            progress: None,
+            cancel_flag: None,
+            cancel_bridges: Vec::new(),
+        }
+    }
+}
+
+impl<E> MigrationOrchestrator<E> {
     pub fn is_selected(&self, folder: &Path) -> bool {
         !self.deselected_folders.contains(&folder_key(folder))
     }
@@ -130,6 +270,55 @@ impl MigrationOrchestrator {
 
     pub fn all_selected(&self, drives: &[DetectedDrive]) -> bool {
         drives.iter().all(|d| self.is_selected(&d.folder))
+    }
+
+    /// Evaluates the latest observed state of `active_auth` and updates `active_auth` / `pending_resume`.
+    pub(crate) fn evaluate_active_auth(&mut self, snap: &AuthProgressSnapshot) -> MigrationAuthTransition {
+        let Some(active) = self.active_auth.as_ref() else {
+            return MigrationAuthTransition::Pending;
+        };
+        if snap.busy || snap.has_login_prompt {
+            return MigrationAuthTransition::Pending;
+        }
+        if snap.failed {
+            self.pending_resume = None;
+            return MigrationAuthTransition::Failed;
+        }
+        if snap.sign_in_seq != active.start_sign_in_seq && snap.signed_in {
+            let Some(actual_email) = snap.account_email.as_deref() else {
+                // Wait for `load_account` to populate `auth.account` before resuming,
+                // otherwise `is_email_signed_in` will still see the account as unsigned.
+                return MigrationAuthTransition::Pending;
+            };
+            if let Some(expected) = active.expected_email.as_deref() {
+                if !actual_email.eq_ignore_ascii_case(expected) {
+                    let expected = expected.to_owned();
+                    let actual = actual_email.to_owned();
+                    let had_pending_resume = self.pending_resume.take().is_some();
+                    self.active_auth = None;
+                    return MigrationAuthTransition::MismatchedEmail {
+                        expected,
+                        actual,
+                        had_pending_resume,
+                    };
+                }
+            }
+            self.active_auth = None;
+            let resume_folder = self.pending_resume.take();
+            return MigrationAuthTransition::Completed { resume_folder };
+        }
+        // Neither busy, prompting, failed, nor newly signed in -> cancelled.
+        self.pending_resume = None;
+        self.active_auth = None;
+        MigrationAuthTransition::Cancelled
+    }
+
+    fn reset_active_run(&mut self) {
+        self.running = false;
+        self.phase_status = None;
+        self.progress = None;
+        self.cancel_flag = None;
+        self.cancel_bridges.clear();
     }
 }
 
@@ -381,6 +570,14 @@ pub struct Accounts {
     adding_links: HashSet<String>,
     /// Validated SharePoint links awaiting explicit user confirmation.
     pending_links: std::collections::VecDeque<PendingLibraryLink>,
+    /// Selected existing OneDrive / SharePoint folder staged for direct import from `+`.
+    pub folder_import: Option<crate::onedrive_folder_import::ImportedFolderCandidate>,
+    /// Inline validation or resolution error shown on the folder-import card.
+    pub folder_import_error: Option<String>,
+    /// Unmigrated folders discovered from local `SyncEngineDatabase.db` files / OneDrive registry.
+    pub importable_db_folders: Vec<crate::onedrive_folder_import::ImportedFolderCandidate>,
+    /// True while waiting for SharePoint OAuth consent to auto-resume `confirm_folder_import`.
+    pending_folder_import_resume: bool,
     /// Watches secondary accounts so unlinking cleans them up even if the user switched away.
     _watchers: Vec<Subscription>,
 }
@@ -432,11 +629,77 @@ impl Accounts {
             global,
             adding_links: HashSet::new(),
             pending_links: std::collections::VecDeque::new(),
+            folder_import: None,
+            folder_import_error: None,
+            importable_db_folders: Vec::new(),
+            pending_folder_import_resume: false,
             _watchers: watchers,
         };
+        accounts.check_startup_takeover_journal(cx);
         accounts.sync_tray(cx);
         Self::spawn_global_poller(cx);
+        Self::spawn_telemetry_heartbeat(cx);
         accounts
+    }
+
+    /// Inspects `takeover-journal.json` at startup for interrupted `in_progress` /
+    /// `rolling_back` batches or roots stuck in `preparing` / `adopted` phases,
+    /// surfacing a recovery notice and triggering safe background rollback.
+    fn check_startup_takeover_journal(&self, cx: &mut Context<Self>) {
+        let Some(root) = self.root() else { return };
+        if matches!(
+            crate::migration_tx::inspect_startup_journal(&root),
+            crate::migration_tx::StartupJournalStatus::Clean
+        ) {
+            return;
+        }
+        let primary_host = self.host.clone();
+        self.first().update(cx, |s, cx| {
+            s.sync.notice = Some(Status::info(rust_i18n::t!("wizard.startup_recovery_in_progress")));
+            cx.notify();
+        });
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                let outcome = cx
+                    .background_spawn(async move {
+                        let res = crate::migration_tx::reconcile_startup_journal(&root, &primary_host);
+                        let onedrive = primary_host.find_onedrive_status();
+                        let stopped = primary_host.onedrive_stopped();
+                        (res, onedrive, stopped)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let (res, onedrive, stopped) = outcome;
+                    let notice = match res {
+                        crate::migration_tx::StartupRecoveryOutcome::Clean => None,
+                        crate::migration_tx::StartupRecoveryOutcome::Recovered { notice, .. } => {
+                            Some(Status::info(notice))
+                        }
+                        crate::migration_tx::StartupRecoveryOutcome::NeedsManualRecovery { notice, .. } => {
+                            Some(Status::error(notice))
+                        }
+                    };
+                    for entity in &this.list {
+                        entity.update(cx, |s, cx| {
+                            s.migration.onedrive = onedrive.clone();
+                            s.migration.onedrive_stopped = stopped;
+                            s.migration.takeover_active = s.host.takeover_active();
+                            s.sync.folder_enabled = s.host.folder_enabled().or(s.sync.folder_enabled);
+                            cx.notify();
+                        });
+                    }
+                    if let Some(notice) = notice {
+                        this.first().update(cx, |s, cx| {
+                            s.sync.notice = Some(notice);
+                            cx.notify();
+                        });
+                    }
+                    this.sync_tray(cx);
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
     }
 
     /// Single process-wide poller for global activity, live logs, and preferences.
@@ -502,6 +765,91 @@ impl Accounts {
         .detach();
     }
 
+    pub fn debug_account_snapshots(&self, cx: &gpui_kit::App) -> Vec<crate::diagnostics::DebugAccountSnapshot> {
+        self.list
+            .iter()
+            .map(|entity| entity.read(cx).debug_snapshot())
+            .collect()
+    }
+
+    /// Process-level telemetry heartbeat running every 60 seconds even when the window is closed.
+    fn spawn_telemetry_heartbeat(cx: &mut Context<Self>) {
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                let mut sampler = crate::telemetry::TelemetrySampler::new();
+                let mut prev_ram_mb = sampler.last_ram();
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(60)).await;
+                    let Ok(info) = this.read_with(cx, |this, cx| {
+                        let accounts = this.list.len();
+                        let refusals: usize = this.list.iter().map(|acc| acc.read(cx).sync.refusals.len()).sum();
+                        let activity = this.global.activity.recent.clone();
+                        let first = this.list.first().cloned();
+                        let trace_expired = first.as_ref().is_some_and(|e| {
+                            let s = &e.read(cx).settings;
+                            s.log_level == crate::settings::LogLevel::Trace
+                                && s.effective_log_level(chrono::Utc::now().timestamp())
+                                    == crate::settings::LogLevel::Info
+                        });
+                        (accounts, refusals, activity, first, trace_expired)
+                    }) else {
+                        break;
+                    };
+                    let (accounts, refusals, recent, first, trace_expired) = info;
+                    if trace_expired && std::env::var_os("BETTERDRIVE_LOG").is_none() {
+                        if let Some(first_entity) = first {
+                            first_entity.update(cx, |state, cx| {
+                                state.set_log_level(crate::settings::LogLevel::Info, cx);
+                            });
+                        }
+                    }
+                    sampler.sample(&recent);
+                    let ram_mb = sampler.last_ram();
+                    let cpu_pct = sampler.last_cpu();
+                    let net_kbps = sampler.last_net();
+                    let window_open = crate::is_window_open();
+                    let live = bd_activity::live_snapshot();
+                    let running_tasks = live.running.len();
+                    let waiting = live.waiting.map(|(w, secs)| format!("{w:?}:{secs}s"));
+                    let ram_delta_mb = ram_mb - prev_ram_mb;
+                    prev_ram_mb = ram_mb;
+
+                    if cpu_pct >= 25.0 || ram_delta_mb >= 50.0 {
+                        tracing::warn!(
+                            target: "bd::telemetry",
+                            op = "heartbeat",
+                            ram_mb = format_args!("{ram_mb:.1}"),
+                            ram_delta_mb = format_args!("{ram_delta_mb:+.1}"),
+                            cpu_pct = format_args!("{cpu_pct:.1}"),
+                            net_kbps = format_args!("{net_kbps:.1}"),
+                            window_open,
+                            accounts,
+                            running_tasks,
+                            waiting = ?waiting,
+                            refusals,
+                            "process telemetry anomaly spike"
+                        );
+                    } else {
+                        tracing::info!(
+                            target: "bd::telemetry",
+                            op = "heartbeat",
+                            ram_mb = format_args!("{ram_mb:.1}"),
+                            cpu_pct = format_args!("{cpu_pct:.1}"),
+                            net_kbps = format_args!("{net_kbps:.1}"),
+                            window_open,
+                            accounts,
+                            running_tasks,
+                            waiting = ?waiting,
+                            refusals,
+                            "process telemetry heartbeat"
+                        );
+                    }
+                }
+            },
+        )
+        .detach();
+    }
+
     fn apply_global_poll(&mut self, update: GlobalPollUpdate, cx: &mut Context<Self>) {
         let accounts: Vec<(EntityId, Entity<AppState>)> = self
             .list
@@ -523,7 +871,7 @@ impl Accounts {
                             prefs: &mut state.transfers.prefs,
                         });
                         if needs_disk_refresh {
-                            state.refresh_disk_usage(cx);
+                            state.refresh_disk_usage_throttled(cx);
                         }
                     });
                 }
@@ -601,6 +949,17 @@ impl Accounts {
             // Demo mode: preserve synthetic demo activity/logs.
             return;
         }
+        let account_entities = self.list.clone();
+        for acc in &account_entities {
+            acc.update(cx, |state, cx| {
+                if state.auth.signed_in
+                    && state.sync.folder_enabled == Some(true)
+                    && matches!(state.storage.disk_usage, super::state::DiskUsage::Idle)
+                {
+                    state.refresh_disk_usage_throttled(cx);
+                }
+            });
+        }
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
                 let (activity, log_seq, logs) = cx
@@ -634,9 +993,20 @@ impl Accounts {
     fn watch_account(entity: &Entity<AppState>, cx: &mut Context<Self>) -> Subscription {
         let mut seen_sign_in_seq = entity.read(cx).auth.sign_in_seq;
         cx.observe(entity, move |this, state, cx| {
-            let (gone, new_seq) = {
+            let (gone, new_seq, snap) = {
                 let s = state.read(cx);
-                (s.auth.secondary && s.auth.unlinked && !s.busy, s.auth.sign_in_seq)
+                (
+                    s.auth.secondary && s.auth.unlinked && !s.busy,
+                    s.auth.sign_in_seq,
+                    AuthProgressSnapshot {
+                        busy: s.busy,
+                        signed_in: s.auth.signed_in,
+                        sign_in_seq: s.auth.sign_in_seq,
+                        account_email: s.auth.account.as_ref().map(|a| a.email.to_string()),
+                        has_login_prompt: s.auth.login_code.is_some() || s.auth.login_uri.is_some(),
+                        failed: s.status.failed,
+                    },
+                )
             };
             if new_seq != seen_sign_in_seq {
                 seen_sign_in_seq = new_seq;
@@ -645,6 +1015,44 @@ impl Accounts {
                 for other in others {
                     other.update(cx, |s, cx| s.check_recovered_auth(cx));
                 }
+            }
+            let is_active_auth = this
+                .migration
+                .active_auth
+                .as_ref()
+                .is_some_and(|active| active.entity == state);
+            if is_active_auth {
+                match this.migration.evaluate_active_auth(&snap) {
+                    MigrationAuthTransition::Pending => {}
+                    MigrationAuthTransition::Failed | MigrationAuthTransition::Cancelled => {
+                        this.pending_folder_import_resume = false;
+                    }
+                    MigrationAuthTransition::Completed { resume_folder } => {
+                        if this.pending_folder_import_resume {
+                            this.pending_folder_import_resume = false;
+                            this.confirm_folder_import(cx);
+                        } else if let Some(folder_name) = resume_folder {
+                            this.finish_batch_migration(folder_name, cx);
+                        }
+                    }
+                    MigrationAuthTransition::MismatchedEmail {
+                        expected,
+                        actual,
+                        had_pending_resume,
+                    } => {
+                        this.pending_folder_import_resume = false;
+                        tracing::warn!(
+                            expected = %expected,
+                            actual = %actual,
+                            "migration sign-in completed with a different account email; skipping batch resume"
+                        );
+                        if had_pending_resume {
+                            let msg = rust_i18n::t!("wizard.batch_sign_in_required", email = expected).into_owned();
+                            this.shown().update(cx, |s, cx| s.report(Err(msg), cx));
+                        }
+                    }
+                }
+                cx.notify();
             }
             if gone {
                 if let Some(index) = this.list.iter().position(|e| e == &state) {
@@ -663,6 +1071,7 @@ impl Accounts {
         }
         let multiple = self.list.len() > 1;
         let any_alert = self.list.iter().any(|acc| acc.read(cx).tray_status().1);
+        let all_paused = self.list.iter().all(|acc| acc.read(cx).is_paused());
 
         // 1. Prefer any account actively syncing / downloading / freeing / refreshing.
         for acc in &self.list {
@@ -676,7 +1085,7 @@ impl Accounts {
                     Some(label) => format!("{label} — {base}"),
                     None => base,
                 };
-                self.host.set_menu(&summary, any_alert);
+                self.host.set_menu(&summary, any_alert, all_paused);
                 return;
             }
         }
@@ -690,14 +1099,14 @@ impl Accounts {
                     Some(label) => format!("{label} — {status}"),
                     None => status,
                 };
-                self.host.set_menu(&summary, any_alert);
+                self.host.set_menu(&summary, any_alert, all_paused);
                 return;
             }
         }
 
         // 3. All quiet: fall back to the primary account's calm status.
         let (summary, alert) = self.list[0].read(cx).tray_status();
-        self.host.set_menu(&summary, alert || any_alert);
+        self.host.set_menu(&summary, alert || any_alert, all_paused);
     }
 
     /// Sample accounts for the demo window.
@@ -724,6 +1133,10 @@ impl Accounts {
             global,
             adding_links: HashSet::new(),
             pending_links: std::collections::VecDeque::new(),
+            folder_import: None,
+            folder_import_error: None,
+            importable_db_folders: Vec::new(),
+            pending_folder_import_resume: false,
             _watchers: Vec::new(),
         }
     }
@@ -760,6 +1173,7 @@ impl Accounts {
         }) {
             self.current = waiting;
             self.first().update(cx, |s, cx| s.refresh_onedrive(cx));
+            self.refresh_importable_db_folders(cx);
             cx.notify();
             return Ok(());
         }
@@ -790,9 +1204,856 @@ impl Accounts {
         self.list.push(entity);
         self.current = self.list.len() - 1;
         self.first().update(cx, |s, cx| s.refresh_onedrive(cx));
+        self.refresh_importable_db_folders(cx);
         self.sync_tray(cx);
         cx.notify();
         Ok(())
+    }
+
+    fn snapshot_import_context(&self, cx: &gpui_kit::App) -> (Vec<DetectedDrive>, Vec<PathBuf>, Vec<String>) {
+        let registry_drives = self
+            .first()
+            .read(cx)
+            .migration
+            .onedrive
+            .as_ref()
+            .map(|f| f.drives.clone())
+            .unwrap_or_default();
+        let mut mounted_folders = Vec::new();
+        let mut existing_list_ids = Vec::new();
+        for entity in &self.list {
+            let s = entity.read(cx);
+            if s.sync.folder_enabled == Some(true) {
+                if let Some(p) = s.host.folder_path() {
+                    mounted_folders.push(p);
+                }
+            }
+            if let Ok(dir) = s.host.data_dir() {
+                if let Some(lib) = bd_ffi::library::load(&dir) {
+                    existing_list_ids.push(lib.list_id);
+                }
+            }
+        }
+        (registry_drives, mounted_folders, existing_list_ids)
+    }
+
+    /// Scans OneDrive's `SyncEngineDatabase.db` files and registry drives in the
+    /// background to populate unmigrated folder candidates for the Add Account screen.
+    pub fn refresh_importable_db_folders(&mut self, cx: &mut Context<Self>) {
+        let (registry_drives, mounted_folders, existing_list_ids) = self.snapshot_import_context(cx);
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                let candidates = cx
+                    .background_spawn(async move {
+                        let dbs = crate::onedrive_folder_import::discover_candidate_onedrive_dbs();
+                        crate::onedrive_folder_import::discover_importable_folders(
+                            &dbs,
+                            &registry_drives,
+                            &mounted_folders,
+                            &existing_list_ids,
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.importable_db_folders = candidates;
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
+    /// Prompts the user to choose an existing local OneDrive / SharePoint folder and
+    /// inspects local `SyncEngineDatabase.db` files for matching scope metadata.
+    pub fn pick_existing_onedrive_folder(&mut self, cx: &mut Context<Self>) {
+        use rust_i18n::t;
+
+        let (registry_drives, _, _) = self.snapshot_import_context(cx);
+        let asked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(t!("import_folder.pick_folder_prompt").into_owned().into()),
+        });
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                let Ok(Ok(Some(paths))) = asked.await else { return };
+                let Some(folder) = paths.into_iter().next() else { return };
+                let candidate = cx
+                    .background_spawn(async move {
+                        let dbs = crate::onedrive_folder_import::discover_candidate_onedrive_dbs();
+                        crate::onedrive_folder_import::inspect_folder_for_import(&folder, None, &dbs, &registry_drives)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.folder_import = Some(candidate);
+                    this.folder_import_error = None;
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
+    /// Selects a pre-discovered folder candidate for DB-backed import.
+    pub fn select_importable_folder(
+        &mut self,
+        candidate: crate::onedrive_folder_import::ImportedFolderCandidate,
+        cx: &mut Context<Self>,
+    ) {
+        self.folder_import = Some(candidate);
+        self.folder_import_error = None;
+        cx.notify();
+    }
+
+    /// Prompts the user to manually pick an archived or custom `SyncEngineDatabase.db`
+    /// file for the currently staged folder.
+    pub fn pick_onedrive_db_file(&mut self, cx: &mut Context<Self>) {
+        use rust_i18n::t;
+
+        let Some(current) = self.folder_import.clone() else {
+            return;
+        };
+        let (registry_drives, _, _) = self.snapshot_import_context(cx);
+        let asked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t!("import_folder.pick_db_prompt").into_owned().into()),
+        });
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                let Ok(Ok(Some(paths))) = asked.await else { return };
+                let Some(db_path) = paths.into_iter().next() else {
+                    return;
+                };
+                let folder = current.folder.clone();
+                let prev_in_place = current.in_place;
+                let updated = cx
+                    .background_spawn(async move {
+                        crate::onedrive_folder_import::inspect_folder_for_import(
+                            &folder,
+                            Some(&db_path),
+                            &[],
+                            &registry_drives,
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if updated.db_path.is_none() {
+                        this.folder_import_error = Some(t!("import_folder.db_no_match").into_owned());
+                    } else {
+                        let mut merged = updated;
+                        merged.in_place = prev_in_place;
+                        this.folder_import = Some(merged);
+                        this.folder_import_error = None;
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
+    }
+
+    pub fn toggle_folder_import_in_place(&mut self, in_place: bool, cx: &mut Context<Self>) {
+        if let Some(ref mut cand) = self.folder_import {
+            cand.in_place = in_place;
+            cx.notify();
+        }
+    }
+
+    pub fn cancel_folder_import(&mut self, cx: &mut Context<Self>) {
+        self.folder_import = None;
+        self.folder_import_error = None;
+        self.pending_folder_import_resume = false;
+        cx.notify();
+    }
+
+    fn spawn_sp_rest_consent(
+        client_id: String,
+        owner_bridge: Arc<dyn EngineClient>,
+        login_hint: String,
+        scope: String,
+        refresh_bridges: Vec<Arc<dyn EngineClient>>,
+        cx: &mut Context<Self>,
+    ) {
+        if client_id.is_empty() {
+            return;
+        }
+        cx.spawn(async move |_, cx: &mut gpui_kit::AsyncApp| {
+            let begin_bridge = owner_bridge.clone();
+            let begin = cx
+                .background_spawn(async move {
+                    crate::state::call(
+                        begin_bridge.as_ref(),
+                        "consent_scope_begin",
+                        serde_json::json!({
+                            "client_id": client_id,
+                            "scope": scope,
+                            "login_hint": login_hint,
+                        }),
+                    )
+                })
+                .await;
+            let Ok(reply) = begin else {
+                return;
+            };
+            let uri = reply["uri"].as_str().unwrap_or("").to_owned();
+            if uri.is_empty() {
+                return;
+            }
+            cx.update(|cx| cx.open_url(&uri));
+            let finish = cx
+                .background_spawn(async move {
+                    crate::state::call(owner_bridge.as_ref(), "consent_scope_finish", serde_json::json!({}))
+                })
+                .await;
+            if finish.is_ok() {
+                let _ = cx
+                    .background_spawn(async move {
+                        for b in refresh_bridges {
+                            let _ = crate::state::call(b.as_ref(), "refresh_reading_total", serde_json::json!({}));
+                        }
+                    })
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    /// Integrates the staged [`Self::folder_import`] using its local `SyncEngineDatabase.db`
+    /// scope metadata and connects through SharePoint / Graph.
+    pub fn confirm_folder_import(&mut self, cx: &mut Context<Self>) {
+        use rust_i18n::t;
+
+        if self.migration.running {
+            return;
+        }
+        let Some(candidate) = self.folder_import.clone() else {
+            return;
+        };
+        self.folder_import_error = None;
+
+        if !candidate.is_sharepoint_library {
+            if let Some(ref email) = candidate.email {
+                if self.is_email_signed_in(email, cx) {
+                    self.folder_import_error =
+                        Some(t!("import_folder.already_connected", email = email.as_str()).into_owned());
+                    cx.notify();
+                    return;
+                }
+            }
+            let shown = self.shown();
+            let hint = candidate.email.clone();
+            self.folder_import = None;
+            shown.update(cx, |s, cx| {
+                if hint.is_some() {
+                    s.auth.login_hint = hint;
+                }
+                s.sign_in(cx);
+            });
+            cx.notify();
+            return;
+        }
+
+        if !candidate.has_cloud_target() {
+            self.folder_import_error = Some(t!("import_folder.no_cloud_target").into_owned());
+            cx.notify();
+            return;
+        }
+
+        // Locate an already-signed-in non-library account to resolve & authenticate this library.
+        #[derive(Clone)]
+        struct OwnerCandidate {
+            entity: Entity<AppState>,
+            dir: PathBuf,
+            email: String,
+            personal: bool,
+            bridge: Arc<dyn EngineClient>,
+        }
+        let owner = {
+            let mut candidates: Vec<OwnerCandidate> = Vec::new();
+            for entity in &self.list {
+                let s = entity.read(cx);
+                if !s.auth.signed_in || s.auth.library {
+                    continue;
+                }
+                let Some(bridge) = s.bridge() else { continue };
+                let Ok(dir) = s.host.data_dir() else { continue };
+                let email = s.auth.account.as_ref().map(|a| a.email.to_string()).unwrap_or_default();
+                let personal = s.auth.account.as_ref().is_some_and(|a| a.personal);
+                candidates.push(OwnerCandidate {
+                    entity: entity.clone(),
+                    dir,
+                    email,
+                    personal,
+                    bridge,
+                });
+            }
+            candidate
+                .email
+                .as_deref()
+                .and_then(|e| candidates.iter().find(|c| c.email.eq_ignore_ascii_case(e)).cloned())
+                .or_else(|| candidates.iter().find(|c| !c.personal).cloned())
+                .or_else(|| candidates.into_iter().next())
+        };
+        let Some(OwnerCandidate {
+            entity: owner_entity,
+            dir: owner_dir,
+            email: owner_email,
+            personal: _,
+            bridge: owner_bridge,
+        }) = owner
+        else {
+            self.folder_import_error = Some(t!("import_folder.sign_in_first").into_owned());
+            cx.notify();
+            return;
+        };
+
+        // Check if a library with the same normalized `list_id` is already mounted/added.
+        if let Some(wanted_list) = candidate.list_id.as_deref().and_then(bd_model::normalize_guid) {
+            let existing_idx = self.list.iter().position(|e| {
+                e.read(cx)
+                    .host
+                    .data_dir()
+                    .ok()
+                    .and_then(|d| bd_ffi::library::load(&d))
+                    .and_then(|l| bd_model::normalize_guid(&l.list_id))
+                    .is_some_and(|id| id == wanted_list)
+            });
+            if let Some(idx) = existing_idx {
+                self.current = idx;
+                self.folder_import = None;
+                self.folder_import_error = None;
+                if let Some(setup_idx) = self.list.iter().enumerate().skip(1).find_map(|(i, e)| {
+                    let s = e.read(cx);
+                    (!s.auth.library && !s.settings.onboarded && !s.auth.signed_in).then_some(i)
+                }) {
+                    if setup_idx != idx {
+                        self.forget(setup_idx, cx);
+                    }
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        let Some(root) = self.root() else { return };
+        let shown = self.shown();
+        let primary_host = self.host.clone();
+        let found_opt = self.first().read(cx).migration.onedrive.clone();
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drive_for_progress = candidate.to_detected_drive(false);
+
+        self.migration.running = true;
+        self.migration.phase_status = Some(t!("wizard.batch_resolving").into_owned());
+        self.migration.progress = Some(MigrationProgress {
+            phase: MigrationOverallPhase::Resolving,
+            drives: vec![MigrationDriveProgress {
+                label: drive_for_progress.label.clone(),
+                folder: drive_for_progress.folder.clone(),
+                is_sharepoint: true,
+                stage: MigrationDriveStage::Resolving,
+            }],
+            cancellable: true,
+            cancelling: false,
+        });
+        self.migration.cancel_flag = Some(cancel_flag.clone());
+        self.migration.cancel_bridges.clear();
+        shown.update(cx, |s, cx| {
+            s.busy = true;
+            s.status = Status::info(t!("wizard.batch_resolving"));
+            cx.notify();
+        });
+        cx.notify();
+
+        let existing_libraries: Vec<(PathBuf, Entity<AppState>)> = self
+            .list
+            .iter()
+            .filter_map(|e| {
+                let s = e.read(cx);
+                s.auth
+                    .library
+                    .then(|| s.host.data_dir().ok().map(|d| (d, e.clone())))
+                    .flatten()
+            })
+            .collect();
+
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                enum ResolveOutcome {
+                    NeedsConsent,
+                    Cancelled,
+                    Err(String),
+                    Ready {
+                        lib: bd_ffi::library::Library,
+                        sp_rest_consent_scope: Option<String>,
+                    },
+                }
+
+                let resolve_cand = candidate.clone();
+                let resolve_bridge = owner_bridge.clone();
+                let resolve_email = owner_email.clone();
+                let cancel_for_resolve = cancel_flag.clone();
+                let resolved = cx
+                    .background_spawn(async move {
+                        if cancel_for_resolve.load(std::sync::atomic::Ordering::Relaxed) {
+                            return ResolveOutcome::Cancelled;
+                        }
+                        let mut params = serde_json::json!({});
+                        if let Some(ref u) = resolve_cand.web_url {
+                            params["web_url"] = serde_json::json!(u);
+                        }
+                        if let Some(ref s) = resolve_cand.site_id {
+                            params["site_id"] = serde_json::json!(s);
+                        }
+                        if let Some(ref w) = resolve_cand.web_id {
+                            params["web_id"] = serde_json::json!(w);
+                        }
+                        if let Some(ref l) = resolve_cand.list_id {
+                            params["list_id"] = serde_json::json!(l);
+                        }
+                        if let Some(ref st) = resolve_cand.site_title {
+                            params["site_title"] = serde_json::json!(st);
+                        }
+                        if let Some(ref lt) = resolve_cand.library_title {
+                            params["library_title"] = serde_json::json!(lt);
+                        }
+                        match crate::state::call_detailed(resolve_bridge.as_ref(), "resolve_library", params) {
+                            Ok(reply) => {
+                                let drive_id = reply["driveId"].as_str().unwrap_or_default().to_owned();
+                                if drive_id.is_empty() {
+                                    return ResolveOutcome::Err(t!("library.not_found").into_owned());
+                                }
+                                let list_id = reply["listId"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .or_else(|| resolve_cand.list_id.clone())
+                                    .unwrap_or_else(|| drive_id.clone());
+                                let title = reply["title"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| {
+                                        !s.is_empty()
+                                            && (!s.eq_ignore_ascii_case("SharePoint")
+                                                || resolve_cand.label.trim().is_empty()
+                                                || resolve_cand.label.trim().eq_ignore_ascii_case("SharePoint"))
+                                    })
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| resolve_cand.label.clone());
+                                let web_url = reply["webUrl"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .or_else(|| resolve_cand.web_url.clone())
+                                    .unwrap_or_default();
+                                let sp_rest_consent_scope = (reply["needsSharepointRestConsent"].as_bool()
+                                    == Some(true))
+                                .then(|| {
+                                    reply["sharepointScope"]
+                                        .as_str()
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned)
+                                })
+                                .flatten();
+                                ResolveOutcome::Ready {
+                                    lib: bd_ffi::library::Library {
+                                        drive_id,
+                                        list_id,
+                                        title,
+                                        web_url,
+                                        email: resolve_email,
+                                        account_profile: None,
+                                    },
+                                    sp_rest_consent_scope,
+                                }
+                            }
+                            Err((code, _)) if code == "needs_sharepoint_consent" => ResolveOutcome::NeedsConsent,
+                            Err((_, msg)) => ResolveOutcome::Err(
+                                t!("library.no_access", account = resolve_email, reason = msg).into_owned(),
+                            ),
+                        }
+                    })
+                    .await;
+
+                struct PreparedImport {
+                    dir: PathBuf,
+                    created_new_dir: bool,
+                    lib_host: Arc<dyn Host>,
+                    bridge: Arc<dyn EngineClient>,
+                    lib: bd_ffi::library::Library,
+                }
+
+                let prep: Result<PreparedImport, Option<String>> = this
+                    .update(cx, |this, cx| {
+                        let (lib, sp_rest_consent_scope) = match resolved {
+                            ResolveOutcome::Cancelled => {
+                                this.migration.reset_active_run();
+                                this.shown().update(cx, |s, cx| {
+                                    s.busy = false;
+                                    s.report(Ok(t!("wizard.batch_cancelled").into_owned()), cx);
+                                });
+                                cx.notify();
+                                return Err(None);
+                            }
+                            ResolveOutcome::NeedsConsent => {
+                                this.migration.reset_active_run();
+                                this.pending_folder_import_resume = true;
+                                this.shown().update(cx, |s, cx| {
+                                    s.busy = false;
+                                    let msg = t!("library.needs_consent", account = owner_email.clone()).into_owned();
+                                    s.report(Ok(msg), cx);
+                                });
+                                let start_sign_in_seq = owner_entity.read(cx).auth.sign_in_seq;
+                                this.migration.active_auth = Some(ActiveMigrationAuth {
+                                    entity: owner_entity.clone(),
+                                    expected_email: Some(owner_email.clone()),
+                                    start_sign_in_seq,
+                                });
+                                owner_entity.update(cx, |s, cx| {
+                                    s.sign_in_with_hint(Some(bd_ffi::SHAREPOINT_SCOPES), Some(&owner_email), cx);
+                                });
+                                cx.notify();
+                                return Err(None);
+                            }
+                            ResolveOutcome::Err(msg) => {
+                                this.migration.reset_active_run();
+                                this.folder_import_error = Some(msg.clone());
+                                this.shown().update(cx, |s, cx| {
+                                    s.busy = false;
+                                    s.report(Err(msg), cx);
+                                });
+                                cx.notify();
+                                return Err(None);
+                            }
+                            ResolveOutcome::Ready {
+                                lib,
+                                sp_rest_consent_scope,
+                            } => (lib, sp_rest_consent_scope),
+                        };
+
+                        // Check if this exact library is already live in `this.list`.
+                        if let Some(existing_dir) = bd_ffi::library::find(&root, &lib.list_id) {
+                            if let Some((_, existing_entity)) =
+                                existing_libraries.iter().find(|(d, _)| d == &existing_dir)
+                            {
+                                if let Some(idx) = this.list.iter().position(|e| e == existing_entity) {
+                                    this.current = idx;
+                                }
+                                this.migration.reset_active_run();
+                                this.folder_import = None;
+                                this.folder_import_error = None;
+                                this.shown().update(cx, |s, cx| {
+                                    s.busy = false;
+                                    let msg = t!("library.already", name = lib.title.clone()).into_owned();
+                                    s.report(Ok(msg), cx);
+                                });
+                                cx.notify();
+                                return Err(None);
+                            }
+                        }
+
+                        let (dir, created_new_dir) = match bd_ffi::library::find(&root, &lib.list_id) {
+                            Some(existing) => (existing, false),
+                            None => match bd_ffi::library::create(&root, &owner_dir, &lib) {
+                                Ok(d) => (d, true),
+                                Err(e) => {
+                                    this.migration.reset_active_run();
+                                    this.folder_import_error = Some(e.clone());
+                                    this.shown().update(cx, |s, cx| {
+                                        s.busy = false;
+                                        s.report(Err(e), cx);
+                                    });
+                                    cx.notify();
+                                    return Err(None);
+                                }
+                            },
+                        };
+
+                        let Some(lib_host) = this.host.for_account(&dir) else {
+                            if created_new_dir {
+                                let _ = bd_ffi::profiles::remove(&dir);
+                            }
+                            let err = t!("error.not_on_this_system").into_owned();
+                            this.migration.reset_active_run();
+                            this.folder_import_error = Some(err.clone());
+                            this.shown().update(cx, |s, cx| {
+                                s.busy = false;
+                                s.report(Err(err), cx);
+                            });
+                            cx.notify();
+                            return Err(None);
+                        };
+                        let _ = lib_host.set_folder_name(&lib.title);
+
+                        let bridge: Arc<dyn EngineClient> =
+                            match bd_ffi::Bridge::open_with_policy(&dir, lib_host.policy()) {
+                                Ok(b) => Arc::new(Arc::new(b)),
+                                Err(e) => {
+                                    if created_new_dir {
+                                        let _ = bd_ffi::profiles::remove(&dir);
+                                    }
+                                    this.migration.reset_active_run();
+                                    this.folder_import_error = Some(e.clone());
+                                    this.shown().update(cx, |s, cx| {
+                                        s.busy = false;
+                                        s.report(Err(e), cx);
+                                    });
+                                    cx.notify();
+                                    return Err(None);
+                                }
+                            };
+
+                        if let Some(scope) = sp_rest_consent_scope {
+                            Self::spawn_sp_rest_consent(
+                                this.host.client_id(),
+                                owner_bridge.clone(),
+                                lib.email.clone(),
+                                scope,
+                                vec![bridge.clone()],
+                                cx,
+                            );
+                        }
+
+                        this.migration.phase_status = Some(t!("wizard.batch_indexing").into_owned());
+                        this.migration.progress = Some(MigrationProgress {
+                            phase: MigrationOverallPhase::Indexing,
+                            drives: vec![MigrationDriveProgress {
+                                label: lib.title.clone(),
+                                folder: candidate.folder.clone(),
+                                is_sharepoint: true,
+                                stage: MigrationDriveStage::Indexing { items: 0, total: 0 },
+                            }],
+                            cancellable: true,
+                            cancelling: cancel_flag.load(std::sync::atomic::Ordering::Relaxed),
+                        });
+                        this.migration.cancel_bridges = vec![bridge.clone()];
+                        this.shown().update(cx, |s, cx| {
+                            s.status = Status::info(t!("wizard.batch_indexing"));
+                            cx.notify();
+                        });
+                        cx.notify();
+
+                        Ok(PreparedImport {
+                            dir,
+                            created_new_dir,
+                            lib_host,
+                            bridge,
+                            lib,
+                        })
+                    })
+                    .unwrap_or(Err(None));
+
+                let Ok(prepared) = prep else {
+                    return;
+                };
+
+                let shared_progress = Arc::new(std::sync::Mutex::new(MigrationProgress {
+                    phase: MigrationOverallPhase::Indexing,
+                    drives: vec![MigrationDriveProgress {
+                        label: prepared.lib.title.clone(),
+                        folder: candidate.folder.clone(),
+                        is_sharepoint: true,
+                        stage: MigrationDriveStage::Indexing { items: 0, total: 0 },
+                    }],
+                    cancellable: true,
+                    cancelling: cancel_flag.load(std::sync::atomic::Ordering::Relaxed),
+                }));
+                let poll_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                {
+                    let poll_this = this.clone();
+                    let poll_progress = shared_progress.clone();
+                    let poll_done_flag = poll_done.clone();
+                    let poll_cancel = cancel_flag.clone();
+                    let poll_bridge = prepared.bridge.clone();
+                    cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| loop {
+                        cx.background_executor().timer(Duration::from_millis(350)).await;
+                        if poll_done_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let b = poll_bridge.clone();
+                        let (items, total) = cx
+                            .background_spawn(async move {
+                                crate::state::call(b.as_ref(), "progress", serde_json::json!({}))
+                                    .ok()
+                                    .map(|r| (r["reading"].as_u64().unwrap_or(0), r["total"].as_u64().unwrap_or(0)))
+                                    .unwrap_or((0, 0))
+                            })
+                            .await;
+                        let snapshot = {
+                            let mut guard = poll_progress.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.cancelling = poll_cancel.load(std::sync::atomic::Ordering::Relaxed);
+                            if let Some(d) = guard.drives.get_mut(0) {
+                                if matches!(d.stage, MigrationDriveStage::Indexing { .. }) {
+                                    d.stage = MigrationDriveStage::Indexing { items, total };
+                                }
+                            }
+                            guard.clone()
+                        };
+                        let keep = poll_this
+                            .update(cx, |this, cx| {
+                                if !this.migration.running {
+                                    return false;
+                                }
+                                this.migration.progress = Some(snapshot);
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep {
+                            break;
+                        }
+                    })
+                    .detach();
+                }
+
+                let supports_in_place = prepared.lib_host.supports_in_place_takeover();
+                let mut drive = candidate.to_detected_drive(supports_in_place);
+                drive.list_id = Some(prepared.lib.list_id.clone());
+                drive.web_url = Some(prepared.lib.web_url.clone());
+                drive.drive_id = Some(prepared.lib.drive_id.clone());
+                let do_in_place = candidate.in_place && drive.can_take_over_in_place && supports_in_place;
+
+                let spec = MigrationTargetSpec {
+                    bridge: prepared.bridge.clone(),
+                    host: prepared.lib_host.clone(),
+                    initial_prefs: Prefs::default(),
+                    selected_drive: Some(drive.clone()),
+                    takeover_drive: do_in_place.then_some(drive),
+                    is_library: true,
+                    account_email: Some(prepared.lib.email.clone()),
+                    account_personal: Some(false),
+                    import_settings: false,
+                    enable_folder: true,
+                    audit_unsynced: false,
+                    copy_unsynced_files: false,
+                };
+                let run_config = MigrationRunConfig {
+                    root: Some(root.clone()),
+                    primary_host: primary_host.clone(),
+                    found: found_opt,
+                    set_launch_at_login: false,
+                    do_in_place,
+                    allow_stop_onedrive: do_in_place,
+                    migrate_folders: false,
+                    coordinated_batch_takeover: do_in_place,
+                    take_sync_links: false,
+                    skip_perms_on_refresh: true,
+                    parallel_phase2: false,
+                    progress: Some(shared_progress.clone()),
+                    cancel_flag: Some(cancel_flag.clone()),
+                };
+
+                let outcome = cx
+                    .background_spawn(async move { run_migration_pipeline(run_config, vec![spec]) })
+                    .await;
+                poll_done.store(true, std::sync::atomic::Ordering::Relaxed);
+
+                let _ = this.update(cx, |this, cx| {
+                    this.migration.reset_active_run();
+                    let PreparedImport {
+                        dir,
+                        created_new_dir,
+                        lib_host,
+                        bridge,
+                        lib: _,
+                    } = prepared;
+                    match outcome {
+                        Ok(MigrationRunOutcome::Completed {
+                            targets: mut target_outcomes,
+                            primary_host_state,
+                            primary_migrated_folders,
+                            ..
+                        }) => {
+                            drop(bridge);
+                            let target_outcome = target_outcomes.pop();
+                            let shared = this.global.shared_snapshot();
+                            let created = cx.new(|cx| AppState::new(lib_host.clone(), shared, cx));
+                            this.global
+                                .register_account(created.entity_id(), created.read(cx).auth.data_path.as_ref());
+                            this._watchers.push(Self::watch_account(&created, cx));
+                            this.list.push(created.clone());
+                            let new_idx = this.list.len() - 1;
+                            let sync_time = now();
+                            created.update(cx, |s, cx| {
+                                s.busy = false;
+                                s.settings.onboarded = true;
+                                s.settings.save();
+                                if let Some(o) = target_outcome {
+                                    if let Some(acc) = o.loaded_account {
+                                        s.auth.account = Some(acc);
+                                    }
+                                    s.transfers.prefs = Arc::new(o.prefs);
+                                    s.sync_host_takeover_state(o.host_state);
+                                    s.migration.migrated_folders = o.migrated_folders;
+                                }
+                                s.sync.last_sync = Some(sync_time.clone());
+                                s.status = Status::info(t!("wizard.batch_done", count = 1));
+                                s.refresh_total_items(cx);
+                                cx.notify();
+                            });
+                            this.first().update(cx, |s, cx| {
+                                s.sync_host_takeover_state(primary_host_state);
+                                s.migration.migrated_folders = primary_migrated_folders;
+                                cx.notify();
+                            });
+                            this.folder_import = None;
+                            this.folder_import_error = None;
+                            this.current = new_idx;
+                            // Remove any unused empty secondary setup tab that triggered this import.
+                            if let Some(setup_idx) = this.list.iter().enumerate().skip(1).find_map(|(i, e)| {
+                                let s = e.read(cx);
+                                (i != new_idx && !s.auth.library && !s.settings.onboarded && !s.auth.signed_in)
+                                    .then_some(i)
+                            }) {
+                                this.forget(setup_idx, cx);
+                            }
+                            this.refresh_importable_db_folders(cx);
+                        }
+                        Ok(MigrationRunOutcome::TakeoverFailed { error, host_state }) => {
+                            drop(bridge);
+                            lib_host.stop();
+                            if created_new_dir && lib_host.folder_enabled() != Some(true) {
+                                Self::remove_profile_dir_with_retry(dir, "failed folder import takeover", cx);
+                            }
+                            this.folder_import_error = Some(error.clone());
+                            this.shown().update(cx, |s, cx| {
+                                s.busy = false;
+                                s.sync_host_takeover_state(host_state);
+                                s.report(Err(error), cx);
+                            });
+                        }
+                        Ok(MigrationRunOutcome::Cancelled) => {
+                            drop(bridge);
+                            lib_host.stop();
+                            if created_new_dir && lib_host.folder_enabled() != Some(true) {
+                                Self::remove_profile_dir_with_retry(dir, "cancelled folder import", cx);
+                            }
+                            this.shown().update(cx, |s, cx| {
+                                s.busy = false;
+                                s.report(Ok(t!("wizard.batch_cancelled").into_owned()), cx);
+                            });
+                        }
+                        Err(e) => {
+                            drop(bridge);
+                            lib_host.stop();
+                            if created_new_dir && lib_host.folder_enabled() != Some(true) {
+                                Self::remove_profile_dir_with_retry(dir, "failed folder import", cx);
+                            }
+                            this.folder_import_error = Some(e.clone());
+                            this.shown().update(cx, |s, cx| {
+                                s.busy = false;
+                                s.report(Err(e), cx);
+                            });
+                        }
+                    }
+                    this.sync_tray(cx);
+                    cx.notify();
+                });
+            },
+        )
+        .detach();
     }
 
     /// Returns the next detected OneDrive email that is not yet signed in on any account.
@@ -899,6 +2160,13 @@ impl Accounts {
             self.list.len() - 1
         };
         let target = self.list[idx].clone();
+        let start_sign_in_seq = target.read(cx).auth.sign_in_seq;
+        self.migration.active_auth = Some(ActiveMigrationAuth {
+            entity: target.clone(),
+            expected_email: email.clone(),
+            start_sign_in_seq,
+        });
+        self.migration.pending_resume = None;
         target.update(cx, |s, cx| {
             if email.is_some() {
                 s.auth.login_hint = email.clone();
@@ -918,12 +2186,42 @@ impl Accounts {
             .is_some_and(|root| crate::takeover_journal::has_active_takeover(&root))
     }
 
+    /// Cancels an in-flight batch migration while it is still in Phase 1 (resolving)
+    /// or Phase 2 (indexing), before OneDrive has been stopped or any folder modified.
+    /// Already-committed SQLite delta pages stay on disk so retrying resumes where it stopped.
+    pub fn cancel_batch_migration(&mut self, cx: &mut Context<Self>) {
+        if !self.migration.running {
+            return;
+        }
+        let Some(ref mut progress) = self.migration.progress else {
+            return;
+        };
+        if !progress.cancellable || progress.cancelling {
+            return;
+        }
+        progress.cancelling = true;
+        if let Some(flag) = self.migration.cancel_flag.as_ref() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let bridges = self.migration.cancel_bridges.clone();
+        if !bridges.is_empty() {
+            cx.background_spawn(async move {
+                for bridge in bridges {
+                    let _ = crate::state::call(bridge.as_ref(), "cancel_refresh", serde_json::json!({}));
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
     /// Orchestrates multi-drive migration across all selected OneDrive accounts and
     /// synced SharePoint document libraries:
     /// - Resolves selected SharePoint libraries via Graph (GUIDs + site-by-URL/name fallback)
-    /// - Runs Phase 2 Graph delta enumeration into SQLite sequentially while OneDrive stays active
+    /// - Runs Phase 2 Graph delta enumeration into SQLite in parallel while OneDrive stays active
     /// - Stops OneDrive ONCE (Phase 3) when permitted by the partial-selection guardrail
     /// - Executes Phase 4 in-place batch takeover (Windows/Linux) or parallel mounts (macOS)
+    /// - Adds newly created SharePoint libraries to the workspace only after takeover/mount succeeds
     pub fn finish_batch_migration(&mut self, folder_name: Option<String>, cx: &mut Context<Self>) {
         use rust_i18n::t;
 
@@ -950,23 +2248,28 @@ impl Accounts {
         };
         let available = self.unmigrated_detected_drives(&found, cx);
         let selected = self.migration.selected_drives(&available);
-        let has_sharepoint = selected
-            .iter()
-            .any(|d| d.kind == Some(DetectedDriveKind::SharePointLibrary));
-        // Single non-SharePoint drive: delegate to existing AppState::finish_setup to
-        // preserve custom folder name, KFM profile migration, and demo mode behavior.
-        if !has_sharepoint && selected.len() <= 1 {
-            shown.update(cx, |s, cx| s.finish_setup(folder_name, cx));
+        let all_selected = self.migration.all_selected(&available);
+        let confirm_stop = self.migration.confirm_stop_with_unselected;
+        // Single non-SharePoint drive (or zero selected drives): evaluate partial-selection
+        // guardrails first, then delegate to AppState::finish_setup_with_guardrail to preserve
+        // custom folder name, KFM profile migration, and demo mode behavior.
+        if let Some(guardrail) =
+            crate::migration_tx::plan_single_drive_delegation(&selected, all_selected, confirm_stop)
+        {
+            shown.update(cx, |s, cx| {
+                s.finish_setup_with_guardrail(folder_name, Some(guardrail), cx)
+            });
             return;
         }
 
         // Demo mode: mark onboarded cleanly without OS mutations.
         if primary.read(cx).bridge().is_none() {
             let count = selected.len();
+            let allow_stop = should_stop_onedrive(all_selected, confirm_stop, choices.take_over_in_place);
             shown.update(cx, |s, cx| {
                 s.settings.onboarded = true;
                 s.settings.save();
-                if choices.take_over_in_place && supports_takeover {
+                if choices.take_over_in_place && supports_takeover && allow_stop {
                     s.migration.takeover_active = true;
                     s.migration.onedrive_stopped = true;
                 }
@@ -986,27 +2289,34 @@ impl Accounts {
             let msg = t!("wizard.batch_sign_in_required", email = next_email.clone()).into_owned();
             shown.update(cx, |s, cx| s.report(Ok(msg), cx));
             self.sign_in_for_migration(Some(next_email), needs_sp, cx);
+            if self
+                .migration
+                .active_auth
+                .as_ref()
+                .is_some_and(|active| active.entity.read(cx).busy)
+            {
+                self.migration.pending_resume = Some(folder_name);
+            }
             return;
         }
 
         let Some(root) = self.root() else { return };
-        let all_selected = self.migration.all_selected(&available);
-        let confirm_stop = self.migration.confirm_stop_with_unselected;
         let want_in_place = choices.folder && choices.take_over_in_place && supports_takeover;
         let allow_stop_onedrive =
             should_stop_onedrive(all_selected, confirm_stop, want_in_place || choices.stop_onedrive);
         let do_in_place = want_in_place && allow_stop_onedrive;
 
-        // Snapshot signed-in non-library accounts for matching drives & resolving SharePoint libraries.
-        struct SignedAccount {
+        // Snapshot signed-in non-library accounts (including full Graph identity metadata)
+        // for strict fail-closed matching & SharePoint library resolution.
+        #[derive(Clone)]
+        struct SignedAccountPayload {
             entity: Entity<AppState>,
-            data_dir: PathBuf,
             email: String,
             personal: bool,
             bridge: Arc<dyn EngineClient>,
             host: Arc<dyn Host>,
         }
-        let signed_accounts: Vec<SignedAccount> = self
+        let signed_accounts: Vec<crate::migration_tx::SignedAccountCandidate<SignedAccountPayload>> = self
             .list
             .iter()
             .filter_map(|entity| {
@@ -1016,15 +2326,19 @@ impl Accounts {
                 }
                 let bridge = s.bridge()?;
                 let data_dir = s.host.data_dir().ok()?;
-                let email = s.auth.account.as_ref().map(|a| a.email.to_string()).unwrap_or_default();
-                let personal = s.auth.account.as_ref().is_some_and(|a| a.personal);
-                Some(SignedAccount {
-                    entity: entity.clone(),
+                let account = s.auth.account.clone();
+                let email = account.as_ref().map(|a| a.email.to_string()).unwrap_or_default();
+                let personal = account.as_ref().is_some_and(|a| a.personal);
+                Some(crate::migration_tx::SignedAccountCandidate {
                     data_dir,
-                    email,
-                    personal,
-                    bridge,
-                    host: s.host.clone(),
+                    account,
+                    payload: SignedAccountPayload {
+                        entity: entity.clone(),
+                        email,
+                        personal,
+                        bridge,
+                        host: s.host.clone(),
+                    },
                 })
             })
             .collect();
@@ -1045,18 +2359,26 @@ impl Accounts {
             .collect();
 
         let primary_host = self.host.clone();
-        let primary_prefs = (*primary.read(cx).transfers.prefs).clone();
-        let import_found = (!is_secondary && choices.import_settings).then_some(found.clone());
+        let supports_profile_migration = primary.read(cx).migration.supports_profile_migration;
+        let import_settings = !is_secondary && choices.import_settings;
         let set_launch = !is_secondary && choices.launch_at_login;
+        let allow_stop_in_pipeline = if do_in_place {
+            allow_stop_onedrive
+        } else {
+            !is_secondary && allow_stop_onedrive && choices.stop_onedrive && (found.running || found.autostart)
+        };
+        let migrate_folders = !do_in_place
+            && !is_secondary
+            && choices.migrate_folders
+            && choices.folder
+            && supports_profile_migration
+            && !found.redirected.is_empty();
+        let can_audit_unsynced =
+            !do_in_place && choices.folder && !is_secondary && !found.drives.is_empty() && !found.needs_folder_access;
 
-        self.migration.running = true;
-        self.migration.phase_status = Some(t!("wizard.batch_resolving").into_owned());
-        shown.update(cx, |s, cx| {
-            s.busy = true;
-            s.status = Status::info(t!("wizard.batch_resolving"));
-            cx.notify();
-        });
-        cx.notify();
+        let resume_folder_name = folder_name;
+        self.migration.active_auth = None;
+        self.migration.pending_resume = None;
 
         // Prepare resolution tasks for SharePoint libraries vs direct OneDrive roots.
         let sp_drives: Vec<DetectedDrive> = selected
@@ -1070,25 +2392,86 @@ impl Accounts {
             .cloned()
             .collect();
 
-        // Build owner lookup data for background resolution.
+        // Validate every Personal/Business drive strictly before starting any network or OS mutations.
+        let matched_od_targets = match crate::migration_tx::match_and_validate_od_targets(&od_drives, &signed_accounts)
+        {
+            Ok(targets) => targets,
+            Err(err) => {
+                shown.update(cx, |s, cx| s.report(Err(err), cx));
+                cx.notify();
+                return;
+            }
+        };
+
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let initial_drives: Vec<MigrationDriveProgress> = selected
+            .iter()
+            .map(|d| MigrationDriveProgress {
+                label: d.label.clone(),
+                folder: d.folder.clone(),
+                is_sharepoint: d.kind == Some(DetectedDriveKind::SharePointLibrary),
+                stage: if d.kind == Some(DetectedDriveKind::SharePointLibrary) {
+                    MigrationDriveStage::Resolving
+                } else {
+                    MigrationDriveStage::Pending
+                },
+            })
+            .collect();
+        self.migration.running = true;
+        self.migration.phase_status = Some(t!("wizard.batch_resolving").into_owned());
+        self.migration.progress = Some(MigrationProgress {
+            phase: MigrationOverallPhase::Resolving,
+            drives: initial_drives,
+            cancellable: true,
+            cancelling: false,
+        });
+        self.migration.cancel_flag = Some(cancel_flag.clone());
+        self.migration.cancel_bridges.clear();
+        shown.update(cx, |s, cx| {
+            s.busy = true;
+            s.status = Status::info(t!("wizard.batch_resolving"));
+            cx.notify();
+        });
+        cx.notify();
+
+        // Build owner lookup data for background SharePoint resolution.
         let owners_for_bg: Vec<(PathBuf, String, bool, Arc<dyn EngineClient>)> = signed_accounts
             .iter()
-            .map(|a| (a.data_dir.clone(), a.email.clone(), a.personal, a.bridge.clone()))
+            .map(|a| {
+                (
+                    a.data_dir.clone(),
+                    a.payload.email.clone(),
+                    a.payload.personal,
+                    a.payload.bridge.clone(),
+                )
+            })
             .collect();
 
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
                 // Step 1: Resolve all selected SharePoint libraries via Microsoft Graph.
+                struct ResolvedSpLib {
+                    drive: DetectedDrive,
+                    lib: bd_ffi::library::Library,
+                    owner_dir: PathBuf,
+                    owner_bridge: Arc<dyn EngineClient>,
+                    sp_rest_consent_scope: Option<String>,
+                }
                 enum ResolveStep {
                     NeedsConsent { owner_email: String },
-                    Resolved(Vec<(DetectedDrive, bd_ffi::library::Library, PathBuf)>),
+                    Resolved(Vec<ResolvedSpLib>),
+                    Cancelled,
                     Err(String),
                 }
                 let root_for_resolve = root.clone();
+                let cancel_for_resolve = cancel_flag.clone();
                 let resolved_step = cx
                     .background_spawn(async move {
                         let mut out = Vec::new();
                         for drive in sp_drives {
+                            if cancel_for_resolve.load(std::sync::atomic::Ordering::Relaxed) {
+                                return ResolveStep::Cancelled;
+                            }
                             let owner = drive
                                 .email
                                 .as_deref()
@@ -1101,6 +2484,9 @@ impl Accounts {
                                 );
                             };
                             let mut params = serde_json::json!({});
+                            if let Some(ref d) = drive.drive_id {
+                                params["drive_id"] = serde_json::json!(d);
+                            }
                             if let Some(ref u) = drive.web_url {
                                 params["web_url"] = serde_json::json!(u);
                             }
@@ -1142,6 +2528,15 @@ impl Accounts {
                                         .map(str::to_owned)
                                         .or_else(|| drive.web_url.clone())
                                         .unwrap_or_default();
+                                    let sp_rest_consent_scope = (reply["needsSharepointRestConsent"].as_bool()
+                                        == Some(true))
+                                    .then(|| {
+                                        reply["sharepointScope"]
+                                            .as_str()
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_owned)
+                                    })
+                                    .flatten();
                                     let lib = bd_ffi::library::Library {
                                         drive_id,
                                         list_id,
@@ -1150,7 +2545,13 @@ impl Accounts {
                                         email: owner_email.clone(),
                                         account_profile: None,
                                     };
-                                    out.push((drive, lib, owner_dir.clone()));
+                                    out.push(ResolvedSpLib {
+                                        drive,
+                                        lib,
+                                        owner_dir: owner_dir.clone(),
+                                        owner_bridge: bridge.clone(),
+                                        sp_rest_consent_scope,
+                                    });
                                 }
                                 Err((code, _)) if code == "needs_sharepoint_consent" => {
                                     return ResolveStep::NeedsConsent {
@@ -1170,9 +2571,13 @@ impl Accounts {
                     })
                     .await;
 
-                // Step 2: On UI thread, handle incremental SharePoint consent or create library profiles.
+                // Step 2: On UI thread, prepare library data dirs and bridges WITHOUT adding
+                // un-onboarded library entities to `this.list` yet (prevents half-configured
+                // "Add library" tabs from appearing in the sidebar during Phase 2 indexing).
                 struct MigrationTarget {
-                    entity: Entity<AppState>,
+                    /// Existing workspace entity, or `None` for a newly created SharePoint library
+                    /// that will be added to `this.list` only once Phase 4 mounts it cleanly.
+                    entity: Option<Entity<AppState>>,
                     data_dir: PathBuf,
                     bridge: Arc<dyn EngineClient>,
                     host: Arc<dyn Host>,
@@ -1181,32 +2586,53 @@ impl Accounts {
                 let targets_res: Result<Vec<MigrationTarget>, Option<String>> = this
                     .update(cx, |this, cx| {
                         let resolved_libs = match resolved_step {
+                            ResolveStep::Cancelled => {
+                                this.migration.reset_active_run();
+                                this.shown().update(cx, |s, cx| {
+                                    s.busy = false;
+                                    s.report(Ok(t!("wizard.batch_cancelled").into_owned()), cx);
+                                });
+                                cx.notify();
+                                return Err(None);
+                            }
                             ResolveStep::NeedsConsent { owner_email } => {
-                                this.migration.running = false;
-                                this.migration.phase_status = None;
+                                this.migration.reset_active_run();
                                 this.shown().update(cx, |s, cx| {
                                     s.busy = false;
                                     let msg = t!("library.needs_consent", account = owner_email.clone()).into_owned();
                                     s.report(Ok(msg), cx);
                                 });
-                                if let Some(owner_entity) = this.list.iter().find(|e| {
-                                    let s = e.read(cx);
-                                    !s.auth.library
-                                        && s.auth
-                                            .account
-                                            .as_ref()
-                                            .is_some_and(|a| a.email.eq_ignore_ascii_case(&owner_email))
-                                }) {
+                                if let Some(owner_entity) = this
+                                    .list
+                                    .iter()
+                                    .find(|e| {
+                                        let s = e.read(cx);
+                                        !s.auth.library
+                                            && s.auth
+                                                .account
+                                                .as_ref()
+                                                .is_some_and(|a| a.email.eq_ignore_ascii_case(&owner_email))
+                                    })
+                                    .cloned()
+                                {
+                                    let start_sign_in_seq = owner_entity.read(cx).auth.sign_in_seq;
+                                    this.migration.active_auth = Some(ActiveMigrationAuth {
+                                        entity: owner_entity.clone(),
+                                        expected_email: Some(owner_email.clone()),
+                                        start_sign_in_seq,
+                                    });
                                     owner_entity.update(cx, |s, cx| {
                                         s.sign_in_with_hint(Some(bd_ffi::SHAREPOINT_SCOPES), Some(&owner_email), cx);
                                     });
+                                    if owner_entity.read(cx).busy {
+                                        this.migration.pending_resume = Some(resume_folder_name.clone());
+                                    }
                                 }
                                 cx.notify();
                                 return Err(None);
                             }
                             ResolveStep::Err(msg) => {
-                                this.migration.running = false;
-                                this.migration.phase_status = None;
+                                this.migration.reset_active_run();
                                 this.shown().update(cx, |s, cx| {
                                     s.busy = false;
                                     s.report(Err(msg.clone()), cx);
@@ -1217,40 +2643,42 @@ impl Accounts {
                             ResolveStep::Resolved(v) => v,
                         };
 
-                        let mut targets: Vec<MigrationTarget> = Vec::new();
-                        // Match Personal/Business drives to their signed-in accounts.
-                        for drive in &od_drives {
-                            let matched = drive
-                                .email
-                                .as_deref()
-                                .and_then(|e| signed_accounts.iter().find(|a| a.email.eq_ignore_ascii_case(e)))
-                                .or_else(|| {
-                                    let want_personal = drive.kind == Some(DetectedDriveKind::Personal);
-                                    signed_accounts.iter().find(|a| a.personal == want_personal)
-                                })
-                                .or_else(|| signed_accounts.first());
-                            if let Some(acc) = matched {
-                                if !targets.iter().any(|t| t.data_dir == acc.data_dir) {
-                                    targets.push(MigrationTarget {
-                                        entity: acc.entity.clone(),
-                                        data_dir: acc.data_dir.clone(),
-                                        bridge: acc.bridge.clone(),
-                                        host: acc.host.clone(),
-                                        drive: drive.clone(),
-                                    });
+                        let mut targets: Vec<MigrationTarget> = matched_od_targets
+                            .into_iter()
+                            .map(|m| MigrationTarget {
+                                entity: Some(m.payload.entity),
+                                data_dir: m.data_dir,
+                                bridge: m.payload.bridge,
+                                host: m.payload.host,
+                                drive: m.drive,
+                            })
+                            .collect();
+
+                        // Create or reuse SharePoint library data dirs & bridges off-list until mounted.
+                        let mut pending_sp_consents: Vec<(Arc<dyn EngineClient>, String, String)> = Vec::new();
+                        for resolved in resolved_libs {
+                            let ResolvedSpLib {
+                                drive,
+                                lib,
+                                owner_dir,
+                                owner_bridge,
+                                sp_rest_consent_scope,
+                            } = resolved;
+                            if let Some(scope) = sp_rest_consent_scope {
+                                if !pending_sp_consents
+                                    .iter()
+                                    .any(|(_, _, existing)| existing.eq_ignore_ascii_case(&scope))
+                                {
+                                    pending_sp_consents.push((owner_bridge, lib.email.clone(), scope));
                                 }
                             }
-                        }
-
-                        // Create or reuse SharePoint library profiles (sharing owning account's token.json).
-                        for (drive, lib, owner_dir) in resolved_libs {
                             let existing_dir = bd_ffi::library::find(&root, &lib.list_id);
                             if let Some(dir) = existing_dir {
                                 if let Some((_, entity, bridge, host)) =
                                     existing_libraries.iter().find(|(d, _, _, _)| d == &dir)
                                 {
                                     targets.push(MigrationTarget {
-                                        entity: entity.clone(),
+                                        entity: Some(entity.clone()),
                                         data_dir: dir,
                                         bridge: bridge.clone(),
                                         host: host.clone(),
@@ -1258,12 +2686,37 @@ impl Accounts {
                                     });
                                     continue;
                                 }
+                                // Library profile dir already exists on disk (e.g. from a cancelled prior
+                                // attempt whose SQLite delta progress we can resume!): open its bridge directly.
+                                if let Some(lib_host) = this.host.for_account(&dir) {
+                                    let _ = lib_host.set_folder_name(&lib.title);
+                                    match bd_ffi::Bridge::open_with_policy(&dir, lib_host.policy()) {
+                                        Ok(bridge) => {
+                                            targets.push(MigrationTarget {
+                                                entity: None,
+                                                data_dir: dir,
+                                                bridge: Arc::new(Arc::new(bridge)),
+                                                host: lib_host,
+                                                drive,
+                                            });
+                                            continue;
+                                        }
+                                        Err(e) => {
+                                            this.migration.reset_active_run();
+                                            this.shown().update(cx, |s, cx| {
+                                                s.busy = false;
+                                                s.report(Err(e.clone()), cx);
+                                            });
+                                            cx.notify();
+                                            return Err(Some(e));
+                                        }
+                                    }
+                                }
                             }
                             let dir = match bd_ffi::library::create(&root, &owner_dir, &lib) {
                                 Ok(d) => d,
                                 Err(e) => {
-                                    this.migration.running = false;
-                                    this.migration.phase_status = None;
+                                    this.migration.reset_active_run();
                                     this.shown().update(cx, |s, cx| {
                                         s.busy = false;
                                         s.report(Err(e.clone()), cx);
@@ -1275,8 +2728,7 @@ impl Accounts {
                             let Some(lib_host) = this.host.for_account(&dir) else {
                                 let _ = bd_ffi::profiles::remove(&dir);
                                 let err = t!("error.not_on_this_system").into_owned();
-                                this.migration.running = false;
-                                this.migration.phase_status = None;
+                                this.migration.reset_active_run();
                                 this.shown().update(cx, |s, cx| {
                                     s.busy = false;
                                     s.report(Err(err.clone()), cx);
@@ -1285,23 +2737,98 @@ impl Accounts {
                                 return Err(Some(err));
                             };
                             let _ = lib_host.set_folder_name(&lib.title);
-                            let shared = this.global.shared_snapshot();
-                            let entity = cx.new(|cx| AppState::new(lib_host.clone(), shared, cx));
-                            this.global
-                                .register_account(entity.entity_id(), entity.read(cx).auth.data_path.as_ref());
-                            this._watchers.push(Self::watch_account(&entity, cx));
-                            this.list.push(entity.clone());
-                            if let Some(bridge) = entity.read(cx).bridge() {
-                                targets.push(MigrationTarget {
-                                    entity,
-                                    data_dir: dir,
-                                    bridge,
-                                    host: lib_host,
-                                    drive,
+                            let bridge: Arc<dyn EngineClient> =
+                                match bd_ffi::Bridge::open_with_policy(&dir, lib_host.policy()) {
+                                    Ok(bridge) => Arc::new(Arc::new(bridge)),
+                                    Err(e) => {
+                                        let _ = bd_ffi::profiles::remove(&dir);
+                                        this.migration.reset_active_run();
+                                        this.shown().update(cx, |s, cx| {
+                                            s.busy = false;
+                                            s.report(Err(e.clone()), cx);
+                                        });
+                                        cx.notify();
+                                        return Err(Some(e));
+                                    }
+                                };
+                            targets.push(MigrationTarget {
+                                entity: None,
+                                data_dir: dir,
+                                bridge,
+                                host: lib_host,
+                                drive,
+                            });
+                        }
+
+                        // Mark every existing target entity busy and arm per-drive live progress.
+                        for target in &targets {
+                            if let Some(ref entity) = target.entity {
+                                entity.update(cx, |s, cx| {
+                                    s.busy = true;
+                                    s.status = Status::info(t!("wizard.batch_indexing"));
+                                    cx.notify();
                                 });
                             }
                         }
+                        if let Err(err) = crate::migration_tx::validate_unique_data_dirs(
+                            targets.iter().map(|t| (t.data_dir.as_path(), t.drive.label.as_str())),
+                        ) {
+                            this.migration.reset_active_run();
+                            for target in &targets {
+                                if let Some(ref entity) = target.entity {
+                                    entity.update(cx, |s, cx| {
+                                        s.busy = false;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                            this.shown().update(cx, |s, cx| {
+                                s.busy = false;
+                                s.report(Err(err.clone()), cx);
+                            });
+                            cx.notify();
+                            return Err(Some(err));
+                        }
+                        let progress_drives: Vec<MigrationDriveProgress> = targets
+                            .iter()
+                            .map(|t| MigrationDriveProgress {
+                                label: t.drive.label.clone(),
+                                folder: t.drive.folder.clone(),
+                                is_sharepoint: t.drive.kind == Some(DetectedDriveKind::SharePointLibrary),
+                                stage: MigrationDriveStage::Indexing { items: 0, total: 0 },
+                            })
+                            .collect();
                         this.migration.phase_status = Some(t!("wizard.batch_indexing").into_owned());
+                        this.migration.progress = Some(MigrationProgress {
+                            phase: MigrationOverallPhase::Indexing,
+                            drives: progress_drives,
+                            cancellable: true,
+                            cancelling: cancel_flag.load(std::sync::atomic::Ordering::Relaxed),
+                        });
+                        this.migration.cancel_bridges = targets.iter().map(|t| t.bridge.clone()).collect();
+                        // If SharePoint REST (`AllSites.Read`) has not been consented yet, trigger
+                        // the non-blocking one-time browser consent (same as "Add SharePoint") so
+                        // `ItemCount` turns the progress bar determinate as soon as consent completes.
+                        if !pending_sp_consents.is_empty() {
+                            let client_id = this.host.client_id();
+                            if !client_id.is_empty() {
+                                let sp_bridges: Vec<Arc<dyn EngineClient>> = targets
+                                    .iter()
+                                    .filter(|t| t.drive.kind == Some(DetectedDriveKind::SharePointLibrary))
+                                    .map(|t| t.bridge.clone())
+                                    .collect();
+                                for (owner_bridge, login_hint, scope) in pending_sp_consents {
+                                    Self::spawn_sp_rest_consent(
+                                        client_id.clone(),
+                                        owner_bridge,
+                                        login_hint,
+                                        scope,
+                                        sp_bridges.clone(),
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
                         this.shown().update(cx, |s, cx| {
                             s.status = Status::info(t!("wizard.batch_indexing"));
                             cx.notify();
@@ -1315,92 +2842,177 @@ impl Accounts {
                     return;
                 };
 
-                // Step 3 (Phase 2, 3, 4 on background thread):
-                // - Phase 2: Sequential Graph delta enumeration into SQLite while OneDrive stays active.
-                // - Phase 3: Stop OneDrive ONCE (only after all Phase 2 indexing finishes, and only if permitted).
-                // - Phase 4: In-place batch takeover per selected root (Windows/Linux) or parallel mount (macOS).
-                let bg_targets: Vec<_> = targets
-                    .iter()
-                    .map(|t| (t.data_dir.clone(), t.bridge.clone(), t.host.clone(), t.drive.clone()))
-                    .collect();
-                let primary_bridge = primary.read_with(cx, |s, _| s.bridge());
-
-                let batch_result = cx
-                    .background_spawn(async move {
-                        // Apply primary-only imported settings and launch_at_login.
-                        if let (Some(found), Some(bridge)) = (&import_found, &primary_bridge) {
-                            let mut prefs = primary_prefs;
-                            if found.download_limit_kbps > 0 {
-                                prefs.download_limit_kbps = found.download_limit_kbps;
-                            }
-                            if found.upload_limit_kbps > 0 {
-                                prefs.upload_limit_kbps = found.upload_limit_kbps;
-                            }
-                            for pattern in found.exclude.iter().filter_map(|p| bd_ffi::prefs::normalize_pattern(p)) {
-                                if !prefs.exclude.contains(&pattern) {
-                                    prefs.exclude.push(pattern);
+                // Shared live phase + per-drive progress state updated from the background worker
+                // and mirrored onto `Accounts::migration.progress` every 350 ms for smooth UI updates.
+                let shared_progress = Arc::new(std::sync::Mutex::new(MigrationProgress {
+                    phase: MigrationOverallPhase::Indexing,
+                    drives: targets
+                        .iter()
+                        .map(|t| MigrationDriveProgress {
+                            label: t.drive.label.clone(),
+                            folder: t.drive.folder.clone(),
+                            is_sharepoint: t.drive.kind == Some(DetectedDriveKind::SharePointLibrary),
+                            stage: MigrationDriveStage::Indexing { items: 0, total: 0 },
+                        })
+                        .collect(),
+                    cancellable: true,
+                    cancelling: cancel_flag.load(std::sync::atomic::Ordering::Relaxed),
+                }));
+                let poll_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                {
+                    let poll_this = this.clone();
+                    let poll_progress = shared_progress.clone();
+                    let poll_done_flag = poll_done.clone();
+                    let poll_cancel = cancel_flag.clone();
+                    let poll_bridges: Vec<Arc<dyn EngineClient>> = targets.iter().map(|t| t.bridge.clone()).collect();
+                    cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| loop {
+                        cx.background_executor().timer(Duration::from_millis(350)).await;
+                        if poll_done_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let bridges_for_tick = poll_bridges.clone();
+                        let readings: Vec<(u64, u64)> = cx
+                            .background_spawn(async move {
+                                bridges_for_tick
+                                    .iter()
+                                    .map(|b| {
+                                        crate::state::call(b.as_ref(), "progress", serde_json::json!({}))
+                                            .ok()
+                                            .map(|r| {
+                                                (r["reading"].as_u64().unwrap_or(0), r["total"].as_u64().unwrap_or(0))
+                                            })
+                                            .unwrap_or((0, 0))
+                                    })
+                                    .collect()
+                            })
+                            .await;
+                        let snapshot = {
+                            let mut guard = poll_progress.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.cancelling = poll_cancel.load(std::sync::atomic::Ordering::Relaxed);
+                            for (idx, (items, total)) in readings.into_iter().enumerate() {
+                                if let Some(d) = guard.drives.get_mut(idx) {
+                                    if matches!(d.stage, MigrationDriveStage::Indexing { .. }) {
+                                        d.stage = MigrationDriveStage::Indexing { items, total };
+                                    }
                                 }
                             }
-                            let _ =
-                                crate::state::call(bridge.as_ref(), "set_prefs", serde_json::json!({ "prefs": prefs }));
-                        }
-                        let launch = if set_launch {
-                            primary_host.set_launch_at_login(true).unwrap_or(false)
-                        } else {
-                            primary_host.launch_at_login()
+                            guard.clone()
                         };
-
-                        // Phase 2: Sequential delta enumeration across all selected drives while OneDrive stays active.
-                        for (_, bridge, _, _) in &bg_targets {
-                            crate::state::call(bridge.as_ref(), "refresh", serde_json::json!({}))?;
+                        let keep_going = poll_this
+                            .update(cx, |this, cx| {
+                                if !this.migration.running {
+                                    return false;
+                                }
+                                this.migration.progress = Some(snapshot);
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
                         }
-
-                        // Phase 3: Stop OneDrive ONCE if permitted.
-                        let mut stopped_onedrive = false;
-                        if allow_stop_onedrive {
-                            if do_in_place {
-                                primary_host.stop_onedrive()?;
-                                stopped_onedrive = true;
-                            } else if primary_host.stop_onedrive().is_ok() {
-                                stopped_onedrive = true;
-                            }
-                        }
-
-                        // Phase 4: Take over every eligible selected root in-place, or mount side-by-side / macOS parallel.
-                        let mut summaries: Vec<TakeoverSummary> = Vec::new();
-                        for (data_dir, _, host, drive) in &bg_targets {
-                            if do_in_place
-                                && stopped_onedrive
-                                && drive.can_take_over_in_place
-                                && host.supports_in_place_takeover()
-                            {
-                                let summary =
-                                    host.take_over_onedrive_folder_without_stopping(&drive.folder, data_dir)?;
-                                summaries.push(summary);
-                            } else if choices.folder {
-                                host.set_folder(true)?;
-                            }
-                        }
-                        if !is_secondary {
-                            primary_host.take_sync_links();
-                        }
-
-                        let onedrive = primary_host.find_onedrive();
-                        let onedrive_stopped = primary_host.onedrive_stopped();
-                        Ok::<_, String>((launch, onedrive, onedrive_stopped, summaries))
                     })
-                    .await;
+                    .detach();
+                }
 
-                // Step 4: Update UI state across all accounts.
+                // Step 3 (Phase 1, 2, 3, 4 on background thread via shared migration pipeline):
+                // - Phase 1 & 2: Per-target settings import, parallel Graph delta enumeration,
+                //   Linux sync_list resolution, and account-scoped selective sync exclusions.
+                // - Phase 3 & 4: Transactional journaled batch takeover (stop once -> takeover
+                //   without stopping, rolling back earlier roots & restoring OneDrive on failure)
+                //   or side-by-side (mount -> macOS unsynced copy -> Windows KFM -> gated stop).
+                let target_specs: Vec<MigrationTargetSpec> = targets
+                    .iter()
+                    .map(|t| {
+                        let (initial_prefs, is_library, account_email, account_personal) = match &t.entity {
+                            Some(entity) => entity.read_with(cx, |s, _| {
+                                let email = s
+                                    .auth
+                                    .account
+                                    .as_ref()
+                                    .map(|a| a.email.to_string())
+                                    .filter(|e| !e.is_empty())
+                                    .or_else(|| t.drive.email.clone());
+                                let personal = s.auth.account.as_ref().map(|a| a.personal).or(match t.drive.kind {
+                                    Some(DetectedDriveKind::Personal) => Some(true),
+                                    Some(DetectedDriveKind::Business) => Some(false),
+                                    _ => None,
+                                });
+                                ((*s.transfers.prefs).clone(), s.auth.library, email, personal)
+                            }),
+                            None => (Prefs::default(), true, t.drive.email.clone(), Some(false)),
+                        };
+                        let is_sp = is_library || t.drive.kind == Some(DetectedDriveKind::SharePointLibrary);
+                        let takeover_drive =
+                            (do_in_place && t.drive.can_take_over_in_place && t.host.supports_in_place_takeover())
+                                .then(|| t.drive.clone());
+                        MigrationTargetSpec {
+                            bridge: t.bridge.clone(),
+                            host: t.host.clone(),
+                            initial_prefs,
+                            selected_drive: Some(t.drive.clone()),
+                            takeover_drive,
+                            is_library: is_sp,
+                            account_email,
+                            account_personal,
+                            import_settings,
+                            enable_folder: choices.folder,
+                            audit_unsynced: can_audit_unsynced && !is_sp,
+                            copy_unsynced_files: choices.copy_unsynced_files && !is_sp,
+                        }
+                    })
+                    .collect();
+
+                let run_config = MigrationRunConfig {
+                    root: Some(root.clone()),
+                    primary_host: primary_host.clone(),
+                    found: Some(found.clone()),
+                    set_launch_at_login: set_launch,
+                    do_in_place,
+                    allow_stop_onedrive: allow_stop_in_pipeline,
+                    migrate_folders,
+                    coordinated_batch_takeover: true,
+                    take_sync_links: !is_secondary,
+                    skip_perms_on_refresh: true,
+                    parallel_phase2: true,
+                    progress: Some(shared_progress.clone()),
+                    cancel_flag: Some(cancel_flag.clone()),
+                };
+
+                let batch_result = cx
+                    .background_spawn(async move { run_migration_pipeline(run_config, target_specs) })
+                    .await;
+                poll_done.store(true, std::sync::atomic::Ordering::Relaxed);
+
+                // Step 4: Update UI state across all accounts and attach newly mounted SharePoint libraries.
                 let _ = this.update(cx, |this, cx| {
-                    this.migration.running = false;
-                    this.migration.phase_status = None;
+                    this.migration.reset_active_run();
                     match batch_result {
-                        Ok((launch, onedrive, onedrive_stopped, summaries)) => {
+                        Ok(MigrationRunOutcome::Completed {
+                            launch,
+                            targets: target_outcomes,
+                            primary_host_state,
+                            primary_migrated_folders,
+                            migrate_result,
+                            unsynced_result,
+                            onedrive_err,
+                            onedrive_kept_running,
+                            total_unsynced_copied,
+                        }) => {
                             let total_migrated = targets.len();
+                            let summaries: Vec<&TakeoverSummary> = target_outcomes
+                                .iter()
+                                .filter_map(|o| o.takeover_summary.as_ref())
+                                .collect();
                             let total_kept_bytes: u64 = summaries.iter().map(|s| s.hydrated_kept_bytes).sum();
-                            let total_pins: usize = summaries.iter().map(|s| s.pins_restored).sum();
-                            let notice_msg = if !summaries.is_empty() {
+                            let total_pins: usize = summaries.iter().map(|s| s.pins_queued).sum();
+                            let migration_outcome = format_migration_outcome(
+                                migrate_result.as_ref(),
+                                unsynced_result.as_ref(),
+                                onedrive_err.as_deref(),
+                                onedrive_kept_running,
+                            );
+                            let base_msg = if !summaries.is_empty() {
                                 t!(
                                     "wizard.batch_takeover_done",
                                     count = summaries.len(),
@@ -1408,41 +3020,105 @@ impl Accounts {
                                     pins = total_pins
                                 )
                                 .into_owned()
+                            } else if total_unsynced_copied > 0 {
+                                t!("status.unsynced_copied", count = total_unsynced_copied).into_owned()
                             } else {
                                 t!("wizard.batch_done", count = total_migrated).into_owned()
                             };
-                            for target in &targets {
-                                target.entity.update(cx, |s, cx| {
+                            let status_msg = migration_outcome.status.unwrap_or_else(|| base_msg.clone());
+                            let notice = match migration_outcome.error {
+                                Some(err) => Status::error(err),
+                                None => Status::info(base_msg),
+                            };
+                            let sync_time = now();
+                            for (target, outcome) in targets.iter().zip(target_outcomes) {
+                                let entity = match &target.entity {
+                                    Some(existing) => existing.clone(),
+                                    None => {
+                                        let shared = this.global.shared_snapshot();
+                                        let created = cx.new(|cx| AppState::new(target.host.clone(), shared, cx));
+                                        this.global.register_account(
+                                            created.entity_id(),
+                                            created.read(cx).auth.data_path.as_ref(),
+                                        );
+                                        this._watchers.push(Self::watch_account(&created, cx));
+                                        this.list.push(created.clone());
+                                        created
+                                    }
+                                };
+                                entity.update(cx, |s, cx| {
                                     s.busy = false;
                                     s.settings.onboarded = true;
                                     s.settings.save();
-                                    s.sync.folder_enabled = s.host.folder_enabled().or(s.sync.folder_enabled);
-                                    s.sync.folder_name = s.host.folder_name().map(Into::into);
-                                    s.migration.takeover_active = s.host.takeover_active();
-                                    s.migration.onedrive_stopped = onedrive_stopped;
-                                    s.migration.onedrive = onedrive.clone();
-                                    s.status = Status::info(notice_msg.clone());
+                                    if let Some(account) = outcome.loaded_account {
+                                        s.auth.account = Some(account);
+                                    }
+                                    s.transfers.prefs = Arc::new(outcome.prefs);
+                                    s.sync_host_takeover_state(outcome.host_state);
+                                    s.migration.migrated_folders = outcome.migrated_folders;
+                                    s.sync.last_sync = Some(sync_time.clone());
+                                    s.status = Status::info(status_msg.clone());
                                     cx.notify();
                                 });
                             }
                             this.first().update(cx, |s, cx| {
                                 s.busy = false;
                                 s.updates.launch_at_login = launch;
-                                s.migration.takeover_active = s.host.takeover_active();
-                                s.migration.onedrive_stopped = onedrive_stopped;
-                                s.migration.onedrive = onedrive.clone();
-                                s.sync.notice = Some(Status::info(notice_msg.clone()));
+                                s.sync_host_takeover_state(primary_host_state);
+                                s.migration.migrated_folders = primary_migrated_folders;
+                                s.sync.notice = Some(notice.clone());
                                 cx.notify();
                             });
                             this.shown().update(cx, |s, cx| {
                                 s.busy = false;
                                 s.settings.onboarded = true;
                                 s.settings.save();
-                                s.sync.notice = Some(Status::info(notice_msg.clone()));
+                                s.sync.notice = Some(notice.clone());
                                 cx.notify();
                             });
                         }
+                        Ok(MigrationRunOutcome::TakeoverFailed { error, host_state }) => {
+                            for target in &targets {
+                                if let Some(ref entity) = target.entity {
+                                    entity.update(cx, |s, cx| {
+                                        s.busy = false;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                            this.shown().update(cx, |s, cx| {
+                                s.busy = false;
+                                s.sync_host_takeover_state(host_state);
+                                s.report(Err(error.clone()), cx);
+                            });
+                        }
+                        Ok(MigrationRunOutcome::Cancelled) => {
+                            for target in &targets {
+                                if let Some(ref entity) = target.entity {
+                                    entity.update(cx, |s, cx| {
+                                        s.busy = false;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                            this.shown().update(cx, |s, cx| {
+                                s.busy = false;
+                                s.report(Ok(t!("wizard.batch_cancelled").into_owned()), cx);
+                            });
+                        }
                         Err(e) => {
+                            let onedrive = this.host.find_onedrive_status();
+                            let stopped = this.host.onedrive_stopped();
+                            for entity in &this.list {
+                                entity.update(cx, |s, cx| {
+                                    s.busy = false;
+                                    s.migration.onedrive = onedrive.clone();
+                                    s.migration.onedrive_stopped = stopped;
+                                    s.migration.takeover_active = s.host.takeover_active();
+                                    s.sync.folder_enabled = s.host.folder_enabled().or(s.sync.folder_enabled);
+                                    cx.notify();
+                                });
+                            }
                             this.shown().update(cx, |s, cx| {
                                 s.busy = false;
                                 s.report(Err(e.clone()), cx);
@@ -1510,53 +3186,54 @@ impl Accounts {
 
         cx.spawn(
             async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
-                let res = cx
+                let outcome = cx
                     .background_spawn(async move {
-                        // 1. Unregister & clean up every taken-over BetterDrive root without relaunching OneDrive yet.
-                        for (_, host) in &hosts_to_revert {
-                            host.revert_takeover_root_only()?;
-                        }
-                        // 2. Clear the shared multi-root takeover journal.
-                        crate::takeover_journal::clear_journal(&root);
-                        // 3. Restore OneDrive SyncEngines, NavPane, autostart, and relaunch OneDrive ONCE.
-                        if primary_host.onedrive_stopped() {
-                            primary_host.restore_onedrive()?;
-                        }
-                        let onedrive = primary_host.find_onedrive();
+                        let revert = crate::migration_tx::revert_roots_best_effort(
+                            &root,
+                            &hosts_to_revert,
+                            primary_host.as_ref(),
+                            true,
+                        );
+                        let onedrive = primary_host.find_onedrive_status();
                         let stopped = primary_host.onedrive_stopped();
                         let migrated = primary_host.migrated_folders();
-                        Ok::<_, String>((onedrive, stopped, migrated))
+                        (revert, onedrive, stopped, migrated)
                     })
                     .await;
 
                 let _ = this.update(cx, |this, cx| {
                     this.migration.running = false;
-                    match res {
-                        Ok((onedrive, stopped, migrated)) => {
-                            let msg = t!("status.onedrive_restored").into_owned();
-                            for entity in &this.list {
-                                entity.update(cx, |s, cx| {
-                                    s.busy = false;
-                                    s.migration.onedrive = onedrive.clone();
-                                    s.migration.onedrive_stopped = stopped;
-                                    s.migration.takeover_active = s.host.takeover_active();
-                                    s.sync.folder_enabled = s.host.folder_enabled().or(s.sync.folder_enabled);
-                                    s.migration.migrated_folders = migrated.clone();
-                                    s.status = Status::info(msg.clone());
-                                    cx.notify();
-                                });
-                            }
-                            this.first().update(cx, |s, cx| {
-                                s.sync.notice = Some(Status::info(msg.clone()));
+                    let (revert, onedrive, stopped, migrated) = outcome;
+                    for entity in &this.list {
+                        entity.update(cx, |s, cx| {
+                            s.busy = false;
+                            s.migration.onedrive = onedrive.clone();
+                            s.migration.onedrive_stopped = stopped;
+                            s.migration.takeover_active = s.host.takeover_active();
+                            s.sync.folder_enabled = s.host.folder_enabled().or(s.sync.folder_enabled);
+                            s.sync.folder_name = s.host.folder_name().map(Into::into);
+                            s.sync.folder_place = crate::state::place_of(s.host.as_ref());
+                            s.migration.migrated_folders = migrated.clone();
+                            cx.notify();
+                        });
+                    }
+                    if revert.is_clean() && !this.any_takeover_active(cx) {
+                        let msg = t!("status.onedrive_restored").into_owned();
+                        for entity in &this.list {
+                            entity.update(cx, |s, cx| {
+                                s.status = Status::info(msg.clone());
                                 cx.notify();
                             });
                         }
-                        Err(e) => {
-                            this.first().update(cx, |s, cx| {
-                                s.busy = false;
-                                s.report(Err(e.clone()), cx);
-                            });
-                        }
+                        this.first().update(cx, |s, cx| {
+                            s.sync.notice = Some(Status::info(msg.clone()));
+                            cx.notify();
+                        });
+                    } else {
+                        let err = crate::migration_tx::format_partial_revert_error(&revert);
+                        this.first().update(cx, |s, cx| {
+                            s.report(Err(err.clone()), cx);
+                        });
                     }
                     this.sync_tray(cx);
                     cx.notify();
@@ -1881,6 +3558,54 @@ impl Accounts {
         .detach();
     }
 
+    /// Removes a forgotten profile directory, retrying asynchronously in the background
+    /// if a recently-cancelled worker task briefly still holds SQLite handles open on Windows.
+    fn remove_profile_dir_with_retry(dir: PathBuf, context: &'static str, cx: &mut Context<Self>) {
+        match try_remove_profile_dir(&dir) {
+            Ok(()) => {}
+            Err(err) => {
+                tracing::debug!(
+                    dir = %dir.display(),
+                    context,
+                    error = %err,
+                    "retrying profile directory removal in background"
+                );
+                cx.spawn(async move |_, cx| {
+                    const MAX_ATTEMPTS: usize = 20;
+                    for attempt in 1..=MAX_ATTEMPTS {
+                        cx.background_executor().timer(Duration::from_millis(150)).await;
+                        let target = dir.clone();
+                        let res = cx
+                            .background_spawn(async move { try_remove_profile_dir(&target) })
+                            .await;
+                        match res {
+                            Ok(()) => {
+                                tracing::debug!(
+                                    dir = %dir.display(),
+                                    context,
+                                    attempt,
+                                    "removed profile directory after retry"
+                                );
+                                return;
+                            }
+                            Err(retry_err) if attempt == MAX_ATTEMPTS => {
+                                tracing::warn!(
+                                    dir = %dir.display(),
+                                    context,
+                                    attempts = MAX_ATTEMPTS,
+                                    error = %retry_err,
+                                    "failed to remove profile directory"
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
     /// Takes a further account out of the window and forgets its data. The
     /// caller has already removed its folder and signed it out.
     pub fn forget(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1888,17 +3613,35 @@ impl Accounts {
             return;
         }
         let state = self.list.remove(index);
+        if self
+            .migration
+            .active_auth
+            .as_ref()
+            .is_some_and(|active| active.entity == state)
+        {
+            self.migration.active_auth = None;
+            self.migration.pending_resume = None;
+        }
         self.global.unregister_account(state.entity_id());
         if index < self._watchers.len() {
             drop(self._watchers.remove(index));
         }
-        let dir = state.read(cx).host.data_dir().ok();
-        let was_enabled = state.read(cx).sync.folder_enabled == Some(true);
-        let host = state.read(cx).host.clone();
-        state.update(cx, |s, cx| s.cancel_sign_in(cx));
+        let (dir, folder_path, was_enabled, host) = {
+            let s = state.read(cx);
+            (
+                s.host.data_dir().ok(),
+                s.host.folder_path(),
+                s.sync.folder_enabled == Some(true),
+                s.host.clone(),
+            )
+        };
+        state.update(cx, |s, cx| s.close_for_forget(cx));
         if was_enabled {
             if let Err(err) = host.set_folder(false) {
                 tracing::warn!(error = %err, "failed to disable folder while forgetting account");
+            }
+            if let Some(folder) = folder_path {
+                let _ = std::fs::remove_dir(&folder);
             }
         }
         host.stop();
@@ -1927,18 +3670,17 @@ impl Accounts {
                     );
                 }
             }
-            if let Err(err) = bd_ffi::profiles::remove(&dir) {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    error = %err,
-                    "failed to remove profile directory while forgetting account"
-                );
-            }
+            Self::remove_profile_dir_with_retry(dir, "forgetting account", cx);
         }
         if self.current >= self.list.len() || self.current == index {
             self.current = 0;
         } else if self.current > index {
             self.current -= 1;
+        }
+        if self.list.len() <= 1 {
+            self.folder_import = None;
+            self.folder_import_error = None;
+            self.pending_folder_import_resume = false;
         }
         self.sync_tray(cx);
         cx.notify();
@@ -2019,7 +3761,7 @@ mod tests {
         assert_eq!(remaining.len(), 3);
         assert!(remaining.iter().all(|d| d.folder != Path::new("/tmp/OneDrive")));
 
-        let mut orch = MigrationOrchestrator::default();
+        let mut orch: MigrationOrchestrator = MigrationOrchestrator::default();
         assert!(orch.all_selected(&drives));
         assert_eq!(orch.selected_drives(&drives).len(), 4);
 
@@ -2033,6 +3775,157 @@ mod tests {
         assert!(should_stop_onedrive(false, true, true));
         assert!(should_stop_onedrive(true, false, true));
         assert!(!should_stop_onedrive(true, true, false));
+    }
+
+    #[test]
+    fn migration_auth_waits_for_account_load_then_resumes_and_clears() {
+        let mut orch = MigrationOrchestrator::<usize> {
+            active_auth: Some(ActiveMigrationAuth {
+                entity: 1,
+                expected_email: Some("alice@contoso.com".into()),
+                start_sign_in_seq: 0,
+            }),
+            pending_resume: Some(Some("BetterDrive".into())),
+            ..Default::default()
+        };
+
+        // While OAuth is running or waiting on browser/device-code prompt, stay pending.
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: true,
+                signed_in: false,
+                sign_in_seq: 0,
+                account_email: None,
+                has_login_prompt: true,
+                failed: false,
+            }),
+            MigrationAuthTransition::Pending
+        );
+        assert!(orch.pending_resume.is_some());
+
+        // `sign_in_seq` increments before `busy` clears and before `load_account` populates `auth.account`.
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: true,
+                signed_in: true,
+                sign_in_seq: 1,
+                account_email: None,
+                has_login_prompt: false,
+                failed: false,
+            }),
+            MigrationAuthTransition::Pending
+        );
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: false,
+                signed_in: true,
+                sign_in_seq: 1,
+                account_email: None,
+                has_login_prompt: false,
+                failed: false,
+            }),
+            MigrationAuthTransition::Pending
+        );
+        assert!(orch.active_auth.is_some());
+        assert!(orch.pending_resume.is_some());
+
+        // Once `load_account` finishes with matching email (case-insensitive), resume and clear state.
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: false,
+                signed_in: true,
+                sign_in_seq: 1,
+                account_email: Some("ALICE@contoso.com".into()),
+                has_login_prompt: false,
+                failed: false,
+            }),
+            MigrationAuthTransition::Completed {
+                resume_folder: Some(Some("BetterDrive".into())),
+            }
+        );
+        assert!(orch.active_auth.is_none());
+        assert!(orch.pending_resume.is_none());
+    }
+
+    #[test]
+    fn migration_auth_clears_resume_on_cancel_and_error() {
+        // Cancellation clears both pending_resume and active_auth.
+        let mut orch = MigrationOrchestrator::<usize> {
+            active_auth: Some(ActiveMigrationAuth {
+                entity: 2,
+                expected_email: Some("alice@contoso.com".into()),
+                start_sign_in_seq: 3,
+            }),
+            pending_resume: Some(None),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: false,
+                signed_in: false,
+                sign_in_seq: 3,
+                account_email: None,
+                has_login_prompt: false,
+                failed: false,
+            }),
+            MigrationAuthTransition::Cancelled
+        );
+        assert!(orch.active_auth.is_none());
+        assert!(orch.pending_resume.is_none());
+
+        // Sign-in failure clears pending_resume immediately but keeps active_auth so the error stays visible.
+        orch.active_auth = Some(ActiveMigrationAuth {
+            entity: 2,
+            expected_email: Some("alice@contoso.com".into()),
+            start_sign_in_seq: 3,
+        });
+        orch.pending_resume = Some(Some("WorkDrive".into()));
+
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: false,
+                signed_in: false,
+                sign_in_seq: 3,
+                account_email: None,
+                has_login_prompt: false,
+                failed: true,
+            }),
+            MigrationAuthTransition::Failed
+        );
+        assert!(orch.pending_resume.is_none());
+        assert!(orch.active_auth.is_some());
+    }
+
+    #[test]
+    fn migration_auth_clears_resume_on_mismatched_email_to_prevent_retry_loop() {
+        let mut orch = MigrationOrchestrator::<usize> {
+            active_auth: Some(ActiveMigrationAuth {
+                entity: 4,
+                expected_email: Some("alice@contoso.com".into()),
+                start_sign_in_seq: 0,
+            }),
+            pending_resume: Some(None),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            orch.evaluate_active_auth(&AuthProgressSnapshot {
+                busy: false,
+                signed_in: true,
+                sign_in_seq: 1,
+                account_email: Some("bob@contoso.com".into()),
+                has_login_prompt: false,
+                failed: false,
+            }),
+            MigrationAuthTransition::MismatchedEmail {
+                expected: "alice@contoso.com".into(),
+                actual: "bob@contoso.com".into(),
+                had_pending_resume: true,
+            }
+        );
+        assert!(orch.active_auth.is_none());
+        assert!(orch.pending_resume.is_none());
     }
 
     struct FakeAccount {
@@ -2624,5 +4517,26 @@ mod tests {
             !new_body.contains("finished_transfers"),
             "AppState::new must not run unfiltered finished_transfers checks per account"
         );
+    }
+
+    #[test]
+    fn try_remove_profile_dir_allows_missing_and_clears_secondary_slot_for_reuse() {
+        let root = tempfile::tempdir().unwrap();
+        let root_dir = root.path();
+
+        // Missing profile directory is a clean no-op.
+        let missing = bd_ffi::profiles::dir_for_number(root_dir, 9);
+        assert!(try_remove_profile_dir(&missing).is_ok());
+
+        // Creating and removing a secondary slot allows immediate slot reuse.
+        let second = bd_ffi::profiles::add(root_dir).expect("create slot 2");
+        assert_eq!(bd_ffi::profiles::number(&second), 2);
+        std::fs::write(second.join("state.db"), b"sqlite-placeholder").unwrap();
+
+        try_remove_profile_dir(&second).expect("remove secondary slot");
+        assert!(!second.exists());
+
+        let next = bd_ffi::profiles::add(root_dir).expect("reuse slot 2");
+        assert_eq!(next, second);
     }
 }

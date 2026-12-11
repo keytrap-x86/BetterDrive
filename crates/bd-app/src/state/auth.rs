@@ -65,6 +65,7 @@ impl AppState {
                         this.status = this.idle_status();
                         this.update_menu();
                         this.load_account(cx);
+                        this.refresh_total_items(cx);
                         if !this.transfers.prefs.paused && !this.busy {
                             this.refresh(cx);
                         }
@@ -91,6 +92,26 @@ impl AppState {
                 let _ = call(bridge.as_ref(), "login_cancel", json!({}));
             })
             .detach();
+        }
+        cx.notify();
+    }
+
+    /// Synchronously cancels any active sign-in and drops the engine bridge so
+    /// SQLite handles close before the account profile directory is deleted.
+    pub(crate) fn close_for_forget(&mut self, cx: &mut Context<Self>) {
+        self.closed = true;
+        let had_login = self.auth.login_code.is_some() || self.auth.login_uri.is_some() || self.busy;
+        self.auth.login_gen = self.auth.login_gen.wrapping_add(1);
+        self.busy = false;
+        self.auth.login_code = None;
+        self.auth.login_uri = None;
+        self.status = self.idle_status();
+        self.update_menu();
+        if let Some(bridge) = self.bridge.take() {
+            if had_login {
+                let _ = call(bridge.as_ref(), "login_cancel", json!({}));
+            }
+            drop(bridge);
         }
         cx.notify();
     }
@@ -375,6 +396,9 @@ impl AppState {
                         Err(e) => Status::error(e),
                     };
                     this.load_account(cx);
+                    if this.auth.signed_in {
+                        this.refresh_total_items(cx);
+                    }
                     this.update_menu();
                     cx.notify();
                     true
@@ -432,6 +456,7 @@ impl AppState {
                 this.auth.account = None;
                 this.transfers.top_folders = FolderList::Idle;
                 this.sync.last_sync = None;
+                this.sync.total_items = None;
                 this.sync.refusals.clear();
                 this.sync.last_refusal_sig = None;
                 this.sync.folder_enabled = this.host.folder_enabled().or(Some(false));

@@ -34,7 +34,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileAttributesW, SetFileAttributesW, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_READONLY, FILE_DELETE_CHILD, INVALID_FILE_ATTRIBUTES,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -389,29 +389,54 @@ pub fn clear_all_readonly_state(root: &Path) {
     if !root.exists() {
         return;
     }
-    let _ = set_dir_readonly_acl(root, false);
-    let mut stack = vec![root.to_owned()];
-    while let Some(dir) = stack.pop() {
-        let _ = set_dir_readonly_acl(&dir, false);
-        if !crate::windows::is_dir_listed(&dir) {
+    let started = std::time::Instant::now();
+    let mut dirs_visited = 0u64;
+    let mut dirs_unlisted = 0u64;
+    let mut acls_cleared = 0u64;
+    let mut files_cleared = 0u64;
+
+    let mut stack = vec![(root.to_owned(), true)];
+    while let Some((dir, check_listed)) = stack.pop() {
+        if check_listed && !crate::windows::is_dir_listed(&dir) {
+            dirs_unlisted += 1;
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        dirs_visited += 1;
+        if set_dir_readonly_acl(&dir, false) {
+            acls_cleared += 1;
+        }
+        let Ok(entries) = crate::windows::find_dir_entries_with_size(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
+        for (name, attrs, reparse_tag, _) in entries {
+            let is_symlink = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                && (reparse_tag == crate::windows::IO_REPARSE_TAG_SYMLINK
+                    || reparse_tag == crate::windows::IO_REPARSE_TAG_MOUNT_POINT);
+            if is_symlink {
                 continue;
             }
-            let p = entry.path();
-            if ft.is_dir() {
-                stack.push(p);
-            } else if ft.is_file() {
-                let _ = set_file_readonly(&p, false);
+            let p = dir.join(name);
+            if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                match crate::windows::dir_is_populated_from_attr_tag(attrs, reparse_tag) {
+                    Some(true) => stack.push((p, false)),
+                    Some(false) => {
+                        dirs_unlisted += 1;
+                    }
+                    None => stack.push((p, true)),
+                }
+            } else if attrs & FILE_ATTRIBUTE_READONLY != 0 && set_file_readonly(&p, false) {
+                files_cleared += 1;
             }
         }
     }
+    tracing::info!(
+        target: "bd_cloudfiles::acl",
+        op = "clear_all_readonly_state",
+        dirs_visited,
+        dirs_unlisted,
+        acls_cleared,
+        files_cleared,
+        duration_ms = started.elapsed().as_millis() as u64,
+        "cleared read-only state"
+    );
 }

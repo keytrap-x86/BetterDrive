@@ -18,6 +18,8 @@ enum BdAppCommand
   BdAppCommand_Refresh = 1,
   BdAppCommand_OpenFolder = 2,
   BdAppCommand_Quit = 3,
+  BdAppCommand_TogglePause = 4,
+  BdAppCommand_CheckUpdates = 5,
 };
 #ifndef __cplusplus
 typedef int32_t BdAppCommand;
@@ -88,12 +90,12 @@ typedef int32_t BdOneDriveAction;
 typedef int32_t (*BdBookmarkCallback)(void *ctx, const char *root_path);
 
 // Progress callback invoked by Swift during `free_space` and `download_all`.
-typedef void (*BdProgressCallback)(void *ctx,
-                                   uint64_t files,
-                                   uint64_t bytes,
-                                   uint64_t total_files,
-                                   uint64_t total_bytes,
-                                   const char *name);
+typedef void (*BdHostProgressCallback)(void *ctx,
+                                       uint64_t files,
+                                       uint64_t bytes,
+                                       uint64_t total_files,
+                                       uint64_t total_bytes,
+                                       const char *name);
 
 // Cancellation predicate invoked by Swift during `download_all` (non-zero = cancel).
 typedef int32_t (*BdCancelCallback)(void *ctx);
@@ -114,9 +116,11 @@ typedef struct {
   bool (*launched_at_login)(void);
   void (*request_quit_all)(void);
   void (*window_visible)(bool visible);
-  void (*menu)(const char *summary, bool alert);
+  void (*menu)(const char *summary, bool alert, bool paused);
   void (*menu_labels)(const char *show,
                       const char *folder,
+                      const char *pause,
+                      const char *resume,
                       const char *refresh,
                       const char *updates,
                       const char *quit);
@@ -127,9 +131,9 @@ typedef struct {
   bool (*request_cloud_storage_access)(const char *prompt, const char *message);
   char *(*onedrive_inventory)(void);
   int32_t (*with_cloud_storage_access)(BdBookmarkCallback callback, void *ctx);
-  int64_t (*copy_unsynced_files)(const char *source_root,
-                                 const char *domain_id,
-                                 const char *rel_paths_json);
+  char *(*copy_unsynced_files)(const char *source_root,
+                               const char *domain_id,
+                               const char *rel_paths_json);
   void (*notify)(const char *title, const char *body);
   void (*open_folder)(const char *domain_id);
   bool (*open_item)(const char *domain_id, const char *rel_path);
@@ -141,14 +145,14 @@ typedef struct {
   bool (*disk_usage)(const char *domain_id, uint64_t *files, uint64_t *bytes);
   uint64_t (*available_disk_space)(void);
   char *(*free_space)(const char *domain_id,
-                      BdProgressCallback progress_fn,
+                      BdHostProgressCallback progress_fn,
                       void *progress_ctx,
                       uint64_t *bytes_out);
   char *(*free_file)(const char *domain_id, const char *rel_path, uint64_t *bytes_out);
   char *(*download_all)(const char *domain_id,
                         BdCancelCallback cancel_fn,
                         void *cancel_ctx,
-                        BdProgressCallback progress_fn,
+                        BdHostProgressCallback progress_fn,
                         void *progress_ctx,
                         uint64_t *bytes_out);
 } BdHostVTable;
@@ -179,6 +183,9 @@ void bd_app_daemon_set_ui_open(bool open);
 
 // Triggers an immediate background refresh across all accounts from the menu bar.
 void bd_app_daemon_refresh(void);
+
+// Toggles pause/resume across all configured accounts when the headless macOS daemon runs alone.
+void bd_app_daemon_toggle_pause(void);
 
 // Validates an incoming SharePoint "Sync" (`odopen://`) link, persists it for
 // `take_link`, and dispatches `Command::ShowWindow` so `Accounts::open_link` runs.

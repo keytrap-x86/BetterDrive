@@ -95,6 +95,27 @@ char *bd_profile_dir_for_domain(const char *root_dir, const char *domain_id);
 // `domain_id` must be a valid NUL-terminated C string (or null).
 char *bd_domain_default_display_name(const char *domain_id);
 
+// Initializes unified diagnostic logging for external runtimes (such as Swift on macOS).
+// Idempotent: subsequent calls in the same process are no-ops.
+//
+// # Safety
+// `shared_data_dir` and `process_role` must be valid NUL-terminated UTF-8 C strings (or NULL).
+void bd_log_init(const char *shared_data_dir, const char *process_role);
+
+// Emits one structured diagnostic event from an external runtime into BetterDrive's
+// rotating JSONL and human `.log` files.
+//
+// `level`: `0 = trace`, `1 = debug`, `2 = info`, `3 = warn`, `4 = error`.
+//
+// # Safety
+// All non-null string pointers must be valid NUL-terminated UTF-8 C strings.
+void bd_log_event(uint8_t level,
+                  const char *target,
+                  const char *domain_id,
+                  const char *op_id,
+                  const char *message,
+                  const char *fields_json);
+
 // Zero-network C entrypoint for the macOS File Provider extension to query Office
 // co-authoring properties for a local path or item identifier.
 //

@@ -3,17 +3,18 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, Icon};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, rems, AnyElement, Context, FontWeight, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window,
 };
 use rust_i18n::t;
 
 use crate::i18n::Language;
-use crate::settings::Appearance;
+use crate::scale::{MAX_ZOOM_PERCENT, MIN_ZOOM_PERCENT};
+use crate::settings::{Appearance, LogLevel, UiZoom};
 use crate::theme::Tokens;
 use crate::ui::{
-    actions, animated_switch, btn_ghost, btn_primary, btn_secondary, card, detail, disclosure_header, divider, heading,
-    row, section, segmented, state_detail, ButtonCursorExt as _,
+    actions, animated_switch, btn_ghost, btn_icon_compact, btn_primary, btn_secondary, card, detail, disclosure_header,
+    divider, filter_toggle, heading, row, section, segmented, state_detail, ButtonCursorExt as _,
 };
 
 use super::components::{animated_disclosure, issues_url, logo, source_url, text, wordmark};
@@ -113,12 +114,98 @@ impl MainView {
             },
         );
 
+        let ui_zoom = settings.ui_zoom;
+        let system_scale = crate::scale::cached_system_scale(cx);
+        let effective_pct = ui_zoom.effective_percent(system_scale);
+        let shortcut_hint = if cfg!(target_os = "macos") {
+            "⌘ +/-"
+        } else {
+            "Ctrl +/-"
+        };
+        let zoom_detail = if ui_zoom.is_system() {
+            text(t!("zoom.follows_system", pct = effective_pct, shortcut = shortcut_hint))
+        } else {
+            text(t!("zoom.custom", shortcut = shortcut_hint))
+        };
+        let view_zoom_system = cx.entity().clone();
+        let zoom_system_pill = filter_toggle(
+            "text-size-system",
+            text(t!("zoom.system")),
+            ui_zoom.is_system(),
+            palette,
+            window,
+            cx,
+            move |window, cx| {
+                view_zoom_system.update(cx, |this, cx| {
+                    this.app.update(cx, |s, cx| s.set_ui_zoom(UiZoom::System, cx));
+                });
+                crate::scale::apply_text_scale(UiZoom::System, Some(window), cx);
+            },
+        );
+        let can_zoom_out = effective_pct > MIN_ZOOM_PERCENT;
+        let can_zoom_in = effective_pct < MAX_ZOOM_PERCENT;
+        let zoom_stepper = h_flex()
+            .items_center()
+            .p(px(2.))
+            .gap_0p5()
+            .rounded(px(8.))
+            .bg(palette.segment_track)
+            .border_1()
+            .border_color(palette.border_subtle)
+            .child(
+                btn_icon_compact("text-size-dec", IconName::Minus, text(t!("zoom.out")))
+                    .disabled_cursor(!can_zoom_out)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let sys = crate::scale::cached_system_scale(cx);
+                        let next = this.app.read(cx).settings.ui_zoom.step_down(sys);
+                        this.app.update(cx, |s, cx| s.set_ui_zoom(next, cx));
+                        crate::scale::apply_text_scale(next, Some(window), cx);
+                    })),
+            )
+            .child(
+                div()
+                    .min_w(rems(3.5))
+                    .px_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.fg)
+                    .text_center()
+                    .whitespace_nowrap()
+                    .child(format!("{effective_pct}%")),
+            )
+            .child(
+                btn_icon_compact("text-size-inc", IconName::Plus, text(t!("zoom.in")))
+                    .disabled_cursor(!can_zoom_in)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let sys = crate::scale::cached_system_scale(cx);
+                        let next = this.app.read(cx).settings.ui_zoom.step_up(sys);
+                        this.app.update(cx, |s, cx| s.set_ui_zoom(next, cx));
+                        crate::scale::apply_text_scale(next, Some(window), cx);
+                    })),
+            );
+        let text_size_controls = h_flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(zoom_system_pill)
+            .child(zoom_stepper);
+
         let general_card = card(palette)
             .child(row(IconName::Power, text(t!("settings.launch_at_login")), None, palette).child(sw_login))
             .child(divider(palette))
             .child(row(IconName::SunMoon, text(t!("settings.theme")), None, palette).child(appearance_choice))
             .child(divider(palette))
-            .child(row(IconName::Languages, text(t!("settings.language")), None, palette).child(language_choice));
+            .child(row(IconName::Languages, text(t!("settings.language")), None, palette).child(language_choice))
+            .child(divider(palette))
+            .child(
+                row(
+                    IconName::ALargeSmall,
+                    text(t!("settings.text_size")),
+                    detail(zoom_detail, palette.muted),
+                    palette,
+                )
+                .child(text_size_controls),
+            );
         sections.push(section(heading(text(t!("section.preferences")), palette), general_card).into_any_element());
 
         let mut notif_toggle = |id: &'static str,
@@ -200,7 +287,10 @@ impl MainView {
 
             let show_onedrive_row = found_cloned.is_some() || takeover_active;
             if show_onedrive_row {
+                let running = found_cloned.as_ref().is_some_and(|f| f.running);
                 let active = found_cloned.as_ref().is_some_and(|f| f.running || f.autostart);
+                let show_login_items =
+                    crate::state::show_macos_login_items_button(found_cloned.as_ref(), cfg!(target_os = "macos"));
                 migration_card = migration_card.child(
                     row(
                         IconName::Replace,
@@ -214,7 +304,12 @@ impl MainView {
                                 state_detail(text(t!("onedrive.stopped")), palette.muted.opacity(0.6), palette)
                             }
                         } else if onedrive_stopped && active {
-                            state_detail(text(t!("onedrive.restarted")), palette.warning, palette)
+                            let msg = if running {
+                                t!("onedrive.restarted")
+                            } else {
+                                t!("onedrive.autostart_only")
+                            };
+                            state_detail(text(msg), palette.warning, palette)
                         } else if active {
                             state_detail(text(t!("onedrive.active")), palette.warning, palette)
                         } else {
@@ -222,60 +317,59 @@ impl MainView {
                         },
                         palette,
                     )
-                    .when(
-                        (onedrive_stopped && cfg!(target_os = "macos"))
-                            || active
-                            || onedrive_stopped
-                            || takeover_active,
-                        |r| {
-                            r.child(
-                                actions()
-                                    .when(onedrive_stopped && cfg!(target_os = "macos"), |bar| {
-                                        bar.child(
-                                            btn_ghost("onedrive-login-items", palette, cx)
-                                                .label(text(t!("onedrive.login_items")))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.app.read(cx).open_login_items();
-                                                })),
-                                        )
-                                    })
-                                    .when(active, |bar| {
-                                        bar.child(
-                                            btn_secondary("stop-onedrive")
-                                                .label(text(t!("onedrive.stop")))
-                                                .disabled_cursor(busy)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.app.update(cx, |s, cx| s.stop_onedrive(cx));
-                                                })),
-                                        )
-                                    })
-                                    .when(onedrive_stopped || takeover_active, |bar| {
-                                        let btn = if active {
-                                            btn_ghost("restore-onedrive", palette, cx)
-                                        } else {
-                                            btn_secondary("restore-onedrive")
-                                        };
-                                        bar.child(
-                                            btn.label(text(if takeover_active {
-                                                t!("onedrive.revert_takeover")
-                                            } else {
-                                                t!("onedrive.restore")
-                                            }))
+                    .when(show_login_items || active || onedrive_stopped || takeover_active, |r| {
+                        r.child(
+                            actions()
+                                .when(show_login_items, |bar| {
+                                    bar.child(
+                                        btn_ghost("onedrive-login-items", palette, cx)
+                                            .label(text(t!("onedrive.login_items")))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.app.read(cx).open_login_items();
+                                            })),
+                                    )
+                                })
+                                .when(active, |bar| {
+                                    let label = if !running && onedrive_stopped {
+                                        t!("onedrive.disable_autostart")
+                                    } else {
+                                        t!("onedrive.stop")
+                                    };
+                                    bar.child(
+                                        btn_secondary("stop-onedrive")
+                                            .label(text(label))
                                             .disabled_cursor(busy)
-                                            .on_click(cx.listener(
-                                                move |this, _, _, cx| {
-                                                    if takeover_active {
-                                                        this.accounts.update(cx, |a, cx| a.revert_all_takeovers(cx));
-                                                    } else {
-                                                        this.app.update(cx, |s, cx| s.restore_onedrive(cx));
-                                                    }
-                                                },
-                                            )),
-                                        )
-                                    }),
-                            )
-                        },
-                    ),
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.app.update(cx, |s, cx| s.stop_onedrive(cx));
+                                            })),
+                                    )
+                                })
+                                .when(onedrive_stopped || takeover_active, |bar| {
+                                    let btn = if active {
+                                        btn_ghost("restore-onedrive", palette, cx)
+                                    } else {
+                                        btn_secondary("restore-onedrive")
+                                    };
+                                    bar.child(
+                                        btn.label(text(if takeover_active {
+                                            t!("onedrive.revert_takeover")
+                                        } else {
+                                            t!("onedrive.restore")
+                                        }))
+                                        .disabled_cursor(busy)
+                                        .on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                if takeover_active {
+                                                    this.accounts.update(cx, |a, cx| a.revert_all_takeovers(cx));
+                                                } else {
+                                                    this.app.update(cx, |s, cx| s.restore_onedrive(cx));
+                                                }
+                                            },
+                                        )),
+                                    )
+                                }),
+                        )
+                    }),
                 );
                 has_prev = true;
             }
@@ -462,15 +556,113 @@ impl MainView {
                 },
             ));
 
+            let (log_level, redact_pii) = {
+                let app_s = &self.app.read(cx).settings;
+                (
+                    app_s.effective_log_level(chrono::Utc::now().timestamp()),
+                    app_s.diagnostics_redact,
+                )
+            };
+            let log_level_idx = match log_level {
+                LogLevel::Info => 0,
+                LogLevel::Debug => 1,
+                LogLevel::Trace => 2,
+            };
+            let view_log_level = cx.entity().clone();
+            let log_level_choice = segmented(
+                "diag-log-level",
+                vec![
+                    ("diag-log-info", text(t!("about.log_level_info"))),
+                    ("diag-log-debug", text(t!("about.log_level_debug"))),
+                    ("diag-log-trace", text(t!("about.log_level_trace"))),
+                ],
+                log_level_idx,
+                palette,
+                window,
+                cx,
+                move |index, _, cx| {
+                    let next = match index {
+                        0 => LogLevel::Info,
+                        1 => LogLevel::Debug,
+                        2 => LogLevel::Trace,
+                        _ => return,
+                    };
+                    view_log_level.update(cx, |this, cx| {
+                        this.app.update(cx, |s, cx| s.set_log_level(next, cx));
+                    });
+                },
+            );
+            let view_redact = cx.entity().clone();
+            let sw_redact = animated_switch(
+                "diag-redact-pii",
+                redact_pii,
+                false,
+                palette,
+                window,
+                cx,
+                move |next, _, cx| {
+                    view_redact.update(cx, |this, cx| {
+                        this.app.update(cx, |s, cx| s.set_diagnostics_redact(next, cx));
+                    });
+                },
+            );
+
             if let Some(panel) = animated_disclosure("panel-diag", open_diag, window, cx, |cx| {
                 let mut inner = v_flex()
                     .rounded_b(px(11.))
                     .bg(palette.canvas.opacity(if palette.dark { 0.40 } else { 0.50 }))
                     .border_t_1()
-                    .border_color(palette.border_subtle);
+                    .border_color(palette.border_subtle)
+                    .child(
+                        row(
+                            IconName::FileText,
+                            text(t!("about.log_level")),
+                            detail(text(t!("about.log_level_detail")), palette.muted),
+                            palette,
+                        )
+                        .child(log_level_choice),
+                    )
+                    .child(divider(palette))
+                    .child(
+                        row(
+                            IconName::ShieldCheck,
+                            text(t!("about.redact_pii")),
+                            detail(text(t!("about.redact_pii_detail")), palette.muted),
+                            palette,
+                        )
+                        .child(sw_redact),
+                    )
+                    .child(divider(palette))
+                    .child(
+                        row(
+                            IconName::FolderOpen,
+                            text(t!("about.debug_bundle")),
+                            detail(text(t!("about.debug_bundle_detail")), palette.muted),
+                            palette,
+                        )
+                        .child(
+                            actions()
+                                .gap_1p5()
+                                .child(
+                                    btn_ghost("open-logs-folder", palette, cx)
+                                        .label(text(t!("about.open_logs_folder")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.app.update(cx, |a, cx| a.open_logs_folder(cx));
+                                        })),
+                                )
+                                .child(
+                                    btn_secondary("export-debug-bundle")
+                                        .label(text(t!("about.export_bundle")))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let snapshots = this.accounts.read(cx).debug_account_snapshots(cx);
+                                            this.app.update(cx, |a, cx| a.export_debug_bundle(snapshots, cx));
+                                        })),
+                                ),
+                        ),
+                    );
 
                 if !data_path.is_empty() {
-                    inner = inner.child(
+                    inner = inner.child(divider(palette)).child(
                         h_flex()
                             .px_4()
                             .py_3()

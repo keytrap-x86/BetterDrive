@@ -43,6 +43,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         super.init()
+        if let sharedDir = try? Engine.dataDirectory() {
+            BDLog.initialize(sharedDataDir: sharedDir.path, processRole: "fileprovider")
+        }
+        BDLog.info(
+            target: "mac.fp",
+            domainId: domain.identifier.rawValue,
+            "FileProviderExtension initialized"
+        )
         cleanupStaleTemps()
         // Rights may have changed while the extension was stopped (write
         // folder chosen in the app): ask the system to read the changes
@@ -71,6 +79,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     }
 
     func invalidate() {
+        BDLog.info(
+            target: "mac.fp",
+            domainId: domain.identifier.rawValue,
+            "FileProviderExtension invalidated"
+        )
         stateLock.lock()
         watching = false
         let currentEngine = engine
@@ -361,19 +374,29 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest,
               completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
+        let opId = BDLog.nextOpId("fp-item")
+        let started = CFAbsoluteTimeGetCurrent()
+        let domId = self.domain.identifier.rawValue
         metadataQueue.async {
             do {
                 let (engine, rootID) = try self.ready()
                 let id = self.engineID(identifier, rootID: rootID)
-                let engineItem: EngineItem? = id == rootID ? try engine.root() : try engine.item(id: id)
+                let engineItem: EngineItem? = id == rootID ? try engine.root(opId: opId) : try engine.item(id: id, opId: opId)
+                let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
                 guard let engineItem else {
+                    BDLog.debug(target: "mac.fp", domainId: domId, opId: opId, "item not found", fields: ["duration_ms": ms])
                     completionHandler(nil, NSFileProviderError(.noSuchItem))
                     return
                 }
+                if ms >= 250 {
+                    BDLog.warn(target: "mac.fp", domainId: domId, opId: opId, "slow item lookup", fields: ["duration_ms": ms, "folder": engineItem.folder])
+                }
                 completionHandler(Item(engineItem: engineItem, rootID: rootID), nil)
             } catch {
+                let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
                 self.invalidateRootCache(ifNeeded: error)
                 self.log.error("item: \(error.localizedDescription, privacy: .public)")
+                BDLog.warn(target: "mac.fp", domainId: domId, opId: opId, "item lookup failed", fields: ["duration_ms": ms, "err": error.localizedDescription])
                 completionHandler(nil, Enumerator.providerError(error))
             }
         }
@@ -384,9 +407,15 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                        request: NSFileProviderRequest,
                        completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
+        let opId = BDLog.nextOpId("fp-fetch")
+        let domId = self.domain.identifier.rawValue
+        let started = CFAbsoluteTimeGetCurrent()
         enqueueTransfer(
             progress: progress,
-            onCancel: { completionHandler(nil, nil, CocoaError(.userCancelled)) }
+            onCancel: {
+                BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "fetchContents cancelled before start")
+                completionHandler(nil, nil, CocoaError(.userCancelled))
+            }
         ) { cancel in
             var dest: URL?
             do {
@@ -394,7 +423,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 guard let manager = NSFileProviderManager(for: self.domain) else {
                     throw EngineError(code: "internal", message: "domain not found")
                 }
-                if let meta = try? engine.item(id: itemIdentifier.rawValue),
+                if let meta = try? engine.item(id: itemIdentifier.rawValue, opId: opId),
                    let size = meta.size, size > 0 {
                     progress.totalUnitCount = size
                 }
@@ -402,28 +431,34 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 // system then moves it into place without copying it.
                 let target = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
                 dest = target
-                try engine.fetch(id: itemIdentifier.rawValue, dest: target.path, cancel: cancel) { completed, total in
+                try engine.fetch(id: itemIdentifier.rawValue, dest: target.path, opId: opId, cancel: cancel) { completed, total in
                     Self.updateProgress(progress, completed: completed, total: total)
                 }
                 if progress.isCancelled || cancel.isCancelled {
                     try? FileManager.default.removeItem(at: target)
+                    BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "fetchContents cancelled", fields: ["duration_ms": Int((CFAbsoluteTimeGetCurrent() - started) * 1000)])
                     completionHandler(nil, nil, CocoaError(.userCancelled))
                     return
                 }
-                guard let fetched = try engine.item(id: itemIdentifier.rawValue) else {
+                guard let fetched = try engine.item(id: itemIdentifier.rawValue, opId: opId) else {
                     throw EngineError(code: "not_found", message: "item gone")
                 }
                 let item = Item(engineItem: fetched, rootID: rootID)
                 progress.completedUnitCount = progress.totalUnitCount
+                let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+                BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "fetchContents complete", fields: ["bytes": fetched.size ?? 0, "duration_ms": ms])
                 completionHandler(target, item, nil)
             } catch {
                 if let dest { try? FileManager.default.removeItem(at: dest) }
                 self.invalidateRootCache(ifNeeded: error)
+                let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
                 if progress.isCancelled || cancel.isCancelled {
+                    BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "fetchContents cancelled", fields: ["duration_ms": ms])
                     completionHandler(nil, nil, CocoaError(.userCancelled))
                     return
                 }
                 self.log.error("fetch: \(error.localizedDescription, privacy: .public)")
+                BDLog.warn(target: "mac.fp", domainId: domId, opId: opId, "fetchContents failed", fields: ["duration_ms": ms, "err": error.localizedDescription])
                 completionHandler(nil, nil, Enumerator.providerError(error))
             }
         }
@@ -458,6 +493,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             rootID: rootID,
             containerID: container,
             queue: metadataQueue,
+            domainID: domain.identifier.rawValue,
             onError: { [weak self] error in self?.invalidateRootCache(ifNeeded: error) }
         )
     }
@@ -476,13 +512,19 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     options: NSFileProviderCreateItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
+        let opId = BDLog.nextOpId("fp-create")
+        let domId = self.domain.identifier.rawValue
+        let started = CFAbsoluteTimeGetCurrent()
         // Normalize macOS NFD filenames to NFC so lookups match OneDrive's precomposed names.
         let name = itemTemplate.filename.precomposedStringWithCanonicalMapping
         let parent = itemTemplate.parentItemIdentifier
         let type = itemTemplate.contentType ?? .data
         enqueueTransfer(
             progress: progress,
-            onCancel: { completionHandler(nil, [], false, CocoaError(.userCancelled)) }
+            onCancel: {
+                BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "createItem cancelled before start")
+                completionHandler(nil, [], false, CocoaError(.userCancelled))
+            }
         ) { cancel in
             var tempEmpty: URL?
             defer {
@@ -501,12 +543,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 // only when its kind, size, and QuickXorHash match the local item; otherwise
                 // report a filename collision instead of silently discarding local content.
                 if options.contains(.mayAlreadyExist) {
-                    if let match = try engine.matchChild(parent: parentID, name: name, folder: isFolder, src: url?.path) {
+                    if let match = try engine.matchChild(parent: parentID, name: name, folder: isFolder, src: url?.path, opId: opId) {
                         let item = Item(engineItem: match.item, rootID: rootID)
                         if match.matches {
                             progress.completedUnitCount = progress.totalUnitCount
+                            BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "createItem adopted existing remote item", fields: ["folder": isFolder, "duration_ms": Int((CFAbsoluteTimeGetCurrent() - started) * 1000)])
                             completionHandler(item, [], false, nil)
                         } else {
+                            BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "createItem collision with existing remote item")
                             completionHandler(nil, [], false, NSError.fileProviderErrorForCollision(with: item))
                         }
                         return
@@ -515,7 +559,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 let created: EngineItem
                 do {
                     if isFolder {
-                        created = try engine.createFolder(parent: parentID, name: name)
+                        created = try engine.createFolder(parent: parentID, name: name, opId: opId)
                     } else {
                         let source: URL
                         if let url {
@@ -537,6 +581,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                             parent: parentID,
                             name: name,
                             src: source.path,
+                            opId: opId,
                             cancel: cancel
                         ) { completed, total in
                             Self.updateProgress(progress, completed: completed, total: total)
@@ -544,24 +589,30 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     }
                 } catch {
                     self.invalidateRootCache(ifNeeded: error)
+                    let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
                     if progress.isCancelled || cancel.isCancelled {
+                        BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "createItem cancelled", fields: ["duration_ms": ms])
                         completionHandler(nil, [], false, CocoaError(.userCancelled))
                         return
                     }
                     self.log.error("create \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    BDLog.warn(target: "mac.fp", domainId: domId, opId: opId, "createItem failed", fields: ["folder": isFolder, "duration_ms": ms, "err": error.localizedDescription])
                     completionHandler(nil, [], false, self.collisionAwareError(error, engine: engine, parentID: parentID, name: name, rootID: rootID))
                     return
                 }
                 let item = Item(engineItem: created, rootID: rootID)
                 progress.completedUnitCount = progress.totalUnitCount
+                BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "createItem complete", fields: ["folder": isFolder, "bytes": created.size ?? 0, "duration_ms": Int((CFAbsoluteTimeGetCurrent() - started) * 1000)])
                 completionHandler(item, [], false, nil)
             } catch {
                 self.invalidateRootCache(ifNeeded: error)
+                let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
                 if progress.isCancelled || cancel.isCancelled {
                     completionHandler(nil, [], false, CocoaError(.userCancelled))
                     return
                 }
                 self.log.error("create \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                BDLog.warn(target: "mac.fp", domainId: domId, opId: opId, "createItem failed", fields: ["duration_ms": ms, "err": error.localizedDescription])
                 completionHandler(nil, [], false, Enumerator.providerError(error))
             }
         }
@@ -573,13 +624,19 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     options: NSFileProviderModifyItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
+        let opId = BDLog.nextOpId("fp-mod")
+        let domId = self.domain.identifier.rawValue
+        let started = CFAbsoluteTimeGetCurrent()
         let identifier = item.itemIdentifier
         // Normalize macOS NFD filenames to NFC so renames and collision lookups match OneDrive.
         let name = item.filename.precomposedStringWithCanonicalMapping
         let parent = item.parentItemIdentifier
         enqueueTransfer(
             progress: progress,
-            onCancel: { completionHandler(nil, [], false, CocoaError(.userCancelled)) }
+            onCancel: {
+                BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "modifyItem cancelled before start")
+                completionHandler(nil, [], false, CocoaError(.userCancelled))
+            }
         ) { cancel in
             var tempEmpty: URL?
             defer {
@@ -597,10 +654,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                         return
                     }
                     do {
-                        updated = try engine.move(id: id, parent: targetParentID, name: name, base: currentBase)
+                        updated = try engine.move(id: id, parent: targetParentID, name: name, base: currentBase, opId: opId)
                     } catch {
                         self.invalidateRootCache(ifNeeded: error)
+                        let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
                         self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        BDLog.warn(target: "mac.fp", domainId: domId, opId: opId, "modifyItem move failed", fields: ["duration_ms": ms, "err": error.localizedDescription])
                         completionHandler(nil, [], false, self.collisionAwareError(error, engine: engine, parentID: targetParentID, name: name, rootID: rootID))
                         return
                     }
@@ -631,6 +690,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                             id: id,
                             src: source.path,
                             base: currentBase,
+                            opId: opId,
                             cancel: cancel
                         ) { completed, total in
                             Self.updateProgress(progress, completed: completed, total: total)
@@ -642,27 +702,32 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                         }
                     } catch let error as EngineError where error.code == "changed" {
                         self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                        BDLog.warn(target: "mac.fp", domainId: domId, opId: opId, "modifyItem replace conflict (changed)", fields: ["duration_ms": Int((CFAbsoluteTimeGetCurrent() - started) * 1000)])
                         self.refreshAfterConflict(engine)
                         completionHandler(nil, [], false, Enumerator.providerError(error))
                         return
                     }
                 }
                 // Other fields (tags, last opened date…) do not go to OneDrive.
-                let current = try updated ?? engine.item(id: id)
+                let current = try updated ?? engine.item(id: id, opId: opId)
                 guard let current else {
                     completionHandler(nil, [], false, NSFileProviderError(.noSuchItem))
                     return
                 }
                 let result = Item(engineItem: current, rootID: rootID)
                 progress.completedUnitCount = progress.totalUnitCount
+                BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "modifyItem complete", fields: ["conflict": shouldFetchContent, "duration_ms": Int((CFAbsoluteTimeGetCurrent() - started) * 1000)])
                 completionHandler(result, [], shouldFetchContent, nil)
             } catch {
                 self.invalidateRootCache(ifNeeded: error)
+                let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
                 if progress.isCancelled || cancel.isCancelled {
+                    BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "modifyItem cancelled", fields: ["duration_ms": ms])
                     completionHandler(nil, [], false, CocoaError(.userCancelled))
                     return
                 }
                 self.log.error("modify \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                BDLog.warn(target: "mac.fp", domainId: domId, opId: opId, "modifyItem failed", fields: ["duration_ms": ms, "err": error.localizedDescription])
                 completionHandler(nil, [], false, Enumerator.providerError(error))
             }
         }
@@ -673,6 +738,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     options: NSFileProviderDeleteItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
         let progress = Progress(totalUnitCount: 1)
+        let opId = BDLog.nextOpId("fp-del")
+        let domId = self.domain.identifier.rawValue
+        let started = CFAbsoluteTimeGetCurrent()
         enqueueTransfer(
             progress: progress,
             onCancel: { completionHandler(CocoaError(.userCancelled)) }
@@ -684,22 +752,27 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     try engine.delete(
                         id: self.engineID(identifier, rootID: rootID),
                         base: base,
-                        recursive: options.contains(.recursive)
+                        recursive: options.contains(.recursive),
+                        opId: opId
                     )
                 } catch let error as EngineError where error.code == "changed" {
                     self.log.error("delete: \(error.localizedDescription, privacy: .public)")
+                    BDLog.warn(target: "mac.fp", domainId: domId, opId: opId, "deleteItem failed (changed)", fields: ["duration_ms": Int((CFAbsoluteTimeGetCurrent() - started) * 1000)])
                     self.refreshAfterConflict(engine)
                     completionHandler(Enumerator.providerError(error))
                     return
                 }
                 progress.completedUnitCount = 1
+                BDLog.info(target: "mac.fp", domainId: domId, opId: opId, "deleteItem complete", fields: ["recursive": options.contains(.recursive), "duration_ms": Int((CFAbsoluteTimeGetCurrent() - started) * 1000)])
                 completionHandler(nil)
             } catch let error as EngineError where error.code == "not_found" {
                 // Already deleted elsewhere: the wanted result is reached.
                 completionHandler(nil)
             } catch {
                 self.invalidateRootCache(ifNeeded: error)
+                let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
                 self.log.error("delete: \(error.localizedDescription, privacy: .public)")
+                BDLog.warn(target: "mac.fp", domainId: domId, opId: opId, "deleteItem failed", fields: ["duration_ms": ms, "err": error.localizedDescription])
                 completionHandler(Enumerator.providerError(error))
             }
         }
