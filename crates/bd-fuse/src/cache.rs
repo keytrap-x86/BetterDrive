@@ -150,6 +150,12 @@ impl Content {
         }
         let actual = hasher.finalize_base64();
         if actual != expected {
+            tracing::warn!(
+                target: "bd::fuse",
+                id = %self.id,
+                size = self.size,
+                "FUSE cache hash mismatch; invalidating cached pieces"
+            );
             self.have.fill(false);
             self.verified = false;
             let _ = std::fs::remove_file(self.meta());
@@ -481,24 +487,31 @@ pub struct Cache {
 impl Cache {
     /// Opens the cache and takes back the modifications that were not sent.
     pub fn open(dir: &Path) -> std::io::Result<Self> {
+        let started = Instant::now();
         bd_model::private_fs::create_private_dir_all(dir)?;
         let mut live = HashMap::new();
+        let mut skipped_dirty = 0u64;
         for file in std::fs::read_dir(dir)?.flatten() {
             let note = file.path();
             if note.extension().is_none_or(|e| e != "dirty") {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&note) else {
+                skipped_dirty += 1;
                 continue;
             };
             let mut lines = text.lines();
             let (Some(id), Some(base), Some(parent_id), Some(name)) =
                 (lines.next(), lines.next(), lines.next(), lines.next())
             else {
+                skipped_dirty += 1;
                 continue;
             };
             let path = note.with_extension("");
-            let Ok(file) = open(&path) else { continue };
+            let Ok(file) = open(&path) else {
+                skipped_dirty += 1;
+                continue;
+            };
             let size = file.metadata().map(|m| m.len()).unwrap_or(0);
             let content = Content {
                 id: id.to_owned(),
@@ -520,6 +533,15 @@ impl Cache {
                 initialized: true,
             };
             live.insert(id.to_owned(), Arc::new(Mutex::new(content)));
+        }
+        if !live.is_empty() || skipped_dirty > 0 {
+            tracing::info!(
+                target: "bd::fuse",
+                recovered_dirty = live.len(),
+                skipped_dirty,
+                duration_ms = started.elapsed().as_millis() as u64,
+                "FUSE cache opened"
+            );
         }
         Ok(Self {
             dir: dir.to_owned(),

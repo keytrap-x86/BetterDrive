@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bd-log.workspace = true
 bd-model.workspace = true
 bd-store.workspace = true
 bd-graph.workspace = true

@@ -81,22 +81,22 @@ Never construct raw `Button::new(...)` directly in views. Always choose one of t
 **Pointer Cursor Rule**: Every enabled button, segmented option, filter toggle, switch (`switch_control`), checkbox (`checkbox_control`), sidebar item, and clickable list row displays `cursor_pointer()`. When a control is disabled, `.disabled_cursor(disabled)` switches it back to `cursor_default()`.
 
 ### 3.2 Segmented Controls & Filter Toggles
-- **`segmented(id, options, active_index, tokens, on_select)`** — Recessed track (`segment_track` + `border_subtle`, `8px` radius, `2px` padding) containing an elevated active pill (`surface` + `border` + `SEMIBOLD` text) and quiet inactive options that light up with `hover_subtle` on hover. Used uniformly for *Transfers / Logs*, *All / Errors*, *All / Warnings / Errors*, *Appearance*, and *Language*.
+- **`segmented(id, options, active_index, tokens, on_select)`** — Recessed track (`segment_track` + `border_subtle`, `9px` radius, `3px` padding) containing an elevated active pill (`surface` + `border` + `SEMIBOLD` text) and quiet inactive options that light up with `hover_subtle` on hover. Used uniformly for *Transfers / Logs*, *All / Errors*, *All / Warnings / Errors*, *Appearance*, and *Language*.
 - **`filter_toggle(id, label, active, tokens, on_click)`** — Toggleable filter chip (e.g. *This account / All accounts*). Uses a calm `primary_soft` + `primary_border` + `active_text` tint when active and a bordered neutral pill when inactive, avoiding visual competition with primary CTAs.
 
 ### 3.3 Cards, Rows, Lists & Empty States
 - **`card(tokens)`** — `12px` radius, `1px` `border`, `surface` fill, `overflow_hidden`.
 - **`heading(title, tokens)` + `section(heading, card)`** — Tight `6px` (`gap_1p5`) coupling between heading and card, `24px` (`gap_6`) between sections on scrolling pages (`16px` on full-height virtualized pages).
 - **`row` / `tinted_row`** — Standard `px_4 py_3 gap_3` layout with a `32px` rounded (`8px`) `icon_tile`, two-line title/detail stack, and right-aligned control slot.
-- **`divider(tokens)`** — `1px` `border_subtle` hairline inset `60px` (`16px` padding + `32px` icon tile + `12px` gap) to align cleanly with row titles; full-bleed (`ml_0`) only above disclosure sub-panels, and `ml_4` inside dense timestamped feeds.
-- **`status_pill(dot_color, label)`** — Compact `26px`-tall tinted badge with `7px` status dot (used for *Live / Paused* in Logs).
+- **`divider(tokens)`** — `1px` `border_subtle` hairline inset `44px` (`16px` padding + `16px` icon + `12px` gap) to align cleanly with row titles; full-bleed (`ml_0`) only above disclosure sub-panels, and `ml_4` inside dense timestamped feeds.
+- **`status_pill(dot_color, label)`** — Compact `28px`-tall tinted badge with `7px` status dot (used for *Live / Paused* in Logs).
 - **`empty_state(icon, title, subtitle, tokens)`** — Standardized `px_4 py_4 gap_3` empty state with `32px` neutral `icon_tile`, medium title, muted explanation, and optional trailing action buttons.
 - **Interactive List Rows** — Activity feed rows, live log rows, and folder picker rows apply `.hover(|s| s.bg(tokens.row_hover))` so hover targets and right-click context menus feel responsive.
 
 ---
 
 ## 4. Layout & Geometry Tokens
-- **Sidebar width**: `264px` fixed (`sidebar` fill + `1px` right `border`).
-- **Content column**: `max_w(760px)`, `px_6` horizontal padding.
-- **Border radii**: `12px` cards/notices, `8px` segmented tracks/icon tiles/sidebar pills/large CTAs, `7px` compact buttons, `6px` inner segmented pills/icon buttons/chips, `4px` context menu item hovers & inline log-level tags.
+- **Sidebar width**: `248px` default / `212px` compact (`< 860px`) (`sidebar` fill + `1px` right `border`).
+- **Content column**: `max_w(760px)`, `24px` (`px_6`) default / `16px` (`px_4`) compact horizontal padding.
+- **Border radii**: `12px` cards/notices, `9px` segmented tracks, `8px` icon tiles/sidebar pills/large CTAs, `7px` compact buttons, `6px` inner segmented pills/icon buttons/chips, `4px` context menu item hovers & inline log-level tags.
 - **Motion**: Fast, calm transitions (`180ms` disclosure ease-out-quint, `160ms` notice fade/collapse) with zero decorative bounce.

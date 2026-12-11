@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "tools/probe-office-service-win", "tools/probe-onedrive-takeover-win"]
 
 [workspace.package]
-version = "0.3.36"
+version = "0.7.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 
@@ -39,6 +39,7 @@ winreg = "0.56"
 
 bd-activity = { path = "crates/bd-activity" }
 bd-adapter-core = { path = "crates/bd-adapter-core" }
+bd-log = { path = "crates/bd-log" }
 bd-cloudfiles = { path = "crates/bd-cloudfiles" }
 bd-ffi = { path = "crates/bd-ffi" }
 bd-fuse = { path = "crates/bd-fuse" }

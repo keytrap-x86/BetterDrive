@@ -5,8 +5,8 @@ use std::sync::Arc;
 use bd_ffi::prefs::Prefs;
 
 use super::migration_match::{
-    onedrive_warning_count, show_overview_onedrive_card, show_settings_onedrive_section, HostTakeoverSnapshot,
-    SetupOutcome,
+    onedrive_warning_count, show_macos_login_items_button, show_overview_onedrive_card, show_settings_onedrive_section,
+    HostTakeoverSnapshot, SetupOutcome,
 };
 use super::polling::startup_discovery_scope;
 use super::{
@@ -72,13 +72,14 @@ impl Host for MockTakeoverHost {
     fn set_launch_at_login(&self, _wanted: bool) -> Result<bool, String> {
         Ok(false)
     }
-    fn set_menu(&self, _summary: &str, _alert: bool) {}
+    fn set_menu(&self, _summary: &str, _alert: bool, _paused: bool) {}
 }
 
 fn test_app_state(host: Arc<dyn Host>) -> AppState {
     AppState {
         host,
         bridge: None,
+        closed: false,
         settings: Settings::default(),
         status: Status::info("idle"),
         busy: false,
@@ -110,6 +111,8 @@ fn test_app_state(host: Arc<dyn Host>) -> AppState {
             place_changed: false,
             reading_items: 0,
             reading_total: 0,
+            total_items: None,
+            total_items_in_flight: false,
         },
         transfers: TransferState {
             prefs: Arc::new(Prefs::default()),
@@ -130,6 +133,8 @@ fn test_app_state(host: Arc<dyn Host>) -> AppState {
             op_progress: TaskProgressSnapshot::default(),
             disk_usage: DiskUsage::Idle,
             disk_usage_gen: 0,
+            disk_usage_in_flight: false,
+            last_disk_usage_at: None,
         },
         updates: UpdateState {
             launch_at_login: false,
@@ -141,6 +146,7 @@ fn test_app_state(host: Arc<dyn Host>) -> AppState {
             update_asked: false,
             update_note: None,
             manual_updates: false,
+            unseen_crash: None,
         },
         migration: MigrationState {
             onedrive: None,
@@ -191,6 +197,83 @@ fn finish_setup_takeover_failure_syncs_host_state_and_keeps_unboarded() {
     assert_eq!(state.migration.onedrive, Some(expected_od));
     assert!(state.migration.onedrive_stopped);
     assert!(state.migration.takeover_active);
+}
+
+#[test]
+fn finish_setup_guardrail_never_stops_onedrive_or_takes_over_on_unconfirmed_partial_selection() {
+    use crate::host::DetectedDrive;
+    use crate::migration_tx::plan_single_drive_delegation;
+    use crate::state::Account;
+
+    let d1 = DetectedDrive {
+        kind: Some(DetectedDriveKind::Personal),
+        label: "OneDrive - Personal".into(),
+        email: Some("alice@outlook.com".into()),
+        cid: Some("0123456789abcdef".into()),
+        folder: PathBuf::from("/home/alice/OneDrive"),
+        can_take_over_in_place: true,
+        ..DetectedDrive::default()
+    };
+    let d2 = DetectedDrive {
+        kind: Some(DetectedDriveKind::Business),
+        label: "OneDrive - Contoso".into(),
+        email: Some("alice@contoso.com".into()),
+        tenant_id: Some("11111111-1111-1111-1111-111111111111".into()),
+        folder: PathBuf::from("/home/alice/OneDrive - Contoso"),
+        can_take_over_in_place: true,
+        ..DetectedDrive::default()
+    };
+
+    let host: Arc<dyn Host> = Arc::new(MockTakeoverHost {
+        folder_enabled: Some(false),
+        folder_name: Some("BetterDrive".into()),
+        folder_path: Some(PathBuf::from("/home/alice/BetterDrive")),
+        onedrive: Some(OneDriveFound {
+            running: true,
+            autostart: true,
+            drives: vec![d1.clone(), d2],
+            ..OneDriveFound::default()
+        }),
+        onedrive_stopped: false,
+        takeover_active: false,
+    });
+    let mut state = test_app_state(host);
+    state.auth.account = Some(Account {
+        email: "alice@outlook.com".into(),
+        personal: true,
+        drive_id: Some("0123456789abcdef".into()),
+        ..Account::default()
+    });
+    state.migration.onedrive = state.host.find_onedrive();
+    let choices = SetupChoices {
+        folder: true,
+        take_over_in_place: true,
+        stop_onedrive: true,
+        ..SetupChoices::default()
+    };
+
+    // 1 of 2 selected without confirm_stop_with_unselected: neither takeover nor stop_onedrive.
+    let g_one_partial = plan_single_drive_delegation(std::slice::from_ref(&d1), false, false).unwrap();
+    let (takeover_1, stop_1) = state.resolve_single_drive_setup_decisions(choices, Some(&g_one_partial));
+    assert!(
+        takeover_1.is_none(),
+        "partial 1-of-2 must not trigger in-place takeover"
+    );
+    assert!(!stop_1, "partial 1-of-2 must not stop OneDrive");
+
+    // 0 of 2 selected without confirm_stop_with_unselected: neither takeover nor stop_onedrive.
+    let g_zero_partial = plan_single_drive_delegation(&[], false, false).unwrap();
+    let (takeover_0, stop_0) = state.resolve_single_drive_setup_decisions(choices, Some(&g_zero_partial));
+    assert!(
+        takeover_0.is_none(),
+        "partial 0-of-2 must not trigger in-place takeover"
+    );
+    assert!(!stop_0, "partial 0-of-2 must not stop OneDrive");
+
+    // 1 of 2 selected WITH confirm_stop_with_unselected: in-place takeover is allowed.
+    let g_confirmed = plan_single_drive_delegation(std::slice::from_ref(&d1), false, true).unwrap();
+    let (takeover_ok, _stop_ok) = state.resolve_single_drive_setup_decisions(choices, Some(&g_confirmed));
+    assert_eq!(takeover_ok, Some(d1));
 }
 
 #[test]
@@ -272,7 +355,7 @@ fn host_status_probe_defaults_to_find_onedrive_and_supports_lightweight_override
         fn set_launch_at_login(&self, v: bool) -> Result<bool, String> {
             Ok(v)
         }
-        fn set_menu(&self, _: &str, _: bool) {}
+        fn set_menu(&self, _: &str, _: bool, _: bool) {}
         fn find_onedrive(&self) -> Option<OneDriveFound> {
             self.full_calls.fetch_add(1, Ordering::SeqCst);
             Some(OneDriveFound {
@@ -368,6 +451,15 @@ fn settings_onedrive_section_visibility_covers_install_takeover_and_migrated() {
 }
 
 #[test]
+fn macos_login_items_button_visibility_requires_macos_and_onedrive() {
+    let installed = OneDriveFound::default();
+    assert!(show_macos_login_items_button(Some(&installed), true));
+    assert!(!show_macos_login_items_button(None, true));
+    assert!(!show_macos_login_items_button(Some(&installed), false));
+    assert!(!show_macos_login_items_button(None, false));
+}
+
+#[test]
 fn selective_sync_matching_is_account_scoped() {
     let found = OneDriveFound {
         selective_sync_exclusions: vec![
@@ -403,4 +495,19 @@ fn selective_sync_matching_is_account_scoped() {
     // Unrelated account must never inherit another account's exclusions.
     let other = found.selective_sync_exclusions_for(Some("bob@other.com"), Some(false));
     assert!(other.is_empty());
+}
+
+#[test]
+fn onedrive_refresh_gate_supports_two_phase_progressive_updates() {
+    let mut gate = OneDriveRefreshGate::default();
+    let token = gate.try_begin().expect("first probe starts");
+    assert!(gate.is_current(token), "Phase 1 sees active token");
+    assert!(gate.try_begin().is_none(), "still in flight until Phase 2 calls finish");
+    assert!(gate.finish(token), "Phase 2 completes the same token");
+    assert!(!gate.is_current(token), "completed token is no longer current");
+
+    let token2 = gate.try_begin().expect("second probe starts");
+    gate.supersede();
+    assert!(!gate.is_current(token2), "superseded Phase 1 must be ignored");
+    assert!(!gate.finish(token2), "superseded Phase 2 must be ignored");
 }

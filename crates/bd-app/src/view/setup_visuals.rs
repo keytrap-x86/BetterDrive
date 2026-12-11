@@ -259,6 +259,53 @@ fn icon_angle_color(ang: f32, color_shift: f32) -> Hsla {
     icon_palette_color(normalized)
 }
 
+/// Duration of the Welcome logo solar-corona entrance shimmer before settling to rest.
+const LOGO_CORONA_SETTLE_DURATION: Duration = Duration::from_millis(1200);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CoronaMotionState {
+    /// Elapsed animation time in seconds (`0.0` when static or settled).
+    elapsed_secs: f32,
+    /// Smoothly decaying motion envelope in `[0.0, 1.0]` (`0.0` when static or settled).
+    envelope: f32,
+    /// Whether the paint pass should schedule another animation frame.
+    request_next_frame: bool,
+}
+
+/// Computes bounded solar-corona motion state for the Welcome logo.
+///
+/// Plays a brief entrance shimmer over [`LOGO_CORONA_SETTLE_DURATION`], eases smoothly
+/// to `0.0` at the settle boundary, and stops requesting frames once settled (0% idle
+/// CPU/GPU). Under OS Reduce Motion, returns the static resting pose immediately.
+fn corona_motion_state(elapsed: Duration, reduce_motion: bool, window_active: bool) -> CoronaMotionState {
+    if reduce_motion {
+        return CoronaMotionState {
+            elapsed_secs: 0.0,
+            envelope: 0.0,
+            request_next_frame: false,
+        };
+    }
+
+    let settle_secs = LOGO_CORONA_SETTLE_DURATION.as_secs_f32();
+    let elapsed_secs = elapsed.as_secs_f32();
+    let progress = (elapsed_secs / settle_secs).clamp(0.0, 1.0);
+    if progress >= 1.0 {
+        return CoronaMotionState {
+            elapsed_secs: 0.0,
+            envelope: 0.0,
+            request_next_frame: false,
+        };
+    }
+
+    let remaining = 1.0 - progress;
+    let envelope = remaining * remaining * (3.0 - 2.0 * remaining);
+    CoronaMotionState {
+        elapsed_secs,
+        envelope,
+        request_next_frame: window_active,
+    }
+}
+
 /// Renders the BetterDrive app icon surrounded by an organic, wavy solar-corona
 /// glow whose individual rays vary in length, thickness, and sway speed — colored
 /// from the icon's Indigo / Orchid Pink / Warm Apricot palette.
@@ -276,25 +323,23 @@ pub(super) fn render_shiny_logo(
     let orchid: Hsla = rgb(0xF35AC4).into();
     let apricot: Hsla = rgb(0xFFA048).into();
 
-    // GPU-native solar corona evaluated directly in the paint pass on every vsync
-    // frame (true 60/120Hz without re-laying out MainView; static under Reduce Motion).
+    // GPU-native solar corona evaluated directly in the paint pass over a finite
+    // settle window (eases to rest with 0% idle GPU/CPU draw; static under Reduce Motion).
     let glow_canvas = canvas(
         |_, _, _| {},
         move |bounds, _, window, _| {
-            let t = if reduce_motion {
-                0.0_f32
-            } else {
-                if window.is_window_active() {
-                    window.request_animation_frame();
-                }
-                started_at.elapsed().as_secs_f32()
-            };
+            let motion = corona_motion_state(started_at.elapsed(), reduce_motion, window.is_window_active());
+            if motion.request_next_frame {
+                window.request_animation_frame();
+            }
+            let t = motion.elapsed_secs;
+            let envelope = motion.envelope;
 
             let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
             let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
             let dark = palette.dark;
-            let color_shift = if reduce_motion { 0.0 } else { t * 0.055 };
-            let rim_color = icon_palette_color(if reduce_motion { 0.15 } else { t * 0.08 });
+            let color_shift = (t * 0.055) * envelope;
+            let rim_color = icon_palette_color(0.15 + (t * 0.08) * envelope);
 
             // 1. Steady soft tri-color core glow hugging the icon squircle.
             let core_lobes: [(f32, Hsla, f32); 3] = [
@@ -341,19 +386,21 @@ pub(super) fn render_shiny_logo(
             ];
 
             let half = side * 0.5;
-            let corona_spin = if reduce_motion { 0.0 } else { t * 0.18 };
+            let corona_spin = (t * 0.18) * envelope;
             for (deg, len_fac, base_w, freq, phase) in RAYS {
                 let base_ang = deg.to_radians() + corona_spin;
-                let (sway, len_wave, thick_wave, shimmer) = if reduce_motion {
+                let (sway, len_wave, thick_wave, shimmer) = if envelope == 0.0 {
                     (0.0, 0.0, 1.0, 1.0)
                 } else {
                     let s1 = (t * freq + phase).sin();
                     let s2 = (t * (freq * 0.63) + phase * 1.7).cos();
+                    let raw_thick_wave = 0.82 + 0.26 * (t * (freq * 0.85) + phase * 0.9).cos();
+                    let raw_shimmer = 0.68 + 0.44 * (0.5 + 0.5 * s1);
                     (
-                        0.12 * (t * (freq * 0.72) + phase * 1.3).sin(),
-                        0.46 * s1 + 0.18 * s2,
-                        0.82 + 0.26 * (t * (freq * 0.85) + phase * 0.9).cos(),
-                        0.68 + 0.44 * (0.5 + 0.5 * s1),
+                        0.12 * (t * (freq * 0.72) + phase * 1.3).sin() * envelope,
+                        (0.46 * s1 + 0.18 * s2) * envelope,
+                        1.0 + (raw_thick_wave - 1.0) * envelope,
+                        1.0 + (raw_shimmer - 1.0) * envelope,
                     )
                 };
 
@@ -541,4 +588,65 @@ pub(super) fn pill(label: SharedString, fg: Hsla, bg: Hsla) -> Div {
         .text_color(fg)
         .whitespace_nowrap()
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corona_motion_eases_and_stops_at_settle_boundary() {
+        let start = corona_motion_state(Duration::ZERO, false, true);
+        assert!(start.request_next_frame);
+        assert!((start.envelope - 1.0).abs() < f32::EPSILON);
+        assert!((start.elapsed_secs - 0.0).abs() < f32::EPSILON);
+
+        let mid = corona_motion_state(LOGO_CORONA_SETTLE_DURATION / 2, false, true);
+        assert!(mid.request_next_frame);
+        assert!(mid.envelope > 0.0 && mid.envelope < 1.0);
+        assert!((mid.envelope - 0.5).abs() < 1e-5);
+
+        let near_end = corona_motion_state(LOGO_CORONA_SETTLE_DURATION - Duration::from_millis(10), false, true);
+        assert!(near_end.request_next_frame);
+        assert!(near_end.envelope > 0.0 && near_end.envelope < mid.envelope);
+
+        let at_boundary = corona_motion_state(LOGO_CORONA_SETTLE_DURATION, false, true);
+        assert!(!at_boundary.request_next_frame);
+        assert_eq!(at_boundary.envelope, 0.0);
+        assert_eq!(at_boundary.elapsed_secs, 0.0);
+
+        let after_boundary = corona_motion_state(LOGO_CORONA_SETTLE_DURATION + Duration::from_secs(5), false, true);
+        assert!(!after_boundary.request_next_frame);
+        assert_eq!(after_boundary.envelope, 0.0);
+        assert_eq!(after_boundary.elapsed_secs, 0.0);
+    }
+
+    #[test]
+    fn corona_motion_is_static_under_reduce_motion() {
+        for elapsed in [
+            Duration::ZERO,
+            Duration::from_millis(250),
+            LOGO_CORONA_SETTLE_DURATION,
+            Duration::from_secs(10),
+        ] {
+            for window_active in [true, false] {
+                let state = corona_motion_state(elapsed, true, window_active);
+                assert!(!state.request_next_frame);
+                assert_eq!(state.envelope, 0.0);
+                assert_eq!(state.elapsed_secs, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn corona_motion_skips_frame_requests_when_window_inactive() {
+        let mid_inactive = corona_motion_state(LOGO_CORONA_SETTLE_DURATION / 2, false, false);
+        assert!(!mid_inactive.request_next_frame);
+        assert!(mid_inactive.envelope > 0.0 && mid_inactive.envelope < 1.0);
+
+        let settled_inactive = corona_motion_state(LOGO_CORONA_SETTLE_DURATION, false, false);
+        assert!(!settled_inactive.request_next_frame);
+        assert_eq!(settled_inactive.envelope, 0.0);
+        assert_eq!(settled_inactive.elapsed_secs, 0.0);
+    }
 }

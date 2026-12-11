@@ -97,6 +97,8 @@ pub struct Presentation {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod move_queue;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod swap_bases;
 pub use bd_adapter_core::pool;
 pub mod takeover;
 
@@ -108,8 +110,8 @@ mod windows;
 pub use crate::acl_win::clear_all_readonly_state;
 #[cfg(windows)]
 pub use crate::windows::{
-    disk_usage, free_space, free_space_with_progress, is_placeholder_in_sync, is_registered, mount, unregister, Error,
-    Mount,
+    disk_usage, free_space, free_space_with_progress, hydrate_placeholder, is_placeholder_in_sync, is_registered,
+    mount, unregister, Error, Mount,
 };
 
 #[cfg(test)]

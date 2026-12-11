@@ -40,7 +40,8 @@ impl MainView {
         );
         let place = w.place.clone();
         let found = w.found.clone();
-        let takeover_drive = w.takeover_drive.clone();
+        let inplace_drives = &w.takeover_eligible_drives;
+        let has_inplace = !inplace_drives.is_empty();
         let radio_dot = |selected: bool| {
             div()
                 .size(px(18.))
@@ -144,10 +145,13 @@ impl MainView {
             box_col.into_any_element()
         };
 
-        let mode_cards: AnyElement = if let Some(ref drive) = takeover_drive {
+        let mode_cards: AnyElement = if has_inplace {
             let inplace_selected = choices.take_over_in_place;
             let new_selected = !inplace_selected;
             let has_extra_new_controls = nameable || can_migrate_setup;
+            let total_hydrated_bytes: u64 = inplace_drives
+                .iter()
+                .fold(0u64, |acc, d| acc.saturating_add(d.hydrated_bytes));
 
             let mut inplace_tags = h_flex().gap_1p5().items_center().flex_wrap().pt_1();
             if cfg!(target_os = "linux") {
@@ -156,9 +160,9 @@ impl MainView {
                     palette.active_text,
                     palette.primary_soft,
                 ));
-            } else if drive.hydrated_bytes > 0 {
+            } else if total_hydrated_bytes > 0 {
                 inplace_tags = inplace_tags.child(pill(
-                    text(t!("wizard.tag_keep_local", size = human_size(drive.hydrated_bytes))),
+                    text(t!("wizard.tag_keep_local", size = human_size(total_hydrated_bytes))),
                     palette.active_text,
                     palette.primary_soft,
                 ));
@@ -174,6 +178,25 @@ impl MainView {
                     palette.muted,
                     palette.surface_subtle,
                 ));
+
+            let inplace_title = if inplace_drives.len() > 1 {
+                text(t!("wizard.mode_inplace_title_multi", count = inplace_drives.len()))
+            } else {
+                text(t!("wizard.mode_inplace_title"))
+            };
+            const MAX_PATHS_SHOWN: usize = 4;
+            let mut inplace_paths = v_flex().gap_0p5();
+            for d in inplace_drives.iter().take(MAX_PATHS_SHOWN) {
+                inplace_paths = inplace_paths.child(div().text_xs().text_color(palette.muted).truncate().child(text(
+                    t!("wizard.mode_inplace_sub", path = d.folder.display().to_string()),
+                )));
+            }
+            if inplace_drives.len() > MAX_PATHS_SHOWN {
+                inplace_paths = inplace_paths.child(div().text_xs().text_color(palette.muted).child(text(t!(
+                    "wizard.mode_inplace_more",
+                    count = inplace_drives.len() - MAX_PATHS_SHOWN
+                ))));
+            }
 
             let card_inplace = div()
                 .id("wizard-mode-inplace")
@@ -217,7 +240,7 @@ impl MainView {
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(palette.fg)
-                                            .child(text(t!("wizard.mode_inplace_title"))),
+                                            .child(inplace_title),
                                     )
                                     .child(pill(
                                         text(t!("wizard.recommended")),
@@ -225,10 +248,7 @@ impl MainView {
                                         palette.primary_soft,
                                     )),
                             )
-                            .child(div().text_xs().text_color(palette.muted).child(text(t!(
-                                "wizard.mode_inplace_sub",
-                                path = drive.folder.display().to_string()
-                            ))))
+                            .child(inplace_paths)
                             .child(inplace_tags),
                     ),
                 );
@@ -321,12 +341,12 @@ impl MainView {
                 .into_any_element()
         };
 
-        let intro_title = if takeover_drive.is_some() {
+        let intro_title = if has_inplace {
             text(t!("wizard.mode_title"))
         } else {
             text(t!("wizard.mode_title_simple"))
         };
-        let intro_sub = if takeover_drive.is_some() {
+        let intro_sub = if has_inplace {
             text(t!("wizard.mode_subtitle"))
         } else {
             text(t!("wizard.mode_subtitle_simple"))

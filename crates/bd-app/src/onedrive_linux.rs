@@ -16,6 +16,7 @@ use crate::host::{DetectedDrive, DetectedDriveKind, OneDriveDiscovery, OneDriveF
 /// What was changed, kept to put it back.
 const UNDO_FILE: &str = "onedrive-stopped.json";
 const TAKEOVER_FILE: &str = "takeover-state.json";
+pub const RESTORE_ON_UNINSTALL_FLAG: &str = "--restore-on-uninstall";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct StoppedUnit {
@@ -628,8 +629,9 @@ fn extract_confdirs_from_desktop_text(text: &str, home: &Path) -> Vec<PathBuf> {
 
 fn unit_instance_name(unit_name: &str) -> Option<&str> {
     unit_name
-        .strip_prefix("onedrive@")
-        .and_then(|s| s.strip_suffix(".service"))
+        .strip_suffix(".service")
+        .and_then(|s| s.split_once('@'))
+        .map(|(_, inst)| inst)
         .filter(|u| !u.is_empty())
 }
 
@@ -685,16 +687,39 @@ fn parse_systemctl_show(output: &str) -> Vec<(String, bool, bool)> {
     found
 }
 
+fn is_safe_unit_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 fn is_known_unit(name: &str) -> bool {
-    name == "onedrive.service"
-        || unit_instance_name(name).is_some_and(|u| {
-            u.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        })
+    if name.starts_with('-') {
+        return false;
+    }
+    let Some(stem) = name.strip_suffix(".service") else {
+        return false;
+    };
+    if !stem.to_ascii_lowercase().contains("onedrive") {
+        return false;
+    }
+    if let Some((prefix, instance)) = stem.split_once('@') {
+        is_safe_unit_segment(prefix) && is_safe_unit_segment(instance)
+    } else {
+        is_safe_unit_segment(stem)
+    }
 }
 
 /// Discovers candidate user systemd unit names from `systemctl --user` and `~/.config/systemd/user`.
 fn discover_unit_names(systemd_user_dir: Option<&Path>) -> Vec<String> {
+    discover_unit_names_with(systemd_user_dir, systemctl)
+}
+
+fn discover_unit_names_with(
+    systemd_user_dir: Option<&Path>,
+    mut run_systemctl: impl FnMut(&[&str]) -> Option<(bool, String)>,
+) -> Vec<String> {
     let mut names = BTreeSet::new();
     names.insert("onedrive.service".to_owned());
     if let Ok(user) = std::env::var("USER") {
@@ -710,19 +735,17 @@ fn discover_unit_names(systemd_user_dir: Option<&Path>) -> Vec<String> {
             "--all",
             "--no-legend",
             "--plain",
-            "onedrive.service",
-            "onedrive@*.service",
+            "*onedrive*.service",
         ][..],
         &[
             "list-unit-files",
             "--type=service",
             "--no-legend",
             "--plain",
-            "onedrive.service",
-            "onedrive@*.service",
+            "*onedrive*.service",
         ][..],
     ] {
-        if let Some((_, out)) = systemctl(args) {
+        if let Some((_, out)) = run_systemctl(args) {
             for line in out.lines() {
                 if let Some(unit) = line.split_whitespace().next() {
                     if is_known_unit(unit) {
@@ -747,8 +770,14 @@ fn collect_unit_names_in_dir(dir: &Path, names: &mut BTreeSet<String>) {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             if is_known_unit(name) {
                 names.insert(name.to_owned());
-            } else if path.is_dir() && name.ends_with(".wants") {
-                collect_unit_names_in_dir(&path, names);
+            } else if path.is_dir() {
+                if let Some(unit_name) = name.strip_suffix(".d") {
+                    if is_known_unit(unit_name) {
+                        names.insert(unit_name.to_owned());
+                    }
+                } else if name.ends_with(".wants") {
+                    collect_unit_names_in_dir(&path, names);
+                }
             }
         }
     }
@@ -1075,8 +1104,26 @@ fn find_with_scope(scope: OneDriveDiscovery) -> Option<OneDriveFound> {
     )
 }
 
+fn undo_path(data_dir: &Path) -> PathBuf {
+    bd_ffi::profiles::shared_dir(data_dir).join(UNDO_FILE)
+}
+
+/// Returns the shared `onedrive-stopped.json` path (if present) plus any legacy
+/// per-account `onedrive-stopped.json` files from earlier versions.
+fn undo_paths(data_dir: &Path) -> Vec<PathBuf> {
+    let shared_root = bd_ffi::profiles::shared_dir(data_dir);
+    let mut paths = Vec::new();
+    for dir in bd_ffi::profiles::all(&shared_root) {
+        let candidate = dir.join(UNDO_FILE);
+        if candidate.is_file() {
+            paths.push(candidate);
+        }
+    }
+    paths
+}
+
 pub fn stopped(data_dir: &Path) -> bool {
-    data_dir.join(UNDO_FILE).exists()
+    !undo_paths(data_dir).is_empty()
 }
 
 pub fn takeover_active(account_data_dir: &Path) -> bool {
@@ -1098,15 +1145,125 @@ pub fn clear_takeover_record(account_data_dir: &Path) {
     let _ = std::fs::remove_file(account_data_dir.join(TAKEOVER_FILE));
 }
 
+fn remove_empty_mount_dir_with_retries(folder: &Path) -> Result<(), String> {
+    let mut removed = !folder.exists();
+    for _ in 0..30 {
+        if removed {
+            break;
+        }
+        match std::fs::remove_dir(folder) {
+            Ok(()) => {
+                removed = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                removed = true;
+                break;
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    }
+    if !removed {
+        return Err(format!(
+            "could not remove mount directory {} (still busy); close terminals/files using it and retry",
+            folder.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Headless Linux uninstall rollback (`betterdrive-app --restore-on-uninstall`).
+///
+/// Reverts any active in-place OneDrive takeovers across all profiles, clears
+/// `takeover-journal.json`, and restores stopped `onedrive` user services and
+/// XDG autostart files once all recorded backup folders move back cleanly.
+///
+/// If a mount directory is still busy, its `takeover-state.json` is preserved
+/// and `onedrive` is NOT restarted so the client never syncs an empty folder.
+pub fn restore_on_uninstall(shared_root: &Path) -> Result<bool, String> {
+    let home = dirs::home_dir();
+    restore_on_uninstall_with(
+        shared_root,
+        home.as_deref(),
+        bd_mount::unregister,
+        remove_empty_mount_dir_with_retries,
+        restore,
+    )
+}
+
+fn restore_on_uninstall_with(
+    shared_root: &Path,
+    home: Option<&Path>,
+    mut unregister: impl FnMut(&Path) -> Result<(), String>,
+    mut remove_mount_dir: impl FnMut(&Path) -> Result<(), String>,
+    mut restore_onedrive: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<bool, String> {
+    let mut restored_anything = false;
+    let mut had_takeovers = false;
+    let mut errors = Vec::new();
+
+    for account_dir in bd_ffi::profiles::all(shared_root) {
+        let Some(record) = load_takeover_record(&account_dir) else {
+            continue;
+        };
+        had_takeovers = true;
+        if let Err(e) = unregister(&account_dir) {
+            eprintln!(
+                "BetterDrive: uninstall unregister failed for {}: {e}",
+                account_dir.display()
+            );
+        }
+        if record.backup.is_dir() {
+            if let Err(e) = remove_mount_dir(&record.folder) {
+                errors.push(e);
+                continue;
+            }
+            if let Err(e) = std::fs::rename(&record.backup, &record.folder) {
+                errors.push(format!(
+                    "could not restore {} from backup {}: {e}",
+                    record.folder.display(),
+                    record.backup.display()
+                ));
+                continue;
+            }
+        }
+        if let Some(home) = home {
+            let _ = bd_mount::reset_folder_location(&account_dir, home);
+        }
+        clear_takeover_record(&account_dir);
+        let _ = crate::takeover_journal::remove_root(shared_root, &account_dir);
+        restored_anything = true;
+    }
+
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+
+    if had_takeovers {
+        crate::takeover_journal::clear_journal(shared_root);
+    }
+
+    if stopped(shared_root) {
+        restore_onedrive(shared_root)?;
+        restored_anything = true;
+    }
+
+    Ok(restored_anything)
+}
+
 /// Stops all discovered user `onedrive` systemd units (including template
-/// instances like `onedrive@<profile>.service`), disables any XDG autostart
-/// entries, and terminates any lingering user `onedrive` monitor process.
+/// instances like `onedrive@<profile>.service` and custom `*onedrive*.service`
+/// units), disables any XDG autostart entries, and terminates any lingering
+/// user `onedrive` monitor process.
 pub fn stop(data_dir: &Path) -> Result<(), String> {
+    let started = std::time::Instant::now();
     if let Some(sys_unit) = system_onedrive_unit() {
+        tracing::warn!(target: "bd::onedrive_linux", unit = %sys_unit, "system OneDrive unit active; cannot stop");
         return Err(rust_i18n::t!("wizard.err_linux_system_service_active", unit = sys_unit).into_owned());
     }
-    let undo_path = data_dir.join(UNDO_FILE);
-    let mut undo = std::fs::read_to_string(&undo_path)
+    let shared_root = bd_ffi::profiles::shared_dir(data_dir);
+    let undo_file = undo_path(data_dir);
+    let mut undo = std::fs::read_to_string(&undo_file)
         .ok()
         .and_then(|t| serde_json::from_str::<Undo>(&t).ok())
         .unwrap_or_default();
@@ -1127,7 +1284,7 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
             undo.units.push(u);
         }
     }
-    let backup_dir = data_dir.join("disabled-autostart");
+    let backup_dir = shared_root.join("disabled-autostart");
     for file in find_autostart_files() {
         if let Some(name) = file.file_name() {
             let _ = std::fs::create_dir_all(&backup_dir);
@@ -1138,48 +1295,100 @@ pub fn stop(data_dir: &Path) -> Result<(), String> {
         }
     }
     if !undo.units.is_empty() || !undo.disabled_autostart.is_empty() {
+        std::fs::create_dir_all(&shared_root).map_err(|e| e.to_string())?;
         let note = serde_json::to_string(&undo).map_err(|e| e.to_string())?;
-        std::fs::write(&undo_path, note).map_err(|e| e.to_string())?;
+        std::fs::write(&undo_file, note).map_err(|e| e.to_string())?;
     }
     if !stop_onedrive_processes() {
+        tracing::warn!(target: "bd::onedrive_linux", "Linux OneDrive process still running after stop");
         return Err(rust_i18n::t!("error.onedrive_running").into_owned());
     }
+    tracing::info!(
+        target: "bd::onedrive_linux",
+        units = undo.units.len(),
+        autostart = undo.disabled_autostart.len(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "stopped Linux OneDrive"
+    );
     Ok(())
 }
 
 /// Undoes [`stop`], restoring all recorded user systemd units and XDG autostart files.
 pub fn restore(data_dir: &Path) -> Result<(), String> {
-    let file = data_dir.join(UNDO_FILE);
-    let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-    let undo: Undo = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let mut to_restore = undo.units;
-    if to_restore.is_empty() && !undo.unit.is_empty() {
-        to_restore.push(StoppedUnit {
-            unit: undo.unit,
-            enabled: undo.enabled,
-            active: undo.active,
-        });
+    let started = std::time::Instant::now();
+    let res = restore_with(data_dir, systemctl);
+    match &res {
+        Ok(()) => {
+            tracing::info!(target: "bd::onedrive_linux", duration_ms = started.elapsed().as_millis() as u64, "restored Linux OneDrive")
+        }
+        Err(err) => {
+            tracing::warn!(target: "bd::onedrive_linux", duration_ms = started.elapsed().as_millis() as u64, err = %err, "restore Linux OneDrive failed")
+        }
     }
+    res
+}
+
+fn restore_with(
+    data_dir: &Path,
+    mut run_systemctl: impl FnMut(&[&str]) -> Option<(bool, String)>,
+) -> Result<(), String> {
+    let files = undo_paths(data_dir);
+    if files.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no undo file found under {}", undo_path(data_dir).display()),
+        )
+        .to_string());
+    }
+
+    let mut to_restore: Vec<StoppedUnit> = Vec::new();
+    let mut autostart_to_restore: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+        let undo: Undo = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let mut units = undo.units;
+        if units.is_empty() && !undo.unit.is_empty() {
+            units.push(StoppedUnit {
+                unit: undo.unit,
+                enabled: undo.enabled,
+                active: undo.active,
+            });
+        }
+        for u in units {
+            if let Some(existing) = to_restore.iter_mut().find(|e| e.unit == u.unit) {
+                existing.enabled |= u.enabled;
+                existing.active |= u.active;
+            } else {
+                to_restore.push(u);
+            }
+        }
+        for pair in undo.disabled_autostart {
+            if !autostart_to_restore.contains(&pair) {
+                autostart_to_restore.push(pair);
+            }
+        }
+    }
+
     for u in &to_restore {
         if !is_known_unit(&u.unit) {
             return Err(rust_i18n::t!("wizard.err_linux_unknown_service").into_owned());
         }
         if u.enabled {
-            let (ok, _) = systemctl(&["enable", &u.unit])
+            let (ok, _) = run_systemctl(&["enable", &u.unit])
                 .ok_or_else(|| rust_i18n::t!("wizard.err_linux_systemctl_missing").into_owned())?;
             if !ok {
                 return Err(rust_i18n::t!("wizard.err_linux_reenable_failed").into_owned());
             }
         }
         if u.active {
-            let (ok, _) = systemctl(&["start", &u.unit])
+            let (ok, _) = run_systemctl(&["start", &u.unit])
                 .ok_or_else(|| rust_i18n::t!("wizard.err_linux_systemctl_missing").into_owned())?;
             if !ok {
                 return Err(rust_i18n::t!("wizard.err_linux_restart_failed").into_owned());
             }
         }
     }
-    for (orig, backup) in &undo.disabled_autostart {
+    for (orig, backup) in &autostart_to_restore {
         if backup.exists() {
             if let Some(parent) = orig.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -1187,7 +1396,10 @@ pub fn restore(data_dir: &Path) -> Result<(), String> {
             let _ = std::fs::rename(backup, orig);
         }
     }
-    std::fs::remove_file(file).map_err(|e| e.to_string())
+    for file in files {
+        std::fs::remove_file(file).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1668,5 +1880,285 @@ UnitFileState=enabled
         let mut hidden = resolve_sync_list_from_file(&bridge, &sync_list_file, "user@example.com");
         hidden.sort();
         assert_eq!(hidden, vec!["d_private", "d_videos"]);
+    }
+
+    #[test]
+    fn custom_onedrive_units_are_validated_and_discovered() {
+        // Accepted units (standard, template instances, custom names, mixed case).
+        assert!(is_known_unit("onedrive.service"));
+        assert!(is_known_unit("onedrive@work.service"));
+        assert!(is_known_unit("onedrive-work.service"));
+        assert!(is_known_unit("OneDrive-Personal.service"));
+        assert!(is_known_unit("custom_onedrive@alice.service"));
+
+        // Rejected units (empty templates, non-service, unrelated, unsafe characters).
+        assert!(!is_known_unit("onedrive@.service"));
+        assert!(!is_known_unit("onedrive-work@.service"));
+        assert!(!is_known_unit("@onedrive.service"));
+        assert!(!is_known_unit("onedrive@a@b.service"));
+        assert!(!is_known_unit("-onedrive.service"));
+        assert!(!is_known_unit("../onedrive.service"));
+        assert!(!is_known_unit("onedrive.timer"));
+        assert!(!is_known_unit("unrelated.service"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let systemd_dir = tmp.path().join("systemd/user");
+        std::fs::create_dir_all(systemd_dir.join("default.target.wants")).unwrap();
+        std::fs::create_dir_all(systemd_dir.join("onedrive-dropin.service.d")).unwrap();
+        std::fs::create_dir_all(systemd_dir.join("onedrive@.service.d")).unwrap();
+        std::fs::write(systemd_dir.join("onedrive-work.service"), "[Unit]\n").unwrap();
+        std::fs::write(systemd_dir.join("default.target.wants/OneDrive-SharePoint.service"), "").unwrap();
+
+        let mut seen_patterns = Vec::new();
+        let discovered = discover_unit_names_with(Some(&systemd_dir), |args| {
+            if let Some(pat) = args.last() {
+                seen_patterns.push((*pat).to_owned());
+            }
+            if args.first() == Some(&"list-units") {
+                Some((
+                    true,
+                    "onedrive-cli.service loaded active running OneDrive\n\
+                     onedrive@.service loaded inactive dead Template\n\
+                     other.service loaded active running Other\n"
+                        .to_owned(),
+                ))
+            } else {
+                Some((
+                    true,
+                    "onedrive-personal.service enabled\n\
+                     onedrive@.service static\n"
+                        .to_owned(),
+                ))
+            }
+        });
+
+        assert_eq!(seen_patterns, vec!["*onedrive*.service", "*onedrive*.service"]);
+        assert!(discovered.contains(&"onedrive.service".to_owned()));
+        assert!(discovered.contains(&"onedrive-work.service".to_owned()));
+        assert!(discovered.contains(&"onedrive-dropin.service".to_owned()));
+        assert!(discovered.contains(&"OneDrive-SharePoint.service".to_owned()));
+        assert!(discovered.contains(&"onedrive-cli.service".to_owned()));
+        assert!(discovered.contains(&"onedrive-personal.service".to_owned()));
+        assert!(!discovered.contains(&"onedrive@.service".to_owned()));
+        assert!(!discovered.contains(&"other.service".to_owned()));
+    }
+
+    #[test]
+    fn undo_state_normalizes_to_shared_dir_and_restores_legacy_per_account_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared = tmp.path().join("BetterDrive");
+        let secondary = bd_ffi::profiles::dir_for_number(&shared, 2);
+        std::fs::create_dir_all(&secondary).unwrap();
+
+        assert_eq!(undo_path(&shared), shared.join(UNDO_FILE));
+        assert_eq!(undo_path(&secondary), shared.join(UNDO_FILE));
+        assert!(!stopped(&shared));
+        assert!(!stopped(&secondary));
+
+        // Simulate a legacy undo file written under a secondary account directory.
+        let autostart_orig = tmp.path().join("autostart/onedrive.desktop");
+        let autostart_backup = secondary.join("disabled-autostart/onedrive.desktop");
+        std::fs::create_dir_all(autostart_backup.parent().unwrap()).unwrap();
+        std::fs::write(&autostart_backup, "[Desktop Entry]\n").unwrap();
+
+        let legacy_undo = Undo {
+            units: vec![StoppedUnit {
+                unit: "onedrive-work.service".into(),
+                enabled: true,
+                active: true,
+            }],
+            disabled_autostart: vec![(autostart_orig.clone(), autostart_backup.clone())],
+            ..Undo::default()
+        };
+        std::fs::write(secondary.join(UNDO_FILE), serde_json::to_string(&legacy_undo).unwrap()).unwrap();
+
+        // Both primary and secondary hosts see `stopped == true`.
+        assert!(stopped(&shared));
+        assert!(stopped(&secondary));
+
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        restore_with(&shared, |args| {
+            calls.push(args.iter().map(|s| (*s).to_owned()).collect());
+            Some((true, String::new()))
+        })
+        .unwrap();
+
+        assert_eq!(
+            calls,
+            vec![
+                vec!["enable".to_owned(), "onedrive-work.service".to_owned()],
+                vec!["start".to_owned(), "onedrive-work.service".to_owned()],
+            ]
+        );
+        assert!(autostart_orig.is_file());
+        assert!(!autostart_backup.exists());
+        assert!(!secondary.join(UNDO_FILE).exists());
+        assert!(!stopped(&shared));
+    }
+
+    #[test]
+    fn restore_on_uninstall_reverts_single_and_multi_account_takeovers_and_services() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let shared = tmp.path().join("data/BetterDrive");
+        let secondary = bd_ffi::profiles::dir_for_number(&shared, 2);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&secondary).unwrap();
+
+        // No-op when no takeover or undo files exist.
+        let mut restored_services = false;
+        let noop = restore_on_uninstall_with(
+            &shared,
+            Some(&home),
+            |_| Ok(()),
+            |_| Ok(()),
+            |_| {
+                restored_services = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!noop);
+        assert!(!restored_services);
+
+        // Set up primary + secondary takeovers, shared journal, and shared undo file.
+        let folder1 = home.join("OneDrive");
+        let backup1 = home.join("OneDrive.onedrive-backup");
+        let folder2 = home.join("OneDriveWork");
+        let backup2 = home.join("OneDriveWork.onedrive-backup");
+        std::fs::create_dir_all(&folder1).unwrap();
+        std::fs::create_dir_all(&backup1).unwrap();
+        std::fs::write(backup1.join("personal.txt"), "p").unwrap();
+        std::fs::create_dir_all(&folder2).unwrap();
+        std::fs::create_dir_all(&backup2).unwrap();
+        std::fs::write(backup2.join("work.txt"), "w").unwrap();
+
+        save_takeover_record(
+            &shared,
+            &LinuxTakeoverRecord {
+                folder: folder1.clone(),
+                backup: backup1.clone(),
+            },
+        )
+        .unwrap();
+        save_takeover_record(
+            &secondary,
+            &LinuxTakeoverRecord {
+                folder: folder2.clone(),
+                backup: backup2.clone(),
+            },
+        )
+        .unwrap();
+        crate::takeover_journal::upsert_root(
+            &shared,
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: shared.clone(),
+                folder: folder1.clone(),
+                backup: Some(backup1.clone()),
+                kind: None,
+                phase: "mounted".into(),
+            },
+        )
+        .unwrap();
+        crate::takeover_journal::upsert_root(
+            &shared,
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: secondary.clone(),
+                folder: folder2.clone(),
+                backup: Some(backup2.clone()),
+                kind: None,
+                phase: "mounted".into(),
+            },
+        )
+        .unwrap();
+        std::fs::write(undo_path(&shared), r#"{"units":[]}"#).unwrap();
+
+        let mut unregistered = Vec::new();
+        let mut restored_root: Option<PathBuf> = None;
+        let restored = restore_on_uninstall_with(
+            &shared,
+            Some(&home),
+            |dir| {
+                unregistered.push(dir.to_path_buf());
+                Ok(())
+            },
+            |dir| std::fs::remove_dir(dir).map_err(|e| e.to_string()),
+            |root| {
+                restored_root = Some(root.to_path_buf());
+                std::fs::remove_file(undo_path(root)).map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+
+        assert!(restored);
+        assert_eq!(unregistered, vec![shared.clone(), secondary.clone()]);
+        assert_eq!(restored_root.as_deref(), Some(shared.as_path()));
+        assert!(folder1.join("personal.txt").is_file());
+        assert!(folder2.join("work.txt").is_file());
+        assert!(!backup1.exists());
+        assert!(!backup2.exists());
+        assert!(!takeover_active(&shared));
+        assert!(!takeover_active(&secondary));
+        assert!(!crate::takeover_journal::journal_path(&shared).exists());
+        assert!(!stopped(&shared));
+    }
+
+    #[test]
+    fn restore_on_uninstall_keeps_state_and_skips_service_restart_when_mount_is_busy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let shared = tmp.path().join("data/BetterDrive");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+
+        let folder = home.join("OneDrive");
+        let backup = home.join("OneDrive.onedrive-backup");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(backup.join("important.txt"), "keep").unwrap();
+
+        save_takeover_record(
+            &shared,
+            &LinuxTakeoverRecord {
+                folder: folder.clone(),
+                backup: backup.clone(),
+            },
+        )
+        .unwrap();
+        crate::takeover_journal::upsert_root(
+            &shared,
+            crate::takeover_journal::TakenOverRoot {
+                account_data_dir: shared.clone(),
+                folder: folder.clone(),
+                backup: Some(backup.clone()),
+                kind: None,
+                phase: "mounted".into(),
+            },
+        )
+        .unwrap();
+        std::fs::write(undo_path(&shared), r#"{"units":[]}"#).unwrap();
+
+        let mut service_restarted = false;
+        let err = restore_on_uninstall_with(
+            &shared,
+            Some(&home),
+            |_| Ok(()),
+            |dir| Err(format!("{} is busy", dir.display())),
+            |_| {
+                service_restarted = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.contains("busy"), "unexpected error: {err}");
+        assert!(!service_restarted, "onedrive must not restart on an empty mountpoint");
+        assert!(takeover_active(&shared), "takeover-state.json must be preserved");
+        assert!(
+            crate::takeover_journal::journal_path(&shared).exists(),
+            "takeover-journal.json must be preserved"
+        );
+        assert!(backup.join("important.txt").is_file(), "backup must stay intact");
+        assert!(stopped(&shared), "undo file must remain for retry");
     }
 }

@@ -80,10 +80,12 @@ impl TaskProgress {
 }
 
 /// Titles of the menu bar (tray) menu, already translated.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MenuLabels {
     pub show: String,
     pub folder: String,
+    pub pause: String,
+    pub resume: String,
     pub refresh: String,
     pub updates: String,
     pub quit: String,
@@ -115,6 +117,33 @@ pub struct MigrationReport {
     pub failed_files: Vec<(PathBuf, String)>,
 }
 
+/// Per-file failure reported while copying unsynced local OneDrive files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct UnsyncedCopyFailure {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Structured report returned after copying unsynced local files from OneDrive into BetterDrive.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct UnsyncedCopyReport {
+    #[serde(default)]
+    pub copied: u64,
+    #[serde(default)]
+    pub conflict_copies: u64,
+    #[serde(default)]
+    pub failed_files: Vec<UnsyncedCopyFailure>,
+    #[serde(default)]
+    pub fatal_error: Option<String>,
+}
+
+impl UnsyncedCopyReport {
+    /// Returns `true` when any fatal error or per-file copy failure occurred.
+    pub fn has_errors(&self) -> bool {
+        self.fatal_error.as_deref().is_some_and(|e| !e.is_empty()) || !self.failed_files.is_empty()
+    }
+}
+
 /// Kind of synced drive discovered in an existing OneDrive installation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetectedDriveKind {
@@ -129,6 +158,8 @@ pub enum DetectedDriveKind {
 pub struct DetectedDrive {
     pub kind: Option<DetectedDriveKind>,
     pub label: String,
+    /// Organization/tenant suffix parsed from macOS `OneDrive-<Org>` or `OneDrive-SharedLibraries-<Org>` folders.
+    pub organization: Option<String>,
     pub email: Option<String>,
     pub tenant_id: Option<String>,
     pub cid: Option<String>,
@@ -146,6 +177,8 @@ pub struct DetectedDrive {
     pub library_title: Option<String>,
     pub folder: PathBuf,
     pub sync_root_id: Option<String>,
+    /// Local Microsoft OneDrive `SyncEngineDatabase.db` for fast read-only offline import during migration.
+    pub onedrive_db: Option<PathBuf>,
     /// Files already completely resident on disk (adopted with zero re-download).
     pub hydrated_files: u64,
     pub hydrated_bytes: u64,
@@ -159,6 +192,8 @@ pub struct DetectedDrive {
     pub office_locks: usize,
     /// True when this drive can be taken over in-place at its exact existing path.
     pub can_take_over_in_place: bool,
+    /// True during Phase 1 quick discovery while the per-drive disk audit is still running.
+    pub audit_pending: bool,
     pub warnings: Vec<String>,
     /// Per-profile migration settings (Linux `onedrive` client profiles).
     pub confdir: Option<PathBuf>,
@@ -169,13 +204,23 @@ pub struct DetectedDrive {
     pub rate_limit: u64,
 }
 
+/// Live sub-stage progress reported during Phase 4 in-place folder takeover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeoverStageProgress {
+    Scanning { scanned: u64 },
+    Preflight,
+    Unregistering,
+    Scrubbing { done: u64, total: u64 },
+    Mounting,
+}
+
 /// Summary returned after an in-place takeover of an existing OneDrive folder.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TakeoverSummary {
     pub folder: PathBuf,
     pub hydrated_kept_files: u64,
     pub hydrated_kept_bytes: u64,
-    pub pins_restored: usize,
+    pub pins_queued: usize,
     pub stubs_replaced: u64,
     pub unsynced_copied: u64,
 }
@@ -439,6 +484,12 @@ pub trait Host: Send + Sync + 'static {
     fn find_onedrive(&self) -> Option<OneDriveFound> {
         None
     }
+    /// Fast onboarding inventory (registry / sync roots only, zero recursive disk walk)
+    /// used to populate the wizard immediately before [`Host::find_onedrive`] completes.
+    /// Hosts without a separate fast path return `None`.
+    fn find_onedrive_quick(&self) -> Option<OneDriveFound> {
+        None
+    }
     /// Lightweight probe of live OneDrive status (running, autostart, accounts/folders,
     /// and redirected profile folders) without walking OneDrive folder trees.
     fn find_onedrive_status(&self) -> Option<OneDriveFound> {
@@ -449,18 +500,23 @@ pub trait Host: Send + Sync + 'static {
     fn request_onedrive_folder_access(&self) -> Result<Option<OneDriveFound>, String> {
         Ok(self.find_onedrive())
     }
-    /// Audits 100% locally materialized files inside granted OneDrive folders against `state.db`
-    /// using `QuickXorHash`, returning `(drive_folder, unsynced_relative_paths)` pairs.
+    /// Audits 100% locally materialized files inside the explicitly specified `target_folders`
+    /// against `state.db` using `QuickXorHash`, returning `(drive_folder, unsynced_relative_paths)` pairs.
     fn audit_onedrive_unsynced(
         &self,
         _account_data_dir: &std::path::Path,
+        _target_folders: &[PathBuf],
     ) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
         Ok(Vec::new())
     }
     /// Copies confirmed unsynced files from `source_root` into this account's BetterDrive folder
     /// without altering or deleting source files.
-    fn copy_onedrive_unsynced(&self, _source_root: &std::path::Path, _rel_paths: &[String]) -> Result<u64, String> {
-        Ok(0)
+    fn copy_onedrive_unsynced(
+        &self,
+        _source_root: &std::path::Path,
+        _rel_paths: &[String],
+    ) -> Result<UnsyncedCopyReport, String> {
+        Ok(UnsyncedCopyReport::default())
     }
     /// Makes BetterDrive the app that the "Sync" button of a SharePoint
     /// library opens, where the system lets an app say so itself.
@@ -469,6 +525,11 @@ pub trait Host: Send + Sync + 'static {
     /// installed, and what is needed to undo this is kept.
     fn stop_onedrive(&self) -> Result<(), String> {
         Err(rust_i18n::t!("error.not_on_this_system").into_owned())
+    }
+    /// Interactive version triggered by a user click (may request OS elevation on Windows
+    /// to disable administrator-owned OneDrive startup scheduled tasks).
+    fn stop_onedrive_interactive(&self) -> Result<(), String> {
+        self.stop_onedrive()
     }
     /// Undoes [`Host::stop_onedrive`].
     fn restore_onedrive(&self) -> Result<(), String> {
@@ -532,6 +593,16 @@ pub trait Host: Send + Sync + 'static {
     ) -> Result<TakeoverSummary, String> {
         self.take_over_onedrive_folder(onedrive_folder, account_data_dir)
     }
+    /// Like [`take_over_onedrive_folder_without_stopping`], reporting live sub-stage progress
+    /// so the migration screen shows exact counts during scanning, unregistering, scrubbing, and mounting.
+    fn take_over_onedrive_folder_with_progress(
+        &self,
+        onedrive_folder: &std::path::Path,
+        account_data_dir: &std::path::Path,
+        _on_progress: &(dyn Fn(TakeoverStageProgress) + Sync),
+    ) -> Result<TakeoverSummary, String> {
+        self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir)
+    }
     /// Cleanly reverts an in-place takeover so the official OneDrive client can
     /// resume managing the folder without placeholder conflicts.
     fn revert_onedrive_takeover(&self) -> Result<(), String> {
@@ -576,8 +647,8 @@ pub trait Host: Send + Sync + 'static {
     /// Returns the state actually in force after the request.
     fn set_launch_at_login(&self, wanted: bool) -> Result<bool, String>;
 
-    /// Updates the menu bar icon: summary line, and alert state when writes were refused.
-    fn set_menu(&self, summary: &str, alert: bool);
+    /// Updates the menu bar icon: summary line, alert state, and whether syncing is paused.
+    fn set_menu(&self, summary: &str, alert: bool, paused: bool);
     /// Sets the titles of the menu bar menu (at launch and when the language changes).
     fn set_menu_labels(&self, _labels: &MenuLabels) {}
     /// Called after the interface language changes, so platform integrations
@@ -661,7 +732,7 @@ impl Host for StubHost {
     fn set_launch_at_login(&self, _: bool) -> Result<bool, String> {
         Err(rust_i18n::t!("error.login_item").into_owned())
     }
-    fn set_menu(&self, _: &str, _: bool) {}
+    fn set_menu(&self, _: &str, _: bool, _: bool) {}
     fn quit_on_close(&self) -> bool {
         true
     }

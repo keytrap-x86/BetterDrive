@@ -9,7 +9,9 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::host::{DetectedDrive, DetectedDriveKind};
+#[cfg(test)]
+use crate::host::UnsyncedCopyFailure;
+use crate::host::{DetectedDrive, DetectedDriveKind, UnsyncedCopyReport};
 
 /// One `OneDrive-*` directory scanned metadata-only by `Host.swift`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -30,6 +32,8 @@ pub struct ScannedOneDriveFolder {
     pub office_locks: usize,
     #[serde(default)]
     pub materialized_files: Vec<String>,
+    #[serde(default)]
+    pub shared_library: bool,
 }
 
 /// JSON payload returned by `bd_host_onedrive_inventory()`.
@@ -41,25 +45,71 @@ pub struct CloudStorageInventory {
     pub drives: Vec<ScannedOneDriveFolder>,
 }
 
-/// Classifies a `~/Library/CloudStorage` folder name into a [`DetectedDriveKind`].
+/// Classifies a `~/Library/CloudStorage` folder name into its [`DetectedDriveKind`]
+/// and optional organization suffix (for Business and SharePoint folders).
 /// Returns `None` for non-OneDrive folders.
-pub fn classify_onedrive_folder(name: &str) -> Option<DetectedDriveKind> {
+pub fn classify_onedrive_folder_with_org(name: &str) -> Option<(DetectedDriveKind, Option<String>)> {
     let suffix = name.strip_prefix("OneDrive-")?;
-    if suffix.is_empty() {
+    let trimmed = suffix.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    if suffix.eq_ignore_ascii_case("Personal") || suffix.eq_ignore_ascii_case("Personnel") {
-        Some(DetectedDriveKind::Personal)
-    } else if suffix.to_ascii_lowercase().starts_with("sharedlibraries-") {
-        Some(DetectedDriveKind::SharePointLibrary)
+    if trimmed.eq_ignore_ascii_case("Personal") || trimmed.eq_ignore_ascii_case("Personnel") {
+        Some((DetectedDriveKind::Personal, None))
+    } else if trimmed.len() >= "sharedlibraries-".len()
+        && trimmed[.."sharedlibraries-".len()].eq_ignore_ascii_case("sharedlibraries-")
+    {
+        let org = trimmed["sharedlibraries-".len()..].trim();
+        let org = (!org.is_empty()).then(|| org.to_owned());
+        Some((DetectedDriveKind::SharePointLibrary, org))
     } else {
-        Some(DetectedDriveKind::Business)
+        Some((DetectedDriveKind::Business, Some(trimmed.to_owned())))
     }
+}
+
+/// Classifies a `~/Library/CloudStorage` folder name into a [`DetectedDriveKind`].
+/// Returns `None` for non-OneDrive folders.
+#[cfg(test)]
+pub fn classify_onedrive_folder(name: &str) -> Option<DetectedDriveKind> {
+    classify_onedrive_folder_with_org(name).map(|(kind, _)| kind)
 }
 
 /// Parses the JSON returned by `bd_host_onedrive_inventory()`.
 pub fn parse_inventory_json(raw: &str) -> CloudStorageInventory {
     serde_json::from_str(raw).unwrap_or_default()
+}
+
+/// Strips the leading `OneDrive-SharedLibraries-` prefix (case-insensitive) when present.
+fn strip_shared_libraries_prefix(name: &str) -> &str {
+    const PREFIX: &str = "OneDrive-SharedLibraries-";
+    if name.len() >= PREFIX.len() && name[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        &name[PREFIX.len()..]
+    } else {
+        name
+    }
+}
+
+/// Parses the structured JSON report returned by `HostServices.copyUnsyncedFiles`.
+pub fn parse_copy_report_json(raw: &str) -> Result<UnsyncedCopyReport, String> {
+    serde_json::from_str::<UnsyncedCopyReport>(raw).map_err(|e| format!("invalid copy report JSON: {e}"))
+}
+
+/// Filters `inventory.drives` to only the folders explicitly listed in `target_folders`.
+pub fn filter_inventory_drives<'a>(
+    inventory: &'a CloudStorageInventory,
+    target_folders: &[PathBuf],
+) -> Vec<&'a ScannedOneDriveFolder> {
+    if target_folders.is_empty() {
+        return Vec::new();
+    }
+    inventory
+        .drives
+        .iter()
+        .filter(|scanned| {
+            let scanned_path = Path::new(&scanned.path);
+            target_folders.iter().any(|target| target.as_path() == scanned_path)
+        })
+        .collect()
 }
 
 /// Converts a scanned Swift [`CloudStorageInventory`] into `DetectedDrive` entries
@@ -69,8 +119,21 @@ pub fn build_detected_drives(inventory: &CloudStorageInventory) -> (Vec<Detected
     let mut folders = Vec::new();
 
     for scanned in &inventory.drives {
-        let Some(kind) = classify_onedrive_folder(&scanned.name) else {
-            continue;
+        let (kind, organization) = if scanned.shared_library {
+            let org = classify_onedrive_folder_with_org(&scanned.name).and_then(|(_, org)| org);
+            (DetectedDriveKind::SharePointLibrary, org)
+        } else {
+            let Some((k, org)) = classify_onedrive_folder_with_org(&scanned.name) else {
+                continue;
+            };
+            (k, org)
+        };
+        let (site_title, library_title) = if kind == DetectedDriveKind::SharePointLibrary {
+            let raw_title = strip_shared_libraries_prefix(&scanned.name);
+            let (site, lib) = crate::sharepoint_discovery::parse_site_and_library_title(raw_title);
+            ((!site.is_empty()).then_some(site), lib)
+        } else {
+            (None, None)
         };
         let path = PathBuf::from(&scanned.path);
         let mut warnings = vec![rust_i18n::t!("wizard.warn_macos_isolated").into_owned()];
@@ -84,6 +147,9 @@ pub fn build_detected_drives(inventory: &CloudStorageInventory) -> (Vec<Detected
         drives.push(DetectedDrive {
             kind: Some(kind),
             label: scanned.name.clone(),
+            site_title,
+            library_title,
+            organization,
             folder: path,
             hydrated_files: scanned.hydrated_files,
             hydrated_bytes: scanned.hydrated_bytes,
@@ -139,6 +205,7 @@ pub fn audit_materialized_files_against_state_db(
     materialized_rel_paths: &[String],
     data_dir: &Path,
 ) -> Result<Vec<String>, String> {
+    let started = std::time::Instant::now();
     if materialized_rel_paths.is_empty() {
         return Ok(Vec::new());
     }
@@ -220,16 +287,49 @@ pub fn audit_materialized_files_against_state_db(
 
     unsynced.sort();
     unsynced.dedup();
+    tracing::info!(
+        target: "bd::onedrive_mac",
+        checked = materialized_rel_paths.len(),
+        unsynced_count = unsynced.len(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "audited materialized OneDrive files against state.db"
+    );
     Ok(unsynced)
 }
 
-/// Copies only the confirmed unsynced relative paths from `source_root` into `dst_root`,
-/// preserving directory structure and never modifying or deleting source files.
+/// Formats a non-overwriting conflict-copy filename matching `Host.swift`:
+/// `name (unsynced copy).ext` for `attempt == 1`, `name (unsynced copy N).ext` for `attempt >= 2`.
 #[cfg(test)]
-pub fn copy_unsynced_files_to_dir(source_root: &Path, dst_root: &Path, rel_paths: &[String]) -> u64 {
-    let mut copied = 0u64;
+pub fn conflict_copy_candidate_name(file_name: &str, attempt: u32) -> String {
+    let suffix = if attempt <= 1 {
+        " (unsynced copy)".to_owned()
+    } else {
+        format!(" (unsynced copy {attempt})")
+    };
+    if let Some(dot_idx) = file_name.rfind('.') {
+        if dot_idx > 0 {
+            let (stem, ext) = file_name.split_at(dot_idx);
+            return format!("{stem}{suffix}{ext}");
+        }
+    }
+    format!("{file_name}{suffix}")
+}
+
+/// Copies only the confirmed unsynced relative paths from `source_root` into `dst_root`,
+/// streaming bytes without overwriting existing destination files (writing unique conflict copies
+/// instead) and never modifying or deleting source files.
+#[cfg(test)]
+pub fn copy_unsynced_files_to_dir(source_root: &Path, dst_root: &Path, rel_paths: &[String]) -> UnsyncedCopyReport {
+    use std::fs::{File, OpenOptions};
+    use std::io::ErrorKind;
+
+    let mut report = UnsyncedCopyReport::default();
     for rel in rel_paths {
         let Some(parts) = safe_relative_parts(rel) else {
+            report.failed_files.push(UnsyncedCopyFailure {
+                path: rel.clone(),
+                reason: "invalid relative path".to_owned(),
+            });
             continue;
         };
         let mut src = source_root.to_path_buf();
@@ -238,19 +338,84 @@ pub fn copy_unsynced_files_to_dir(source_root: &Path, dst_root: &Path, rel_paths
             src.push(part);
             dst.push(part);
         }
-        if !src.is_file() {
-            continue;
-        }
+        let mut src_file = match File::open(&src) {
+            Ok(f) => f,
+            Err(e) => {
+                report.failed_files.push(UnsyncedCopyFailure {
+                    path: rel.clone(),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
         if let Some(parent) = dst.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                report.failed_files.push(UnsyncedCopyFailure {
+                    path: rel.clone(),
+                    reason: e.to_string(),
+                });
                 continue;
             }
         }
-        if std::fs::copy(&src, &dst).is_ok() {
-            copied += 1;
+        let mut target = dst.clone();
+        let mut is_conflict = false;
+        let dst_file = match OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let file_name = parts.last().copied().unwrap_or("file");
+                let parent = dst.parent().unwrap_or(dst_root);
+                let mut opened = None;
+                let mut open_err = None;
+                for attempt in 1..=10_000u32 {
+                    let candidate = parent.join(conflict_copy_candidate_name(file_name, attempt));
+                    match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                        Ok(f) => {
+                            target = candidate;
+                            is_conflict = true;
+                            opened = Some(f);
+                            break;
+                        }
+                        Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                        Err(err) => {
+                            open_err = Some(err.to_string());
+                            break;
+                        }
+                    }
+                }
+                if opened.is_none() {
+                    report.failed_files.push(UnsyncedCopyFailure {
+                        path: rel.clone(),
+                        reason: open_err.unwrap_or_else(|| "could not allocate unique conflict copy name".to_owned()),
+                    });
+                }
+                opened
+            }
+            Err(e) => {
+                report.failed_files.push(UnsyncedCopyFailure {
+                    path: rel.clone(),
+                    reason: e.to_string(),
+                });
+                None
+            }
+        };
+        let Some(mut dst_file) = dst_file else {
+            continue;
+        };
+        if let Err(e) = std::io::copy(&mut src_file, &mut dst_file) {
+            drop(dst_file);
+            let _ = std::fs::remove_file(&target);
+            report.failed_files.push(UnsyncedCopyFailure {
+                path: rel.clone(),
+                reason: e.to_string(),
+            });
+            continue;
+        }
+        report.copied += 1;
+        if is_conflict {
+            report.conflict_copies += 1;
         }
     }
-    copied
+    report
 }
 
 #[cfg(test)]
@@ -334,6 +499,60 @@ mod tests {
         assert!(!drives[0].can_take_over_in_place);
         assert_eq!(drives[1].label, "OneDrive-SharedLibraries-Contoso");
         assert_eq!(drives[1].kind, Some(DetectedDriveKind::SharePointLibrary));
+        assert_eq!(drives[1].site_title.as_deref(), Some("Contoso"));
+        assert_eq!(drives[1].library_title, None);
+    }
+
+    #[test]
+    fn parses_expanded_macos_shared_library_titles() {
+        let raw = r#"{
+            "granted": true,
+            "drives": [
+                {
+                    "name": "Engineering - Documents",
+                    "path": "/Users/alice/Library/CloudStorage/OneDrive-SharedLibraries-Contoso/Engineering - Documents",
+                    "hydrated_files": 3,
+                    "hydrated_bytes": 1024,
+                    "dehydrated_files": 4,
+                    "shared_library": true
+                },
+                {
+                    "name": "Marketing",
+                    "path": "/Users/alice/Library/CloudStorage/OneDrive-SharedLibraries-Contoso/Marketing",
+                    "hydrated_files": 1,
+                    "hydrated_bytes": 512,
+                    "dehydrated_files": 0,
+                    "shared_library": true
+                },
+                {
+                    "name": "OneDrive-SharedLibraries-EmptyOrg",
+                    "path": "/Users/alice/Library/CloudStorage/OneDrive-SharedLibraries-EmptyOrg",
+                    "hydrated_files": 0,
+                    "hydrated_bytes": 0,
+                    "dehydrated_files": 0,
+                    "shared_library": true
+                }
+            ]
+        }"#;
+        let inv = parse_inventory_json(raw);
+        let (drives, folders) = build_detected_drives(&inv);
+        assert_eq!(drives.len(), 3);
+        assert_eq!(folders.len(), 3);
+
+        assert_eq!(drives[0].label, "Engineering - Documents");
+        assert_eq!(drives[0].kind, Some(DetectedDriveKind::SharePointLibrary));
+        assert_eq!(drives[0].site_title.as_deref(), Some("Engineering"));
+        assert_eq!(drives[0].library_title.as_deref(), Some("Documents"));
+
+        assert_eq!(drives[1].label, "Marketing");
+        assert_eq!(drives[1].kind, Some(DetectedDriveKind::SharePointLibrary));
+        assert_eq!(drives[1].site_title.as_deref(), Some("Marketing"));
+        assert_eq!(drives[1].library_title, None);
+
+        assert_eq!(drives[2].label, "OneDrive-SharedLibraries-EmptyOrg");
+        assert_eq!(drives[2].kind, Some(DetectedDriveKind::SharePointLibrary));
+        assert_eq!(drives[2].site_title.as_deref(), Some("EmptyOrg"));
+        assert_eq!(drives[2].library_title, None);
     }
 
     #[test]
@@ -420,8 +639,10 @@ mod tests {
             vec!["Docs/new_local.txt".to_owned(), "edited_same_size.txt".to_owned()]
         );
 
-        let copied = copy_unsynced_files_to_dir(&onedrive_dir, &betterdrive_dir, &unsynced);
-        assert_eq!(copied, 2);
+        let report = copy_unsynced_files_to_dir(&onedrive_dir, &betterdrive_dir, &unsynced);
+        assert_eq!(report.copied, 2);
+        assert_eq!(report.conflict_copies, 0);
+        assert!(!report.has_errors());
         assert_eq!(
             std::fs::read(betterdrive_dir.join("edited_same_size.txt")).unwrap(),
             b"LOCAL_EDIT"
@@ -439,5 +660,149 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
         let _ = std::fs::remove_dir_all(&onedrive_dir);
         let _ = std::fs::remove_dir_all(&betterdrive_dir);
+    }
+
+    #[test]
+    fn preserves_organization_suffix_in_classification_and_detected_drives() {
+        assert_eq!(
+            classify_onedrive_folder_with_org("OneDrive-Personal"),
+            Some((DetectedDriveKind::Personal, None))
+        );
+        assert_eq!(
+            classify_onedrive_folder_with_org("OneDrive-Personnel"),
+            Some((DetectedDriveKind::Personal, None))
+        );
+        assert_eq!(
+            classify_onedrive_folder_with_org("OneDrive-Contoso"),
+            Some((DetectedDriveKind::Business, Some("Contoso".to_owned())))
+        );
+        assert_eq!(
+            classify_onedrive_folder_with_org("OneDrive-Fabrikam Corp"),
+            Some((DetectedDriveKind::Business, Some("Fabrikam Corp".to_owned())))
+        );
+        assert_eq!(
+            classify_onedrive_folder_with_org("OneDrive-SharedLibraries-Contoso"),
+            Some((DetectedDriveKind::SharePointLibrary, Some("Contoso".to_owned())))
+        );
+        assert_eq!(classify_onedrive_folder_with_org("OneDrive-"), None);
+
+        let inv = CloudStorageInventory {
+            granted: true,
+            drives: vec![
+                ScannedOneDriveFolder {
+                    name: "OneDrive-Contoso".into(),
+                    path: "/Users/alice/Library/CloudStorage/OneDrive-Contoso".into(),
+                    hydrated_files: 1,
+                    hydrated_bytes: 100,
+                    dehydrated_files: 0,
+                    modified_local_count: 1,
+                    personal_vault: false,
+                    office_locks: 0,
+                    shared_library: false,
+                    materialized_files: vec!["a.txt".into()],
+                },
+                ScannedOneDriveFolder {
+                    name: "OneDrive-Fabrikam".into(),
+                    path: "/Users/alice/Library/CloudStorage/OneDrive-Fabrikam".into(),
+                    hydrated_files: 2,
+                    hydrated_bytes: 200,
+                    dehydrated_files: 0,
+                    modified_local_count: 0,
+                    personal_vault: false,
+                    office_locks: 0,
+                    shared_library: false,
+                    materialized_files: vec!["b.txt".into()],
+                },
+            ],
+        };
+        let (drives, _) = build_detected_drives(&inv);
+        assert_eq!(drives.len(), 2);
+        assert_eq!(drives[0].organization.as_deref(), Some("Contoso"));
+        assert_eq!(drives[1].organization.as_deref(), Some("Fabrikam"));
+
+        let target = vec![PathBuf::from("/Users/alice/Library/CloudStorage/OneDrive-Contoso")];
+        let filtered = filter_inventory_drives(&inv, &target);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "OneDrive-Contoso");
+        assert!(filter_inventory_drives(&inv, &[]).is_empty());
+    }
+
+    #[test]
+    fn conflict_copy_naming_and_non_overwriting_streaming_copy() {
+        assert_eq!(
+            conflict_copy_candidate_name("Report.docx", 1),
+            "Report (unsynced copy).docx"
+        );
+        assert_eq!(
+            conflict_copy_candidate_name("Report.docx", 2),
+            "Report (unsynced copy 2).docx"
+        );
+        assert_eq!(conflict_copy_candidate_name("Makefile", 1), "Makefile (unsynced copy)");
+        assert_eq!(
+            conflict_copy_candidate_name("Makefile", 3),
+            "Makefile (unsynced copy 3)"
+        );
+        assert_eq!(
+            conflict_copy_candidate_name(".gitignore", 1),
+            ".gitignore (unsynced copy)"
+        );
+
+        let src_dir = temp_dir("mac-conflict-src");
+        let dst_dir = temp_dir("mac-conflict-dst");
+        std::fs::write(src_dir.join("Notes.txt"), b"local unsynced edit").unwrap();
+        std::fs::write(dst_dir.join("Notes.txt"), b"existing destination").unwrap();
+        std::fs::write(dst_dir.join("Notes (unsynced copy).txt"), b"older conflict copy").unwrap();
+
+        let report =
+            copy_unsynced_files_to_dir(&src_dir, &dst_dir, &["Notes.txt".to_owned(), "Missing.txt".to_owned()]);
+        assert_eq!(report.copied, 1);
+        assert_eq!(report.conflict_copies, 1);
+        assert_eq!(report.failed_files.len(), 1);
+        assert_eq!(report.failed_files[0].path, "Missing.txt");
+        assert!(report.has_errors());
+
+        // Existing destination files must remain completely untouched
+        assert_eq!(
+            std::fs::read(dst_dir.join("Notes.txt")).unwrap(),
+            b"existing destination"
+        );
+        assert_eq!(
+            std::fs::read(dst_dir.join("Notes (unsynced copy).txt")).unwrap(),
+            b"older conflict copy"
+        );
+        // New conflict copy written to unique suffix
+        assert_eq!(
+            std::fs::read(dst_dir.join("Notes (unsynced copy 2).txt")).unwrap(),
+            b"local unsynced edit"
+        );
+        // Source file untouched
+        assert_eq!(
+            std::fs::read(src_dir.join("Notes.txt")).unwrap(),
+            b"local unsynced edit"
+        );
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn parses_structured_copy_report_json() {
+        let raw = r#"{
+            "copied": 2,
+            "conflict_copies": 1,
+            "failed_files": [
+                {"path": "Docs/locked.docx", "reason": "Operation not permitted"}
+            ],
+            "fatal_error": null
+        }"#;
+        let report = parse_copy_report_json(raw).unwrap();
+        assert_eq!(report.copied, 2);
+        assert_eq!(report.conflict_copies, 1);
+        assert_eq!(report.failed_files.len(), 1);
+        assert_eq!(report.failed_files[0].path, "Docs/locked.docx");
+        assert_eq!(report.failed_files[0].reason, "Operation not permitted");
+        assert!(report.has_errors());
+
+        assert!(parse_copy_report_json("not json").is_err());
     }
 }

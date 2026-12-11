@@ -119,17 +119,25 @@ private struct EngineErrorEnvelope: Decodable {
 
 private struct OpOnlyRequest: Encodable {
     let op: String
+    let op_id: String?
+
+    init(op: String, op_id: String? = nil) {
+        self.op = op
+        self.op_id = op_id
+    }
 }
 
 private struct ItemRequest: Encodable {
     let op = "item"
     let id: String
+    let op_id: String?
 }
 
 private struct ChildRequest: Encodable {
     let op = "child"
     let parent: String
     let name: String
+    let op_id: String?
 }
 
 private struct MatchChildRequest: Encodable {
@@ -138,6 +146,7 @@ private struct MatchChildRequest: Encodable {
     let name: String
     let folder: Bool
     let src: String?
+    let op_id: String?
 }
 
 private struct ChildrenRequest: Encodable {
@@ -145,6 +154,7 @@ private struct ChildrenRequest: Encodable {
     let parent: String
     let cursor: Int64?
     let limit: Int
+    let op_id: String?
 }
 
 private struct ChangesRequest: Encodable {
@@ -152,29 +162,34 @@ private struct ChangesRequest: Encodable {
     let anchor: Int64
     let parent: String?
     let limit: Int
+    let op_id: String?
 }
 
 private struct RefreshRequest: Encodable {
     let op = "refresh"
     let min_interval: UInt64?
+    let op_id: String?
 }
 
 private struct WaitPushRequest: Encodable {
     let op = "wait_push"
     let connected_ms: UInt64
     let fallback_ms: UInt64
+    let op_id: String?
 }
 
 private struct FetchRequest: Encodable {
     let op = "fetch"
     let id: String
     let dest: String
+    let op_id: String?
 }
 
 private struct CreateFolderRequest: Encodable {
     let op = "create_folder"
     let parent: String
     let name: String
+    let op_id: String?
 }
 
 private struct CreateFileRequest: Encodable {
@@ -182,6 +197,7 @@ private struct CreateFileRequest: Encodable {
     let parent: String
     let name: String
     let src: String
+    let op_id: String?
 }
 
 private struct MoveRequest: Encodable {
@@ -190,6 +206,7 @@ private struct MoveRequest: Encodable {
     let parent: String
     let name: String
     let base: String?
+    let op_id: String?
 }
 
 private struct ReplaceRequest: Encodable {
@@ -197,6 +214,7 @@ private struct ReplaceRequest: Encodable {
     let id: String
     let src: String
     let base: String?
+    let op_id: String?
 }
 
 private struct DeleteRequest: Encodable {
@@ -204,21 +222,25 @@ private struct DeleteRequest: Encodable {
     let id: String
     let base: String?
     let recursive: Bool
+    let op_id: String?
 }
 
 private struct ShareLinkRequest: Encodable {
     let op = "share_link"
     let id: String
+    let op_id: String?
 }
 
 private struct WebUrlRequest: Encodable {
     let op = "web_url"
     let id: String
+    let op_id: String?
 }
 
 private struct ItemActionsRequest: Encodable {
     let op = "item_actions"
     let id: String
+    let op_id: String?
 }
 
 /// Thread-safe cancellation handle backed by a Rust `BdCancelToken`.
@@ -417,134 +439,194 @@ final class Engine: @unchecked Sendable {
         }
     }
 
-    private func invoke<Req: Encodable, Res: Decodable>(_ request: Req, as _: Res.Type = Res.self) throws -> Res {
-        try decodeEnvelope(try sendRaw(request), as: Res.self)
-    }
-
-    private func invokeOptional<Req: Encodable, Res: Decodable>(_ request: Req, as _: Res.Type = Res.self) throws -> Res? {
-        let raw = try sendRaw(request)
-        defer { bd_string_free(raw) }
-        let replyData = Data(bytesNoCopy: raw, count: strlen(raw), deallocator: .none)
-        let envelope = try JSONDecoder().decode(EngineEnvelope<Res>.self, from: replyData)
-        if let message = envelope.error {
-            throw EngineError(code: envelope.code ?? "internal", message: message)
+    private func invoke<Req: Encodable, Res: Decodable>(
+        _ request: Req,
+        opName: String,
+        opId: String? = nil,
+        as _: Res.Type = Res.self
+    ) throws -> Res {
+        let started = CFAbsoluteTimeGetCurrent()
+        do {
+            let value = try decodeEnvelope(try sendRaw(request), as: Res.self)
+            let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+            if ms >= 200 && opName != "wait_push" {
+                BDLog.warn(target: "mac.engine", opId: opId, "Slow Engine RPC \(opName)", fields: ["op": opName, "duration_ms": ms])
+            }
+            return value
+        } catch {
+            let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+            let code = (error as? EngineError)?.code ?? "error"
+            if code != "not_signed_in" && code != "not_enumerated" && code != "cancelled" {
+                BDLog.warn(target: "mac.engine", opId: opId, "Engine RPC \(opName) failed", fields: ["op": opName, "code": code, "duration_ms": ms, "err": error.localizedDescription])
+            }
+            throw error
         }
-        return envelope.ok
     }
 
-    private func invokeVoid<Req: Encodable>(_ request: Req) throws {
-        try decodeVoid(try sendRaw(request))
+    private func invokeOptional<Req: Encodable, Res: Decodable>(
+        _ request: Req,
+        opName: String,
+        opId: String? = nil,
+        as _: Res.Type = Res.self
+    ) throws -> Res? {
+        let started = CFAbsoluteTimeGetCurrent()
+        do {
+            let raw = try sendRaw(request)
+            defer { bd_string_free(raw) }
+            let replyData = Data(bytesNoCopy: raw, count: strlen(raw), deallocator: .none)
+            let envelope = try JSONDecoder().decode(EngineEnvelope<Res>.self, from: replyData)
+            if let message = envelope.error {
+                throw EngineError(code: envelope.code ?? "internal", message: message)
+            }
+            let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+            if ms >= 200 {
+                BDLog.warn(target: "mac.engine", opId: opId, "Slow Engine RPC \(opName)", fields: ["op": opName, "duration_ms": ms])
+            }
+            return envelope.ok
+        } catch {
+            let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+            let code = (error as? EngineError)?.code ?? "error"
+            if code != "not_found" && code != "not_signed_in" && code != "not_enumerated" && code != "cancelled" {
+                BDLog.warn(target: "mac.engine", opId: opId, "Engine RPC \(opName) failed", fields: ["op": opName, "code": code, "duration_ms": ms, "err": error.localizedDescription])
+            }
+            throw error
+        }
+    }
+
+    private func invokeVoid<Req: Encodable>(_ request: Req, opName: String, opId: String? = nil) throws {
+        let started = CFAbsoluteTimeGetCurrent()
+        do {
+            try decodeVoid(try sendRaw(request))
+            let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+            if ms >= 200 {
+                BDLog.warn(target: "mac.engine", opId: opId, "Slow Engine RPC \(opName)", fields: ["op": opName, "duration_ms": ms])
+            }
+        } catch {
+            let ms = Int((CFAbsoluteTimeGetCurrent() - started) * 1000)
+            let code = (error as? EngineError)?.code ?? "error"
+            if code != "not_found" && code != "cancelled" {
+                BDLog.warn(target: "mac.engine", opId: opId, "Engine RPC \(opName) failed", fields: ["op": opName, "code": code, "duration_ms": ms, "err": error.localizedDescription])
+            }
+            throw error
+        }
     }
 
     // MARK: - Typed RPC operations
 
-    func root() throws -> EngineItem {
-        try invoke(OpOnlyRequest(op: "root"), as: EngineItem.self)
+    func root(opId: String? = nil) throws -> EngineItem {
+        try invoke(OpOnlyRequest(op: "root", op_id: opId), opName: "root", opId: opId, as: EngineItem.self)
     }
 
-    func item(id: String) throws -> EngineItem? {
-        try invokeOptional(ItemRequest(id: id), as: EngineItem.self)
+    func item(id: String, opId: String? = nil) throws -> EngineItem? {
+        try invokeOptional(ItemRequest(id: id, op_id: opId), opName: "item", opId: opId, as: EngineItem.self)
     }
 
-    func child(parent: String, name: String) throws -> EngineItem? {
-        try invokeOptional(ChildRequest(parent: parent, name: name), as: EngineItem.self)
+    func child(parent: String, name: String, opId: String? = nil) throws -> EngineItem? {
+        try invokeOptional(ChildRequest(parent: parent, name: name, op_id: opId), opName: "child", opId: opId, as: EngineItem.self)
     }
 
-    func matchChild(parent: String, name: String, folder: Bool, src: String?) throws -> EngineMatchChildResponse? {
+    func matchChild(parent: String, name: String, folder: Bool, src: String?, opId: String? = nil) throws -> EngineMatchChildResponse? {
         try invokeOptional(
-            MatchChildRequest(parent: parent, name: name, folder: folder, src: src),
+            MatchChildRequest(parent: parent, name: name, folder: folder, src: src, op_id: opId),
+            opName: "match_child",
+            opId: opId,
             as: EngineMatchChildResponse.self
         )
     }
 
-    func children(parent: String, cursor: Int64?, limit: Int = 500) throws -> EngineChildrenResponse {
-        try invoke(ChildrenRequest(parent: parent, cursor: cursor, limit: limit), as: EngineChildrenResponse.self)
+    func children(parent: String, cursor: Int64?, limit: Int = 500, opId: String? = nil) throws -> EngineChildrenResponse {
+        try invoke(ChildrenRequest(parent: parent, cursor: cursor, limit: limit, op_id: opId), opName: "children", opId: opId, as: EngineChildrenResponse.self)
     }
 
-    func anchor() throws -> Int64 {
-        try invoke(OpOnlyRequest(op: "anchor"), as: Int64.self)
+    func anchor(opId: String? = nil) throws -> Int64 {
+        try invoke(OpOnlyRequest(op: "anchor", op_id: opId), opName: "anchor", opId: opId, as: Int64.self)
     }
 
-    func changes(anchor: Int64, parent: String? = nil, limit: Int = 500) throws -> EngineChangesResponse {
-        try invoke(ChangesRequest(anchor: anchor, parent: parent, limit: limit), as: EngineChangesResponse.self)
+    func changes(anchor: Int64, parent: String? = nil, limit: Int = 500, opId: String? = nil) throws -> EngineChangesResponse {
+        try invoke(ChangesRequest(anchor: anchor, parent: parent, limit: limit, op_id: opId), opName: "changes", opId: opId, as: EngineChangesResponse.self)
     }
 
-    func status() throws -> EngineStatusResponse {
-        try invoke(OpOnlyRequest(op: "status"), as: EngineStatusResponse.self)
+    func status(opId: String? = nil) throws -> EngineStatusResponse {
+        try invoke(OpOnlyRequest(op: "status", op_id: opId), opName: "status", opId: opId, as: EngineStatusResponse.self)
     }
 
-    func refresh(minInterval: UInt64? = nil) throws -> EngineRefreshResponse {
-        try invoke(RefreshRequest(min_interval: minInterval), as: EngineRefreshResponse.self)
+    func refresh(minInterval: UInt64? = nil, opId: String? = nil) throws -> EngineRefreshResponse {
+        try invoke(RefreshRequest(min_interval: minInterval, op_id: opId), opName: "refresh", opId: opId, as: EngineRefreshResponse.self)
     }
 
-    func waitPush(connectedMs: UInt64 = 60_000, fallbackMs: UInt64 = 10_000) throws -> EngineWaitPushResponse {
+    func waitPush(connectedMs: UInt64 = 60_000, fallbackMs: UInt64 = 10_000, opId: String? = nil) throws -> EngineWaitPushResponse {
         try invoke(
-            WaitPushRequest(connected_ms: connectedMs, fallback_ms: fallbackMs),
+            WaitPushRequest(connected_ms: connectedMs, fallback_ms: fallbackMs, op_id: opId),
+            opName: "wait_push",
+            opId: opId,
             as: EngineWaitPushResponse.self
         )
     }
 
     func stopPush() throws {
-        try invokeVoid(OpOnlyRequest(op: "stop_push"))
+        try invokeVoid(OpOnlyRequest(op: "stop_push"), opName: "stop_push")
     }
 
     func fetch(
         id: String,
         dest: String,
+        opId: String? = nil,
         cancel: CancelHandle? = nil,
         onProgress: ((UInt64, UInt64) -> Void)? = nil
     ) throws {
-        try decodeVoid(try sendTransferRaw(FetchRequest(id: id, dest: dest), cancel: cancel, onProgress: onProgress))
+        try decodeVoid(try sendTransferRaw(FetchRequest(id: id, dest: dest, op_id: opId), cancel: cancel, onProgress: onProgress))
     }
 
-    func createFolder(parent: String, name: String) throws -> EngineItem {
-        try invoke(CreateFolderRequest(parent: parent, name: name), as: EngineItem.self)
+    func createFolder(parent: String, name: String, opId: String? = nil) throws -> EngineItem {
+        try invoke(CreateFolderRequest(parent: parent, name: name, op_id: opId), opName: "create_folder", opId: opId, as: EngineItem.self)
     }
 
     func createFile(
         parent: String,
         name: String,
         src: String,
+        opId: String? = nil,
         cancel: CancelHandle? = nil,
         onProgress: ((UInt64, UInt64) -> Void)? = nil
     ) throws -> EngineItem {
         try decodeEnvelope(
-            try sendTransferRaw(CreateFileRequest(parent: parent, name: name, src: src), cancel: cancel, onProgress: onProgress),
+            try sendTransferRaw(CreateFileRequest(parent: parent, name: name, src: src, op_id: opId), cancel: cancel, onProgress: onProgress),
             as: EngineItem.self
         )
     }
 
-    func move(id: String, parent: String, name: String, base: String? = nil) throws -> EngineItem {
-        try invoke(MoveRequest(id: id, parent: parent, name: name, base: base), as: EngineItem.self)
+    func move(id: String, parent: String, name: String, base: String? = nil, opId: String? = nil) throws -> EngineItem {
+        try invoke(MoveRequest(id: id, parent: parent, name: name, base: base, op_id: opId), opName: "move", opId: opId, as: EngineItem.self)
     }
 
     func replace(
         id: String,
         src: String,
         base: String?,
+        opId: String? = nil,
         cancel: CancelHandle? = nil,
         onProgress: ((UInt64, UInt64) -> Void)? = nil
     ) throws -> EngineReplaceResponse {
         try decodeEnvelope(
-            try sendTransferRaw(ReplaceRequest(id: id, src: src, base: base), cancel: cancel, onProgress: onProgress),
+            try sendTransferRaw(ReplaceRequest(id: id, src: src, base: base, op_id: opId), cancel: cancel, onProgress: onProgress),
             as: EngineReplaceResponse.self
         )
     }
 
-    func delete(id: String, base: String?, recursive: Bool) throws {
-        try invokeVoid(DeleteRequest(id: id, base: base, recursive: recursive))
+    func delete(id: String, base: String?, recursive: Bool, opId: String? = nil) throws {
+        try invokeVoid(DeleteRequest(id: id, base: base, recursive: recursive, op_id: opId), opName: "delete", opId: opId)
     }
 
-    func shareLink(id: String) throws -> EngineShareLinkResponse {
-        try invoke(ShareLinkRequest(id: id), as: EngineShareLinkResponse.self)
+    func shareLink(id: String, opId: String? = nil) throws -> EngineShareLinkResponse {
+        try invoke(ShareLinkRequest(id: id, op_id: opId), opName: "share_link", opId: opId, as: EngineShareLinkResponse.self)
     }
 
-    func webUrl(id: String) throws -> EngineWebUrlResponse {
-        try invoke(WebUrlRequest(id: id), as: EngineWebUrlResponse.self)
+    func webUrl(id: String, opId: String? = nil) throws -> EngineWebUrlResponse {
+        try invoke(WebUrlRequest(id: id, op_id: opId), opName: "web_url", opId: opId, as: EngineWebUrlResponse.self)
     }
 
-    func itemActions(id: String) throws -> EngineItemActionsResponse {
-        try invoke(ItemActionsRequest(id: id), as: EngineItemActionsResponse.self)
+    func itemActions(id: String, opId: String? = nil) throws -> EngineItemActionsResponse {
+        try invoke(ItemActionsRequest(id: id, op_id: opId), opName: "item_actions", opId: opId, as: EngineItemActionsResponse.self)
     }
 
     /// Zero-network lookup of cached Office metadata (including `wopiSrc` remote URL)

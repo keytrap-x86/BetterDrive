@@ -171,6 +171,16 @@ WHERE (perms & 8) != 0
   AND drive_id IN (SELECT drive_id FROM drives WHERE perms_synced_at = 0);
 "#;
 
+pub(crate) const SCHEMA_V17: &str = r#"
+-- Track whether a folder's direct children have been fetched for lazy on-demand
+-- mounting + parallel background fill. Existing rows default to 1 (loaded) so
+-- drives populated via full delta keep identical behavior.
+ALTER TABLE items ADD COLUMN children_loaded INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX IF NOT EXISTS items_unloaded_folders
+    ON items (drive_id, remote_id)
+    WHERE is_folder = 1 AND remote_deleted = 0 AND children_loaded = 0;
+"#;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DrivePermsState {
     pub synced_at: i64,
@@ -2095,8 +2105,15 @@ mod tests {
                 .remote_set_perm_bit(sp_drive, "sp_file", ItemPermissions::CHECKED_OUT_OTHER)
                 .unwrap();
 
-            // Rewind user_version to 15 so reopening runs SCHEMA_V16.
-            store.conn.pragma_update(None, "user_version", 15_i64).unwrap();
+            // Rewind schema & user_version to v15 so reopening runs SCHEMA_V16 -> SCHEMA_V17.
+            store
+                .conn
+                .execute_batch(
+                    "DROP INDEX IF EXISTS items_unloaded_folders;
+                     ALTER TABLE items DROP COLUMN children_loaded;
+                     PRAGMA user_version = 15;",
+                )
+                .unwrap();
         }
 
         let reopened = Store::open(&db_path).unwrap();

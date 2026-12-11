@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 bd-activity.workspace = true
+bd-log.workspace = true
 bd-model.workspace = true
 bd-auth.workspace = true
 bd-hash.workspace = true

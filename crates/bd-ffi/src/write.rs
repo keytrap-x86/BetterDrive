@@ -336,10 +336,16 @@ impl Plan {
                     {
                         Ok(item) => wrap(item),
                         Err(GraphError::PreconditionFailed) => {
-                            let latest = remote
-                                .get_item_in_drive(&target.drive_id, item_id)
-                                .await
-                                .map_err(|_| WriteError::Changed)?;
+                            let latest = remote.get_item_in_drive(&target.drive_id, item_id).await.map_err(|e| {
+                                tracing::warn!(
+                                    target: "bd_ffi::write",
+                                    op = "verify_412",
+                                    item_id = %item_id,
+                                    err_msg = %bd_log::redact::sanitize_text(&e.to_string()),
+                                    "remote verification after 412 failed; treating as conflict"
+                                );
+                                WriteError::Changed
+                            })?;
                             let content_unchanged = (self.cached_size == Some(0) && latest.size == 0)
                                 || (self.cached_hash.is_some()
                                     && latest.quick_xor_hash.as_deref() == self.cached_hash.as_deref());
@@ -398,7 +404,16 @@ impl Plan {
                         // Re-check the live server item: only retry once with the fresh `eTag`
                         // if the server's content hash (or 0-byte size) is still unchanged,
                         // so genuine concurrent edits are never overwritten.
-                        let latest = remote.get_item(&id).await.map_err(|_| WriteError::Changed)?;
+                        let latest = remote.get_item(&id).await.map_err(|e| {
+                            tracing::warn!(
+                                target: "bd_ffi::write",
+                                op = "verify_412",
+                                item_id = %id,
+                                err_msg = %bd_log::redact::sanitize_text(&e.to_string()),
+                                "remote verification after 412 failed; treating as conflict"
+                            );
+                            WriteError::Changed
+                        })?;
                         let content_unchanged = (self.cached_size == Some(0) && latest.size == 0)
                             || (self.cached_hash.is_some()
                                 && latest.quick_xor_hash.as_deref() == self.cached_hash.as_deref());
@@ -464,7 +479,16 @@ impl Plan {
                         // Re-check the live server item: only retry once with the fresh `eTag`
                         // if the server's content hash (or 0-byte size) is still unchanged,
                         // so genuine concurrent edits are never overwritten.
-                        let latest = remote.get_item(&id).await.map_err(|_| WriteError::Changed)?;
+                        let latest = remote.get_item(&id).await.map_err(|e| {
+                            tracing::warn!(
+                                target: "bd_ffi::write",
+                                op = "verify_412",
+                                item_id = %id,
+                                err_msg = %bd_log::redact::sanitize_text(&e.to_string()),
+                                "remote verification after 412 failed; treating as conflict"
+                            );
+                            WriteError::Changed
+                        })?;
                         let content_unchanged = (self.cached_size == Some(0) && latest.size == 0)
                             || (self.cached_hash.is_some()
                                 && latest.quick_xor_hash.as_deref() == self.cached_hash.as_deref());

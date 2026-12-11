@@ -13,6 +13,8 @@ pub enum BdAppCommand {
     Refresh = 1,
     OpenFolder = 2,
     Quit = 3,
+    TogglePause = 4,
+    CheckUpdates = 5,
 }
 
 /// Current Finder File Provider domain state reported by the macOS host.
@@ -91,10 +93,12 @@ pub struct BdHostVTable {
     pub launched_at_login: unsafe extern "C" fn() -> bool,
     pub request_quit_all: unsafe extern "C" fn(),
     pub window_visible: unsafe extern "C" fn(visible: bool),
-    pub menu: unsafe extern "C" fn(summary: *const c_char, alert: bool),
+    pub menu: unsafe extern "C" fn(summary: *const c_char, alert: bool, paused: bool),
     pub menu_labels: unsafe extern "C" fn(
         show: *const c_char,
         folder: *const c_char,
+        pause: *const c_char,
+        resume: *const c_char,
         refresh: *const c_char,
         updates: *const c_char,
         quit: *const c_char,
@@ -110,7 +114,7 @@ pub struct BdHostVTable {
         source_root: *const c_char,
         domain_id: *const c_char,
         rel_paths_json: *const c_char,
-    ) -> i64,
+    ) -> *mut c_char,
     pub notify: unsafe extern "C" fn(title: *const c_char, body: *const c_char),
     pub open_folder: unsafe extern "C" fn(domain_id: *const c_char),
     pub open_item: unsafe extern "C" fn(domain_id: *const c_char, rel_path: *const c_char) -> bool,

@@ -46,9 +46,11 @@ impl MoveQueue {
     pub fn push(&self, item: QueuedMove) {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.closed {
+            tracing::debug!(target: "bd::cloudfiles", id = %item.id, "move_queue push ignored: queue closed");
             return;
         }
         st.queue.push_back(item);
+        tracing::debug!(target: "bd::cloudfiles", queued = st.queue.len(), "enqueued CloudFiles move");
         self.wake.notify_one();
     }
 
@@ -94,8 +96,17 @@ where
             // Execute in-place with bounded retries on transient errors so causal
             // order for subsequent dependent moves in `queue` is strictly preserved.
             loop {
+                let move_started = Instant::now();
                 match source.move_item(&item.id, &item.parent_id, &item.name) {
                     Ok(()) => {
+                        tracing::debug!(
+                            target: "bd::cloudfiles",
+                            id = %item.id,
+                            parent_id = %item.parent_id,
+                            attempts = item.attempts,
+                            duration_ms = move_started.elapsed().as_millis() as u64,
+                            "CloudFiles queued move succeeded"
+                        );
                         on_success(&item);
                         break;
                     }
@@ -104,6 +115,14 @@ where
                             item.attempts += 1;
                             let mult = u32::from(item.attempts).min(5);
                             let wait = retry_base.saturating_mul(mult);
+                            tracing::debug!(
+                                target: "bd::cloudfiles",
+                                id = %item.id,
+                                attempt = item.attempts,
+                                retry_ms = wait.as_millis() as u64,
+                                err = %err.message,
+                                "CloudFiles queued move retrying after transient error"
+                            );
                             let deadline = Instant::now() + wait;
                             let mut st = moves.state.lock().unwrap_or_else(|p| p.into_inner());
                             while !st.closed {
@@ -123,6 +142,15 @@ where
                             }
                             continue;
                         }
+                        tracing::warn!(
+                            target: "bd::cloudfiles",
+                            id = %item.id,
+                            parent_id = %item.parent_id,
+                            attempts = item.attempts,
+                            passing = err.passing,
+                            err = %err.message,
+                            "CloudFiles queued move failed; marking mount stale"
+                        );
                         stale.store(true, Ordering::SeqCst);
                         source.refused("move", &item.name, &err);
                         break;

@@ -14,18 +14,46 @@ use super::engine::call;
 use super::types::human_size;
 use super::{AppState, DiskUsage, DownloadCheck, DownloadEstimate, Status};
 
+const DISK_USAGE_AUTO_COOLDOWN: Duration = Duration::from_secs(30);
+
+pub(super) fn should_auto_refresh_disk_usage(
+    window_open: bool,
+    in_flight: bool,
+    last_completed: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if !window_open || in_flight {
+        return false;
+    }
+    last_completed.is_none_or(|at| now.saturating_duration_since(at) >= DISK_USAGE_AUTO_COOLDOWN)
+}
+
 impl AppState {
+    pub fn refresh_disk_usage_throttled(&mut self, cx: &mut Context<Self>) {
+        if !should_auto_refresh_disk_usage(
+            crate::is_window_open(),
+            self.storage.disk_usage_in_flight,
+            self.storage.last_disk_usage_at,
+            std::time::Instant::now(),
+        ) {
+            return;
+        }
+        self.refresh_disk_usage(cx);
+    }
+
     pub fn refresh_disk_usage(&mut self, cx: &mut Context<Self>) {
-        if self.bridge.is_none() {
+        if self.bridge.is_none() || self.storage.disk_usage_in_flight {
             return;
         }
         self.storage.disk_usage_gen = self.storage.disk_usage_gen.wrapping_add(1);
         let gen = self.storage.disk_usage_gen;
         if self.sync.folder_enabled == Some(false) {
             self.storage.disk_usage = DiskUsage::Ready { files: 0, bytes: 0 };
+            self.storage.last_disk_usage_at = Some(std::time::Instant::now());
             cx.notify();
             return;
         }
+        self.storage.disk_usage_in_flight = true;
         if matches!(self.storage.disk_usage, DiskUsage::Idle | DiskUsage::Unavailable) {
             self.storage.disk_usage = DiskUsage::Loading;
             cx.notify();
@@ -34,6 +62,8 @@ impl AppState {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let measured = cx.background_spawn(async move { host.local_disk_usage() }).await;
             let _ = this.update(cx, |this, cx| {
+                this.storage.disk_usage_in_flight = false;
+                this.storage.last_disk_usage_at = Some(std::time::Instant::now());
                 if this.storage.disk_usage_gen == gen {
                     this.storage.disk_usage = match measured {
                         Some((files, bytes)) => DiskUsage::Ready { files, bytes },

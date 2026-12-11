@@ -132,18 +132,26 @@ impl<R: RemoteDrive> Engine<R> {
 
     /// One full pass: read the changes on both sides, then reconcile.
     pub async fn sync_once(&mut self) -> Result<SyncReport> {
+        let started = std::time::Instant::now();
         self.report = SyncReport::default();
         self.blocked.clear();
         self.package_cache.clear();
         std::fs::create_dir_all(&self.root)?;
         std::fs::create_dir_all(&self.trash)?;
         self.store.local_root(self.drive)?;
-        observe_remote(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
-        observe_mounts(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
+        let remote_scan = observe_remote(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
+        let mount_scan = observe_mounts(&mut self.remote, &mut self.store, self.drive, |_| {}).await?;
         self.scan_local()?;
         if let Some((path, why)) = self.unreadable.iter().next() {
             // Syncing without seeing the whole folder would put the files we did
             // not see at risk: stop before any action.
+            tracing::warn!(
+                target: "bd::sync",
+                drive_id = self.drive,
+                unreadable_count = self.unreadable.len(),
+                err = %why,
+                "sync_once aborted: unreadable local folder"
+            );
             return Err(SyncError::Unreadable {
                 path: path.clone(),
                 why: why.clone(),
@@ -151,7 +159,9 @@ impl<R: RemoteDrive> Engine<R> {
             });
         }
 
+        let mut passes = 0u32;
         for _ in 0..MAX_PASSES {
+            passes += 1;
             let mut progress = false;
             let mut requeued = false;
             let mut deferred = 0u64;
@@ -198,9 +208,49 @@ impl<R: RemoteDrive> Engine<R> {
             if deferred == 0 || !progress {
                 self.report.deferred = deferred;
                 self.report.blocked = self.blocked.len() as u64;
+                let duration_ms = started.elapsed().as_millis() as u64;
+                if self.report.actions() > 0
+                    || self.report.deferred > 0
+                    || self.report.blocked > 0
+                    || duration_ms >= 250
+                {
+                    tracing::info!(
+                        target: "bd::sync",
+                        drive_id = self.drive,
+                        passes,
+                        remote_upserted = remote_scan.upserted + mount_scan.upserted,
+                        remote_deleted = remote_scan.deleted + mount_scan.deleted,
+                        uploaded = self.report.uploaded,
+                        downloaded = self.report.downloaded,
+                        moved_remote = self.report.moved_remote,
+                        moved_local = self.report.moved_local,
+                        deleted_remote = self.report.deleted_remote,
+                        deleted_local = self.report.deleted_local,
+                        conflicts = self.report.conflicts,
+                        deferred = self.report.deferred,
+                        blocked = self.report.blocked,
+                        duration_ms,
+                        "sync_once complete"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "bd::sync",
+                        drive_id = self.drive,
+                        passes,
+                        duration_ms,
+                        "sync_once complete (no-op)"
+                    );
+                }
                 return Ok(self.report);
             }
         }
+        tracing::warn!(
+            target: "bd::sync",
+            drive_id = self.drive,
+            max_passes = MAX_PASSES,
+            duration_ms = started.elapsed().as_millis() as u64,
+            "sync_once did not converge"
+        );
         Err(SyncError::NoConvergence(MAX_PASSES))
     }
 

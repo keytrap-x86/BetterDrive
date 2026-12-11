@@ -206,7 +206,7 @@ pub struct BrowserLogin {
 impl fmt::Debug for BrowserLogin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BrowserLogin")
-            .field("authorize_url", &self.authorize_url)
+            .field("authorize_url", &bd_log::redact::sanitize_url(&self.authorize_url))
             .field("redirect_uri", &self.redirect_uri)
             .field("expires_in", &self.expires_in)
             .field("code_verifier", &"<redacted>")
@@ -623,6 +623,7 @@ impl Authenticator {
         login: BrowserLogin,
         cancel: &AtomicBool,
     ) -> Result<()> {
+        let started = std::time::Instant::now();
         let auth_code = Self::await_browser_code(&login, cancel).await?;
         if cancel.load(Ordering::Relaxed) {
             return Err(AuthError::Cancelled);
@@ -641,11 +642,41 @@ impl Authenticator {
             ])
             .send()
             .await?;
-        let tok: TokenResponse = Self::parse(resp).await?;
+        let tok: TokenResponse = match Self::parse(resp).await {
+            Ok(tok) => tok,
+            Err(err) => {
+                tracing::warn!(
+                    target: "bd_auth::login",
+                    op = "browser_login_exchange",
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    err_msg = %err,
+                    "browser PKCE token exchange failed"
+                );
+                return Err(err);
+            }
+        };
         if cancel.load(Ordering::Relaxed) {
             return Err(AuthError::Cancelled);
         }
-        self.persist_token(client_id, tok).await
+        let res = self.persist_token(client_id, tok).await;
+        if let Err(ref err) = res {
+            tracing::warn!(
+                target: "bd_auth::login",
+                op = "browser_login",
+                duration_ms = started.elapsed().as_millis() as u64,
+                err_msg = %err,
+                "browser PKCE token persistence failed"
+            );
+        } else {
+            tracing::info!(
+                target: "bd_auth::login",
+                op = "browser_login",
+                duration_ms = started.elapsed().as_millis() as u64,
+                outcome = "ok",
+                "browser PKCE sign-in succeeded"
+            );
+        }
+        res
     }
 
     /// Step 1 of dynamic one-time browser consent for a secondary organizational resource
@@ -798,8 +829,10 @@ impl Authenticator {
         code: &DeviceCode,
         cancel: &AtomicBool,
     ) -> Result<()> {
+        let started = std::time::Instant::now();
         let deadline = now_unix().saturating_add(code.expires_in);
         let mut interval = code.interval.max(1);
+        let mut polls = 0u32;
         loop {
             let mut waited = 0u64;
             while waited < interval * 1000 {
@@ -814,8 +847,16 @@ impl Authenticator {
                 return Err(AuthError::Cancelled);
             }
             if now_unix() > deadline {
+                tracing::warn!(
+                    target: "bd_auth::login",
+                    op = "device_login",
+                    polls,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "device code sign-in expired"
+                );
                 return Err(AuthError::DeviceCodeExpired);
             }
+            polls += 1;
             let resp = self
                 .http
                 .post(format!("{}/token", self.authority))
@@ -832,15 +873,40 @@ impl Authenticator {
                         return Err(AuthError::Cancelled);
                     }
                     self.persist_token(client_id, tok).await?;
+                    tracing::info!(
+                        target: "bd_auth::login",
+                        op = "device_login",
+                        polls,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        outcome = "ok",
+                        "device code sign-in succeeded"
+                    );
                     return Ok(());
                 }
                 Err(AuthError::Rejected { code, .. }) if code == "authorization_pending" => {}
                 Err(AuthError::Rejected { code, .. }) if code == "slow_down" => interval += 5,
                 Err(AuthError::Rejected { code, .. }) if code == "expired_token" => {
-                    return Err(AuthError::DeviceCodeExpired)
+                    tracing::warn!(
+                        target: "bd_auth::login",
+                        op = "device_login",
+                        polls,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "device code sign-in expired remotely"
+                    );
+                    return Err(AuthError::DeviceCodeExpired);
                 }
                 Err(AuthError::Transient { .. }) => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "bd_auth::login",
+                        op = "device_login",
+                        polls,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        err_msg = %e,
+                        "device code sign-in failed"
+                    );
+                    return Err(e);
+                }
             }
         }
     }
@@ -865,6 +931,7 @@ impl Authenticator {
     /// without overwriting the primary Microsoft Graph access token or its cached scopes.
     pub async fn access_token_for_scope(&self, scope: &str) -> Result<String> {
         const REJECT_COOLDOWN_SECS: u64 = 600;
+        let started = std::time::Instant::now();
         let key = scope.trim().to_ascii_lowercase();
         let now = now_unix();
         if let Some(tok) = self
@@ -889,7 +956,9 @@ impl Authenticator {
                 description: format!("secondary scope {scope} is in cooldown after rejection"),
             });
         }
+        let lock_started = std::time::Instant::now();
         let _refresh = self.refresh_lock.lock().await;
+        let lock_wait_ms = lock_started.elapsed().as_millis() as u64;
         let now = now_unix();
         if let Some(tok) = self
             .scoped_cached
@@ -932,20 +1001,40 @@ impl Authenticator {
         let tok: TokenResponse = match Self::parse(resp).await {
             Ok(t) => t,
             Err(e @ AuthError::Rejected { .. }) => {
+                tracing::warn!(
+                    target: "bd_auth::token",
+                    op = "access_token_for_scope",
+                    scope_kind = "sharepoint_rest",
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    err_msg = %e,
+                    "secondary scope token rejected; entering 600s cooldown"
+                );
                 self.scoped_blocked_until
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(key, now_unix().saturating_add(REJECT_COOLDOWN_SECS));
                 return Err(e);
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    target: "bd_auth::token",
+                    op = "access_token_for_scope",
+                    scope_kind = "sharepoint_rest",
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    err_msg = %e,
+                    "secondary scope token refresh failed"
+                );
+                return Err(e);
+            }
         };
         // Persist any rotated refresh_token while preserving the Graph token & scopes on disk.
-        if let Some(rotated) = tok.refresh_token {
-            if !rotated.is_empty() && rotated != stored.refresh_token && self.cache_path.exists() {
+        let mut rotated = false;
+        if let Some(next_refresh) = tok.refresh_token {
+            if !next_refresh.is_empty() && next_refresh != stored.refresh_token && self.cache_path.exists() {
                 let mut updated = stored;
-                updated.refresh_token = rotated;
+                updated.refresh_token = next_refresh;
                 self.save(&updated)?;
+                rotated = true;
             }
         }
         let expires_at = now_unix().saturating_add(tok.expires_in);
@@ -956,6 +1045,17 @@ impl Authenticator {
                 access_token: access_token.clone(),
                 expires_at,
             },
+        );
+        tracing::debug!(
+            target: "bd_auth::token",
+            op = "access_token_for_scope",
+            scope_kind = "sharepoint_rest",
+            cache_hit = "refresh",
+            rotated,
+            expires_in_s = tok.expires_in,
+            lock_wait_ms,
+            duration_ms = started.elapsed().as_millis() as u64,
+            "acquired secondary scope token"
         );
         Ok(access_token)
     }
@@ -995,16 +1095,52 @@ impl Authenticator {
     }
 
     async fn refresh(&self) -> Result<Cached> {
+        let started = std::time::Instant::now();
         let lock_path = self.cache_path.clone();
         let _file_lock = tokio::task::spawn_blocking(move || lock_token_file(&lock_path))
             .await
             .map_err(std::io::Error::other)??;
+        let file_lock_wait_ms = started.elapsed().as_millis() as u64;
         let stored = self.load()?;
         // Another process may have already refreshed the token while we waited for the lock.
         if let Some(fresh) = self.fresh_from_stored(&stored) {
+            tracing::debug!(
+                target: "bd_auth::token",
+                op = "access_token",
+                scope_kind = "graph",
+                cache_hit = "disk",
+                file_lock_wait_ms,
+                duration_ms = started.elapsed().as_millis() as u64,
+                "reused fresh access token from disk"
+            );
             return Ok(fresh);
         }
-        self.refresh_locked(&stored, None).await
+        let res = self.refresh_locked(&stored, None).await;
+        match &res {
+            Ok(_) => {
+                tracing::debug!(
+                    target: "bd_auth::token",
+                    op = "access_token",
+                    scope_kind = "graph",
+                    cache_hit = "refresh",
+                    file_lock_wait_ms,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "refreshed Graph access token"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "bd_auth::token",
+                    op = "access_token",
+                    scope_kind = "graph",
+                    file_lock_wait_ms,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    err_msg = %err,
+                    "Graph access token refresh failed"
+                );
+            }
+        }
+        res
     }
 
     async fn refresh_locked(&self, stored: &StoredToken, scope_override: Option<&str>) -> Result<Cached> {
