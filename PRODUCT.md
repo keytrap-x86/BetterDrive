@@ -26,7 +26,7 @@ BetterDrive keeps the entire remote file tree in an on-disk SQLite database rath
 - **Desktop client (`crates/bd-app`):** One shared Rust/GPUI desktop application adapting to macOS 13+, Windows 10/11 (x64 and ARM64), and Linux (x86_64 `.deb` and per-user archive).
 - **Native file-manager integrations:** File Provider extension in Finder (macOS), Cloud Files API in File Explorer (Windows), and FUSE 3 mount (Linux).
 - **Core workflows:**
-  - Fleet deployment (Inno Setup per-user silent installer `/VERYSILENT` on Windows; signed/notarized DMG with Sparkle on macOS; `.deb` or user archive on Linux) and optional custom Entra ID app registration (`BD_CLIENT_ID`).
+  - Fleet deployment (Authenticode-signed Inno Setup per-user silent installer `/VERYSILENT` with verified self-updates on Windows; signed/notarized DMG with Sparkle on macOS; `.deb` or user archive on Linux) and optional custom Entra ID app registration (`BD_CLIENT_ID`).
   - First-run onboarding: Microsoft browser OAuth 2.0 with PKCE sign-in (with device-code fallback), folder name/location setup, launch-at-login, and optional reversible takeover of the official OneDrive client (importing rate limits, exclusions, and Windows Known Folders).
   - Day-to-day background operation via menu bar / system tray, with on-demand hydration, freeing space, and downloading all files.
   - Multi-account and SharePoint library management across Windows, macOS, and Linux (including SharePoint browser *"Sync"* / `odopen://` links).
@@ -43,12 +43,12 @@ BetterDrive keeps the entire remote file tree in an on-disk SQLite database rath
   - Microsoft Office AutoSave and co-authoring via Office URI handoff (`ms-word:`/`ms-excel:`/`ms-powerpoint:`) on Windows (with atomic safe-save handling) and macOS (Finder *Open with AutoSave* and in-app menus).
   - Pause/resume, filename/extension exclusions, download/upload bandwidth limits, top-level folder selection, storage quota view, unlink computer, and desktop notifications.
   - Bilingual interface (English and French) following the system locale, with light and dark modes following the system appearance.
-- **Strategic trajectory:** Completing remaining platform parity (macOS double-click Office XPC co-authoring, signed Windows installers) while preserving safety-first guarantees (nothing silently renamed, local deletions moved to BetterDrive trash and remote deletions to the OneDrive recycle bin, conflicts keep both copies).
+  - Authenticode-signed Windows releases (via Azure Artifact Signing with GitHub OIDC) and `WinVerifyTrust` signature + publisher verification before silent self-updates.
+- **Strategic trajectory:** Completing remaining platform parity (macOS double-click Office XPC co-authoring) while preserving safety-first guarantees (nothing silently renamed, local deletions moved to BetterDrive trash and remote deletions to the OneDrive recycle bin, conflicts keep both copies).
 - **Hard constraints:** Zero telemetry, no intermediary servers, open-source MIT or Apache-2.0 licence, and strict honesty about current platform maturity.
 - **Not yet shipped / unverified (must not be claimed as complete):**
   - macOS double-click Office XPC co-authoring (`NSFileProviderServicing`).
   - Shared folders, Personal Vault, and camera roll auto-backup.
-  - Windows installer Authenticode code signing (currently unsigned; SmartScreen warns).
   - Real-hardware end-to-end verification on Windows desktop/installer, Linux desktop/tray, and work/school Entra ID tenants (currently verified via CI automated tests and real personal accounts on macOS/Windows).
 
 ## Brand Commitments

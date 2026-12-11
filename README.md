@@ -44,7 +44,7 @@ BetterDrive mounts your OneDrive and SharePoint libraries natively in **File Exp
 | **Browser OAuth 2.0 + PKCE sign-in** | ✅ | ✅ | Direct to Microsoft Entra ID (with Device Code fallback) |
 | **Zero telemetry & fully open source** | ✅ | ❌ | MIT / Apache-2.0; zero analytics, no third-party servers |
 | **Personal Vault & camera roll auto-backup** | ❌ | ✅ | Focused strictly on fast desktop file sync |
-| **Windows Authenticode code signing** | ⚠️ Unsigned | ✅ | macOS universal DMG is Developer ID signed & Apple-notarized |
+| **Windows Authenticode code signing** | ✅ | ✅ | Signed & timestamped via Azure Artifact Signing + `WinVerifyTrust` self-update verification; macOS DMG is Developer ID signed & Apple-notarized |
 
 ---
 
@@ -74,7 +74,7 @@ BetterDrive's native desktop window is built with [GPUI](https://www.gpui.rs) an
 | Local disk usage & *Free up space* / *Download all* | ✅ | ✅ Instant index + Finder | ✅ |
 | Pause, exclusions, bandwidth limits, folder picker | ✅ | ✅ | ✅ |
 | Reversible OneDrive handoff & profile migration | ✅ Full (incl. Known Folders) | ✅ Quit + Login Items link | ✅ `onedrive` service |
-| Packaging & auto-updates | Per-user installer (`.exe`), SHA-256 self-update | Signed & notarized universal `.dmg` + Sparkle | `.deb` package & per-user `.tar.gz` self-update |
+| Packaging & auto-updates | Signed per-user installer (`.exe`), SHA-256 + Authenticode self-update | Signed & notarized universal `.dmg` + Sparkle | `.deb` package & per-user `.tar.gz` self-update |
 
 ---
 
@@ -91,7 +91,7 @@ Download the latest build for your platform from the [GitHub Releases](https://g
 | Debian or Ubuntu | `BetterDrive-x.y.z-linux-amd64.deb` |
 
 - **macOS:** Open the `.dmg` and drag **BetterDrive** to `Applications`.
-- **Windows:** Run the setup program (per-user, no admin required; SmartScreen may prompt while unsigned). Silent fleet deploy:
+- **Windows:** Run the Authenticode-signed setup program (per-user, no admin required; self-updates verify signatures via Windows trust APIs). Silent fleet deploy:
   ```powershell
   BetterDrive-x.y.z-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
   ```

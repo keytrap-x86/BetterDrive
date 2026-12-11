@@ -244,6 +244,12 @@ pub fn apply_update(parent_pid: u32, installer: &std::path::Path) {
             return;
         }
     }
+    // Re-verify the Authenticode signature and publisher Subject DN right before
+    // spawning to prevent time-of-check to time-of-use replacement while the
+    // parent process was exiting.
+    if crate::update_verify::verify_windows_installer(&canonical_file).is_err() {
+        return;
+    }
     let keep_autostart = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN_KEY, KEY_READ)
         .and_then(|key| key.get_value::<String, _>(RUN_NAME))
@@ -868,12 +874,19 @@ impl Host for WindowsHost {
             "-windows-x64-setup.exe"
         })
     }
+    fn verify_update(&self, file: &std::path::Path) -> Result<(), String> {
+        crate::update_verify::verify_windows_installer(file)
+    }
     fn install_update(&self, file: &std::path::Path) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED: u32 = 0x0000_0200; // CREATE_NEW_PROCESS_GROUP
-                                           // Spawn a helper instance of ourselves to wait on our PID and invoke the
-                                           // installer directly — no `cmd.exe` shell and no arbitrary sleep race.
+
+        // Verify Authenticode signature and publisher Subject DN before spawning
+        // the helper or quitting so untrusted updates are deleted and surfaced in UI.
+        self.verify_update(file)?;
+        // Spawn a helper instance of ourselves to wait on our PID and invoke the
+        // installer directly — no `cmd.exe` shell and no arbitrary sleep race.
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         std::process::Command::new(exe)
             .arg(APPLY_UPDATE_FLAG)
