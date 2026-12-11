@@ -14,6 +14,23 @@ use rust_i18n::t;
 
 use crate::host::MenuLabels;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TrayMenuState {
+    pub(crate) summary: String,
+    pub(crate) alert: bool,
+    pub(crate) paused: bool,
+}
+
+impl Default for TrayMenuState {
+    fn default() -> Self {
+        Self {
+            summary: "BetterDrive".to_owned(),
+            alert: false,
+            paused: false,
+        }
+    }
+}
+
 pub(crate) struct MountedHost {
     data_dir: PathBuf,
     /// Where the folder is: the person's folder, then the name they chose.
@@ -21,7 +38,7 @@ pub(crate) struct MountedHost {
     engine: Mutex<Option<Engine>>,
     enabled: AtomicBool,
     labels: Mutex<Option<MenuLabels>>,
-    summary: Mutex<Option<String>>,
+    tray_state: Mutex<Option<TrayMenuState>>,
     /// The engine reports from its own thread; the app shows it later.
     trouble: Arc<Mutex<Option<String>>>,
     /// False for a further account: the tray icon, launch at sign-in, and
@@ -39,7 +56,7 @@ impl MountedHost {
             folder: Mutex::new(folder),
             engine: Mutex::new(None),
             labels: Mutex::new(None),
-            summary: Mutex::new(None),
+            tray_state: Mutex::new(None),
             trouble: Arc::new(Mutex::new(None)),
             primary,
         })
@@ -206,14 +223,19 @@ impl MountedHost {
         self.engine.lock().is_ok_and(|engine| engine.is_some())
     }
 
-    /// Updates the cached summary if it changed, returning `true` when callers
-    /// should refresh their platform tray UI.
-    pub(crate) fn update_summary_if_changed(&self, summary: &str) -> bool {
-        if let Ok(mut slot) = self.summary.lock() {
-            if slot.as_deref() == Some(summary) {
+    /// Updates the cached tray state if any of `summary`, `alert`, or `paused`
+    /// changed, returning `true` when callers should refresh their platform tray UI.
+    pub(crate) fn update_menu_if_changed(&self, summary: &str, alert: bool, paused: bool) -> bool {
+        let next = TrayMenuState {
+            summary: summary.to_owned(),
+            alert,
+            paused,
+        };
+        if let Ok(mut slot) = self.tray_state.lock() {
+            if slot.as_ref() == Some(&next) {
                 return false;
             }
-            *slot = Some(summary.to_owned());
+            *slot = Some(next);
         }
         true
     }
@@ -228,11 +250,45 @@ impl MountedHost {
         self.labels.lock().ok().and_then(|slot| slot.clone())
     }
 
-    pub(crate) fn snapshot_summary(&self) -> String {
-        self.summary
+    pub(crate) fn snapshot_menu(&self) -> TrayMenuState {
+        self.tray_state
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
-            .unwrap_or_else(|| "BetterDrive".to_owned())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_menu_state_refreshes_on_alert_or_paused_change_even_when_summary_is_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = MountedHost::new(dir.path().to_path_buf(), true).expect("mounted host");
+
+        assert_eq!(host.snapshot_menu(), TrayMenuState::default());
+        assert!(host.update_menu_if_changed("Connected", false, false));
+        assert!(!host.update_menu_if_changed("Connected", false, false));
+
+        // Alert flips with identical summary -> must refresh.
+        assert!(host.update_menu_if_changed("Connected", true, false));
+        assert!(!host.update_menu_if_changed("Connected", true, false));
+
+        // Paused flips with identical summary and alert -> must refresh.
+        assert!(host.update_menu_if_changed("Connected", true, true));
+        assert!(!host.update_menu_if_changed("Connected", true, true));
+
+        // Alert clears -> must refresh.
+        assert!(host.update_menu_if_changed("Connected", false, true));
+        assert_eq!(
+            host.snapshot_menu(),
+            TrayMenuState {
+                summary: "Connected".to_owned(),
+                alert: false,
+                paused: true,
+            }
+        );
     }
 }

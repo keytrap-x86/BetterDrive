@@ -9,6 +9,7 @@ description = "Windows adapter: the OneDrive tree as on-demand files in File Exp
 bd-adapter-core.workspace = true
 bd-model.workspace = true
 serde.workspace = true
+tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 bd-activity.workspace = true

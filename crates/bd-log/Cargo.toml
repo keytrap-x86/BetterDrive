@@ -1,0 +1,20 @@
+[package]
+name = "bd-log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dual-format (AI JSONL + human text) rotating diagnostic logging, secret redaction, and crash persistence"
+
+[dependencies]
+bd-model.workspace = true
+chrono = { workspace = true, features = ["clock"] }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

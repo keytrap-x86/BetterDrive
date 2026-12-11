@@ -11,6 +11,7 @@ pub struct TelemetrySampler {
     pub ram_mb: VecDeque<f32>,
     pub cpu_pct: VecDeque<f32>,
     pub net_kbps: VecDeque<f32>,
+    logical_cpus: f64,
     last_at: Instant,
     last_cpu_secs: f64,
     last_transfer_bytes: u64,
@@ -24,6 +25,10 @@ impl TelemetrySampler {
         let initial_ram = sample_ram_mb().max(1.0);
         let initial_cpu = sample_cpu_secs();
         let initial_bytes = bd_activity::transfer_bytes();
+        let logical_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1) as f64;
 
         let mut ram_mb = VecDeque::with_capacity(HISTORY);
         let mut cpu_pct = VecDeque::with_capacity(HISTORY);
@@ -38,10 +43,22 @@ impl TelemetrySampler {
             ram_mb,
             cpu_pct,
             net_kbps,
+            logical_cpus,
             last_at: Instant::now(),
             last_cpu_secs: initial_cpu,
             last_transfer_bytes: initial_bytes,
             last_journal_watermark: None,
+        }
+    }
+
+    /// Initializes the activity-journal watermark from existing history on startup
+    /// without distorting the initial `dt` or pushing a zero-interval CPU spike.
+    pub fn seed_watermark(&mut self, recent: &[bd_activity::Past]) {
+        if let Some(newest) = recent
+            .iter()
+            .find(|p| matches!(p.kind, bd_activity::Kind::Download | bd_activity::Kind::Upload))
+        {
+            self.last_journal_watermark = Some((newest.time, newest.what.clone(), newest.amount));
         }
     }
 
@@ -58,7 +75,7 @@ impl TelemetrySampler {
         let cpu_now = sample_cpu_secs();
         let cpu_delta = (cpu_now - self.last_cpu_secs).max(0.0);
         self.last_cpu_secs = cpu_now;
-        let cpu = ((cpu_delta / dt) * 100.0).clamp(0.0, 400.0) as f32;
+        let cpu = ((cpu_delta / (dt * self.logical_cpus)) * 100.0).clamp(0.0, 100.0) as f32;
 
         let bytes_now = bd_activity::transfer_bytes();
         let mut delta_bytes = bytes_now.saturating_sub(self.last_transfer_bytes);
@@ -118,7 +135,7 @@ fn push_ring(ring: &mut VecDeque<f32>, value: f32) {
     ring.push_back(value);
 }
 
-/// Formats throughput cleanly for the compact sidebar legend.
+/// Formats throughput cleanly for the sidebar legend.
 pub fn format_net_rate(kbps: f32) -> String {
     if kbps < 1.0 {
         "0 KB/s".into()
@@ -126,6 +143,18 @@ pub fn format_net_rate(kbps: f32) -> String {
         format!("{:.1} MB/s", kbps / 1024.0)
     } else {
         format!("{:.0} KB/s", kbps)
+    }
+}
+
+/// Compact throughput label without a space before the unit (e.g. `12.4MB/s`)
+/// so all three telemetry chips fit cleanly in the 212px compact sidebar.
+pub fn format_net_rate_compact(kbps: f32) -> String {
+    if kbps < 1.0 {
+        "0KB/s".into()
+    } else if kbps >= 1024.0 {
+        format!("{:.1}MB/s", kbps / 1024.0)
+    } else {
+        format!("{:.0}KB/s", kbps)
     }
 }
 
@@ -282,5 +311,38 @@ mod tests {
         assert_eq!(format_net_rate(0.0), "0 KB/s");
         assert_eq!(format_net_rate(512.0), "512 KB/s");
         assert_eq!(format_net_rate(2048.0), "2.0 MB/s");
+    }
+
+    #[test]
+    fn format_net_rate_compact_fits_compact_sidebar_budget() {
+        assert_eq!(format_net_rate_compact(0.0), "0KB/s");
+        assert_eq!(format_net_rate_compact(0.9), "0KB/s");
+        assert_eq!(format_net_rate_compact(512.0), "512KB/s");
+        assert_eq!(format_net_rate_compact(1024.0), "1.0MB/s");
+        assert_eq!(format_net_rate_compact(12.4 * 1024.0), "12.4MB/s");
+        assert_eq!(format_net_rate_compact(999.9 * 1024.0), "999.9MB/s");
+
+        // 212px compact sidebar - 1px border - 2 * 8px horizontal row padding = 195px budget.
+        // Each compact chip has 8px horizontal padding (px_1), 2px border, 5.5px dot, and 2px gap (gap_0p5)
+        // = 17.5px chrome, plus ~6.5px per 10.5px monospace character; two 2px gaps sit between 3 chips.
+        const COMPACT_ROW_BUDGET_PX: f32 = 195.0;
+        const CHIP_CHROME_PX: f32 = 17.5;
+        const MONO_CHAR_PX: f32 = 6.5;
+        const ROW_GAPS_PX: f32 = 4.0;
+
+        let chip_w = |label: &str| (CHIP_CHROME_PX + label.chars().count() as f32 * MONO_CHAR_PX).max(24.0);
+
+        for (ram, cpu, net_kbps) in [
+            ("142M", "18.4%", 12.4 * 1024.0),
+            ("512M", "48.2%", 512.0),
+            ("999M", "99.9%", 999.9 * 1024.0),
+        ] {
+            let net = format_net_rate_compact(net_kbps);
+            let total = chip_w(ram) + chip_w(cpu) + chip_w(&net) + ROW_GAPS_PX;
+            assert!(
+                total <= COMPACT_ROW_BUDGET_PX,
+                "compact chips ({ram}, {cpu}, {net}) estimated at {total}px exceed {COMPACT_ROW_BUDGET_PX}px budget"
+            );
+        }
     }
 }

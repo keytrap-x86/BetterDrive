@@ -105,10 +105,19 @@ impl AppState {
                                 }
                             }
                         } else if asked {
-                            this.updates.update_note = Some(Status::info(t!("status.up_to_date")));
+                            let note = t!("status.up_to_date").into_owned();
+                            if !crate::is_window_open() {
+                                this.host.notify("BetterDrive", &note);
+                            }
+                            this.updates.update_note = Some(Status::info(note));
                         }
                     }
-                    Err(e) if asked => this.updates.update_note = Some(Status::error(e)),
+                    Err(e) if asked => {
+                        if !crate::is_window_open() {
+                            this.host.notify("BetterDrive", &e);
+                        }
+                        this.updates.update_note = Some(Status::error(e));
+                    }
                     Err(_) => {}
                 }
                 if !this.updates.updating {

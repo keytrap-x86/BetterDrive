@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bd_adapter_core::{Entry, ReplaceOutcome, Source, SourceError};
 use bd_auth::Authenticator;
@@ -49,6 +51,98 @@ const POLL_EVERY_PUSH: u32 = 30;
 const MAX_INCREMENTAL_CHANGES: u32 = 256;
 
 #[cfg(any(windows, test))]
+const SKIPPED_RETRY_INITIAL: Duration = Duration::from_secs(30);
+#[cfg(any(windows, test))]
+const SKIPPED_RETRY_MAX: Duration = Duration::from_secs(600);
+#[cfg(any(windows, test))]
+const MAX_SKIPPED_RETRY_FOLDERS: usize = 256;
+
+/// Tracks specific relative directories that had skipped items during a reconcile
+/// pass so retries target only those folders with exponential backoff (`30s -> 600s`)
+/// instead of re-walking the entire drive tree every 30 seconds.
+#[cfg(any(windows, test))]
+struct SkippedRetryState {
+    folders: Vec<(PathBuf, String)>,
+    next_retry_at: Option<Instant>,
+    backoff: Duration,
+}
+
+#[cfg(any(windows, test))]
+impl SkippedRetryState {
+    fn new() -> Self {
+        Self {
+            folders: Vec::new(),
+            next_retry_at: None,
+            backoff: SKIPPED_RETRY_INITIAL,
+        }
+    }
+
+    fn record_skipped(&mut self, newly_skipped: Vec<(PathBuf, String)>, now: Instant) {
+        if newly_skipped.is_empty() && self.folders.is_empty() {
+            self.clear();
+            return;
+        }
+        let added = newly_skipped.len();
+        for pair in newly_skipped {
+            if self.folders.len() >= MAX_SKIPPED_RETRY_FOLDERS {
+                break;
+            }
+            if !self.folders.iter().any(|(_, id)| *id == pair.1) {
+                self.folders.push(pair);
+            }
+        }
+        if self.folders.is_empty() {
+            self.next_retry_at = None;
+            return;
+        }
+        self.next_retry_at = Some(now + self.backoff);
+        tracing::info!(
+            target: "bd::mount",
+            added,
+            queued_folders = self.folders.len(),
+            retry_in_s = self.backoff.as_secs(),
+            "scheduled retry for skipped reconcile folders"
+        );
+        self.backoff = (self.backoff.saturating_mul(2)).min(SKIPPED_RETRY_MAX);
+    }
+
+    fn clear(&mut self) {
+        if !self.folders.is_empty() {
+            tracing::debug!(
+                target: "bd::mount",
+                cleared_folders = self.folders.len(),
+                "cleared skipped reconcile retry state"
+            );
+        }
+        self.folders.clear();
+        self.next_retry_at = None;
+        self.backoff = SKIPPED_RETRY_INITIAL;
+    }
+
+    fn reset_backoff(&mut self) {
+        self.backoff = SKIPPED_RETRY_INITIAL;
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        !self.folders.is_empty() && self.next_retry_at.is_some_and(|at| now >= at)
+    }
+
+    fn take_due(&mut self, now: Instant) -> Option<Vec<(PathBuf, String)>> {
+        if !self.is_due(now) {
+            return None;
+        }
+        self.next_retry_at = None;
+        let folders = std::mem::take(&mut self.folders);
+        tracing::debug!(
+            target: "bd::mount",
+            folders = folders.len(),
+            "running targeted retry for skipped reconcile folders"
+        );
+        Some(folders)
+    }
+}
+
+#[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 enum RefreshPlan {
     Full,
@@ -69,10 +163,29 @@ fn rel_path_to_buf(rel: &str) -> PathBuf {
 
 #[cfg(any(windows, test))]
 fn plan_incremental_refresh(provider: &Provider, drive_id: i64, root_id: &str, from_anchor: i64) -> RefreshPlan {
-    let Ok(changes) = provider.changes_since(from_anchor, MAX_INCREMENTAL_CHANGES, None) else {
-        return RefreshPlan::Full;
+    let changes = match provider.changes_since(from_anchor, MAX_INCREMENTAL_CHANGES, None) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(
+                target: "bd::mount",
+                drive_id,
+                from_anchor,
+                reason = "changes_since_failed",
+                err = %err,
+                "incremental refresh falling back to full"
+            );
+            return RefreshPlan::Full;
+        }
     };
     if changes.more {
+        tracing::info!(
+            target: "bd::mount",
+            drive_id,
+            from_anchor,
+            limit = MAX_INCREMENTAL_CHANGES,
+            reason = "too_many_changes",
+            "incremental refresh falling back to full"
+        );
         return RefreshPlan::Full;
     }
     let store = provider.store();
@@ -80,18 +193,49 @@ fn plan_incremental_refresh(provider: &Provider, drive_id: i64, root_id: &str, f
     match store.root_changed_since(drive_id, from_anchor) {
         Ok(true) => targets.push((PathBuf::new(), root_id.to_owned())),
         Ok(false) => {}
-        Err(_) => return RefreshPlan::Full,
+        Err(err) => {
+            tracing::warn!(
+                target: "bd::mount",
+                drive_id,
+                from_anchor,
+                reason = "root_check_failed",
+                err = %err,
+                "incremental refresh falling back to full"
+            );
+            return RefreshPlan::Full;
+        }
     }
     for item in changes.updated {
         let Some(parent_id) = item.parent_id.as_deref() else {
+            tracing::info!(
+                target: "bd::mount",
+                drive_id,
+                from_anchor,
+                reason = "missing_parent_id",
+                "incremental refresh falling back to full"
+            );
             return RefreshPlan::Full;
         };
         let Ok(Some(parent_rel)) = store.path_of(drive_id, parent_id) else {
+            tracing::info!(
+                target: "bd::mount",
+                drive_id,
+                from_anchor,
+                reason = "missing_parent_path",
+                "incremental refresh falling back to full"
+            );
             return RefreshPlan::Full;
         };
         targets.push((rel_path_to_buf(&parent_rel), parent_id.to_owned()));
         if item.is_folder {
             let Ok(Some(folder_rel)) = store.path_of(drive_id, &item.id) else {
+                tracing::info!(
+                    target: "bd::mount",
+                    drive_id,
+                    from_anchor,
+                    reason = "missing_folder_path",
+                    "incremental refresh falling back to full"
+                );
                 return RefreshPlan::Full;
             };
             targets.push((rel_path_to_buf(&folder_rel), item.id));
@@ -99,16 +243,45 @@ fn plan_incremental_refresh(provider: &Provider, drive_id: i64, root_id: &str, f
     }
     for deleted_id in changes.deleted {
         let Ok(Some(row)) = store.remote_get(drive_id, &deleted_id) else {
+            tracing::info!(
+                target: "bd::mount",
+                drive_id,
+                from_anchor,
+                reason = "missing_deleted_row",
+                "incremental refresh falling back to full"
+            );
             return RefreshPlan::Full;
         };
         let Some(parent_id) = row.parent_id.as_deref() else {
+            tracing::info!(
+                target: "bd::mount",
+                drive_id,
+                from_anchor,
+                reason = "missing_deleted_parent_id",
+                "incremental refresh falling back to full"
+            );
             return RefreshPlan::Full;
         };
         let Ok(Some(parent_rel)) = store.path_of(drive_id, parent_id) else {
+            tracing::info!(
+                target: "bd::mount",
+                drive_id,
+                from_anchor,
+                reason = "missing_deleted_parent_path",
+                "incremental refresh falling back to full"
+            );
             return RefreshPlan::Full;
         };
         targets.push((rel_path_to_buf(&parent_rel), parent_id.to_owned()));
     }
+    tracing::debug!(
+        target: "bd::mount",
+        drive_id,
+        from_anchor,
+        to_anchor = changes.anchor,
+        target_folders = targets.len(),
+        "planned incremental refresh"
+    );
     RefreshPlan::Incremental {
         targets,
         anchor: changes.anchor,
@@ -394,6 +567,8 @@ struct Drive {
     on_event: Arc<dyn Fn(Event) + Send + Sync>,
     /// The file whose content was last asked for: identifier, path, size, etag, target.
     downloading: DownloadCache,
+    /// In-flight on-demand folder fetches deduplicated by `folder_id`.
+    loading_folders: Arc<Mutex<HashMap<String, watch::Receiver<bool>>>>,
     /// The account's data folder, as the activity list names accounts.
     account: String,
 }
@@ -431,6 +606,103 @@ impl Drive {
 
     fn clear_downloading(&self) {
         self.downloading.clear();
+    }
+
+    /// Ensures a lazily-indexed folder's direct children have been fetched from Graph
+    /// and committed into SQLite before serving `children()` or `child()`.
+    ///
+    /// Concurrent opens of the same unloaded folder share a single Graph request without
+    /// holding `self.provider` across network I/O.
+    fn ensure_folder_loaded(&self, folder_id: &str) -> Result<(), String> {
+        if bd_store::is_provisional_id(folder_id) {
+            return Ok(());
+        }
+        {
+            let provider = self.locked()?;
+            if provider
+                .store()
+                .is_folder_loaded(self.drive_id, folder_id)
+                .unwrap_or(true)
+            {
+                return Ok(());
+            }
+            if let Ok(Some(row)) = provider.store().remote_get(self.drive_id, folder_id) {
+                if row.remote_drive_id.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+
+        struct LoadGuard {
+            map: Arc<Mutex<HashMap<String, watch::Receiver<bool>>>>,
+            key: String,
+            tx: Option<watch::Sender<bool>>,
+        }
+        impl Drop for LoadGuard {
+            fn drop(&mut self) {
+                if let Ok(mut map) = self.map.lock() {
+                    map.remove(&self.key);
+                }
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+
+        loop {
+            let existing_rx = {
+                let mut map = self
+                    .loading_folders
+                    .lock()
+                    .map_err(|_| "engine unavailable".to_string())?;
+                if let Some(rx) = map.get(folder_id) {
+                    Some(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(false);
+                    map.insert(folder_id.to_owned(), rx);
+                    let _guard = LoadGuard {
+                        map: self.loading_folders.clone(),
+                        key: folder_id.to_owned(),
+                        tx: Some(tx),
+                    };
+                    drop(map);
+                    match self.runtime.block_on(self.graph.list_all_children(folder_id)) {
+                        Ok(children) => {
+                            let mut provider = self.locked()?;
+                            provider
+                                .store_mut()
+                                .apply_folder_children(self.drive_id, folder_id, &children, true)
+                                .map_err(|e| e.to_string())?;
+                            return Ok(());
+                        }
+                        Err(bd_graph::GraphError::NotFound) => {
+                            if let Ok(provider) = self.locked() {
+                                let _ = provider.store().mark_folder_loaded(self.drive_id, folder_id);
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+            };
+            if let Some(mut rx) = existing_rx {
+                self.runtime.block_on(async {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let provider = self.locked()?;
+                if provider
+                    .store()
+                    .is_folder_loaded(self.drive_id, folder_id)
+                    .unwrap_or(true)
+                {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// Path, size, eTag, and optional cross-drive target of a file being downloaded.
@@ -490,9 +762,15 @@ impl Drive {
     /// in `pending_ops` when sync is paused, when referencing a provisional ID or
     /// pending item, or when a transient Graph/network error occurs.
     fn send(&self, mut op: Op) -> Result<SendOutcome, SourceError> {
+        let started = Instant::now();
         let paused = bd_ffi::prefs::sync(&self.data_dir).paused;
         let structural = op.is_structural();
         if paused && !structural {
+            tracing::debug!(
+                target: "bd::mount",
+                drive_id = self.drive_id,
+                "Drive::send deferred because sync is paused"
+            );
             return Err(SourceError::new("network", "sync is paused", true));
         }
         // Resolve any already-remapped provisional IDs before guard checks or Graph calls.
@@ -506,6 +784,11 @@ impl Drive {
                 _ => false,
             };
             if waits_for_provisional {
+                tracing::debug!(
+                    target: "bd::mount",
+                    drive_id = self.drive_id,
+                    "Drive::send waiting for provisional parent/item"
+                );
                 return Err(SourceError::new("network", "parent folder pending sync", true));
             }
         }
@@ -555,6 +838,14 @@ impl Drive {
                 let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
                 let queued = bd_ffi::outbox::enqueue_structural(provider.store(), self.drive_id, &plan)
                     .map_err(|e| self.fail(e))?;
+                tracing::debug!(
+                    target: "bd::mount",
+                    drive_id = self.drive_id,
+                    kind = ?kind,
+                    paused,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "queued structural op in outbox"
+                );
                 return match queued {
                     Some(item) => {
                         let entry = provider
@@ -579,6 +870,13 @@ impl Drive {
                 }
                 Err(e) => {
                     if write::is_transient_write_error(&e) {
+                        tracing::info!(
+                            target: "bd::mount",
+                            drive_id = self.drive_id,
+                            kind = ?kind,
+                            err = %e,
+                            "transient write failed; queuing structural op in outbox"
+                        );
                         let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
                         let guard = Guard {
                             store: provider.store(),
@@ -606,6 +904,16 @@ impl Drive {
                     }
                     apply_reactive_error(&e);
                     let err = self.fail(e);
+                    tracing::warn!(
+                        target: "bd::mount",
+                        drive_id = self.drive_id,
+                        kind = ?kind,
+                        code = err.code,
+                        passing = err.passing,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        err = %err.message,
+                        "structural Drive::send failed"
+                    );
                     doing.failed(&err.message);
                     return Err(err);
                 }
@@ -616,6 +924,12 @@ impl Drive {
                 drive: self.drive_id,
                 scope: self.scope(),
             };
+            let duration_ms = started.elapsed().as_millis() as u64;
+            if duration_ms >= 500 {
+                tracing::warn!(target: "bd::mount", drive_id = self.drive_id, kind = ?kind, duration_ms, "slow structural Drive::send");
+            } else {
+                tracing::debug!(target: "bd::mount", drive_id = self.drive_id, kind = ?kind, duration_ms, "structural Drive::send completed");
+            }
             guard.record(done).map_err(|e| self.fail(e))?
         } else {
             struct DriveGuard<'a>(&'a Drive);
@@ -651,11 +965,27 @@ impl Drive {
                     if let Some(t) = doing {
                         t.done();
                     }
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    if duration_ms >= 500 {
+                        tracing::warn!(target: "bd::mount", drive_id = self.drive_id, kind = ?kind, duration_ms, "slow file Drive::send");
+                    } else {
+                        tracing::debug!(target: "bd::mount", drive_id = self.drive_id, kind = ?kind, duration_ms, "file Drive::send completed");
+                    }
                     recorded
                 }
                 Err(e) => {
                     apply_reactive_error(&e);
                     let err = self.fail(e);
+                    tracing::warn!(
+                        target: "bd::mount",
+                        drive_id = self.drive_id,
+                        kind = ?kind,
+                        code = err.code,
+                        passing = err.passing,
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        err = %err.message,
+                        "file Drive::send failed"
+                    );
                     if let Some(t) = doing {
                         t.failed(&err.message);
                     }
@@ -761,6 +1091,7 @@ impl Source for Drive {
     }
 
     fn children(&self, folder_id: &str) -> Result<Vec<Entry>, String> {
+        self.ensure_folder_loaded(folder_id)?;
         let provider = self.locked()?;
         let scope = self.scope();
         let parent_in_scope = match scope {
@@ -807,6 +1138,7 @@ impl Source for Drive {
     }
 
     fn child(&self, folder_id: &str, name: &str) -> Result<Option<Entry>, String> {
+        self.ensure_folder_loaded(folder_id)?;
         let provider = self.locked()?;
         let is_root = folder_id == self.root_id;
         let prefs = is_root.then(bd_ffi::prefs::current);
@@ -1427,6 +1759,7 @@ fn prepare(config: &Config, local_nudge: Arc<Notify>) -> Result<Prepared, String
         data_dir: config.data_dir.clone(),
         on_event: config.on_event.clone(),
         downloading: DownloadCache::default(),
+        loading_folders: Arc::new(Mutex::new(HashMap::new())),
         account: config.data_dir.to_string_lossy().into_owned(),
     });
     let wakeup: bd_adapter_core::Wakeup = Arc::new(move || local_nudge.notify_one());
@@ -1555,6 +1888,139 @@ async fn run_local_loop<P, F, Fut>(
     }
 }
 
+/// Shallow parallel top-level warm-up for lazily-bootstrapped drives.
+///
+/// Opens its own SQLite WAL connection and warms up to `MAX_WARMUP_FOLDERS` unloaded
+/// direct children of `root_id` (depth 1) across 6 concurrent HTTP/2 streams in a few
+/// seconds so opening any top-level folder is instantaneous, then stops immediately.
+/// Deeper subfolders load on demand in ~200 ms when opened and stay cached forever,
+/// avoiding 20-minute full-tree crawls on 800k+ item SharePoint libraries.
+async fn run_background_fill_loop(
+    db_path: PathBuf,
+    data_dir: PathBuf,
+    folder_label: String,
+    graph: GraphClient,
+    drive_id: i64,
+    root_id: String,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    const FILL_BATCH_SIZE: usize = 32;
+    const FILL_CONCURRENCY: usize = 6;
+    const MAX_WARMUP_FOLDERS: u64 = 200;
+
+    let mut store = match Store::open(&db_path) {
+        Ok(s) => s,
+        Err(e) => {
+            bd_activity::log_warn(
+                "sync",
+                &folder_label,
+                format!("Background top-level warm-up skipped (database open failed): {e}"),
+            );
+            return;
+        }
+    };
+    let initial_unloaded = store.unloaded_child_folder_count(drive_id, &root_id).unwrap_or(0);
+    if initial_unloaded == 0 {
+        return;
+    }
+
+    let stop_flag = Arc::new(AtomicBool::new(*stop_rx.borrow()));
+    let stop_flag_watch = stop_flag.clone();
+    let mut stop_rx_watch = stop_rx.clone();
+    let stop_watcher = tokio::spawn(async move {
+        while !*stop_rx_watch.borrow() {
+            if stop_rx_watch.changed().await.is_err() {
+                break;
+            }
+        }
+        stop_flag_watch.store(true, Ordering::Relaxed);
+    });
+
+    let target_folders = initial_unloaded.min(MAX_WARMUP_FOLDERS);
+    let account = data_dir.to_string_lossy().into_owned();
+    let doing = bd_activity::begin(&account, bd_activity::Kind::Read, "", target_folders);
+    bd_activity::log_info(
+        "sync",
+        &folder_label,
+        format!("Shallow top-level warm-up started ({target_folders} folder(s))"),
+    );
+
+    let mut warmed_folders = 0u64;
+    let mut backoff = Duration::from_secs(10);
+    let mut completed = false;
+
+    loop {
+        if *stop_rx.borrow() {
+            break;
+        }
+        if bd_ffi::prefs::sync(&data_dir).paused {
+            tokio::select! {
+                _ = stop_rx.changed() => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+            continue;
+        }
+        let budget = (target_folders.saturating_sub(warmed_folders) as usize).min(FILL_BATCH_SIZE);
+        if budget == 0 {
+            completed = true;
+            break;
+        }
+        match bd_sync::fill_unloaded_children_of_batch(
+            &graph,
+            &mut store,
+            drive_id,
+            &root_id,
+            budget,
+            FILL_CONCURRENCY,
+            Some(&stop_flag),
+        )
+        .await
+        {
+            Ok(report) => {
+                backoff = Duration::from_secs(10);
+                warmed_folders = warmed_folders.saturating_add(report.folders_filled);
+                doing.at(warmed_folders.min(target_folders));
+                if report.remaining_unloaded_folders == 0 || warmed_folders >= target_folders {
+                    completed = true;
+                    break;
+                }
+                // Brief yield so interactive on-demand Explorer opens keep priority.
+                tokio::select! {
+                    _ = stop_rx.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+                }
+            }
+            Err(bd_sync::SyncError::Cancelled) => break,
+            Err(e) => {
+                bd_activity::log_warn(
+                    "sync",
+                    &folder_label,
+                    format!(
+                        "Top-level warm-up paused after error (retrying in {}s): {e}",
+                        backoff.as_secs()
+                    ),
+                );
+                tokio::select! {
+                    _ = stop_rx.changed() => {}
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(60));
+            }
+        }
+    }
+
+    stop_watcher.abort();
+    if completed {
+        doing.done();
+        bd_activity::log_info(
+            "sync",
+            &folder_label,
+            format!("Top-level warm-up complete ({warmed_folders} folder(s); deeper folders load on demand)"),
+        );
+    }
+    store.shrink_memory();
+}
+
 async fn serve(
     config: Config,
     ready: std::sync::mpsc::Sender<Result<Started, String>>,
@@ -1614,6 +2080,16 @@ async fn serve(
         .await;
     });
 
+    let fill_task = tokio::spawn(run_background_fill_loop(
+        config.data_dir.join("state.db"),
+        config.data_dir.clone(),
+        folder_label.clone(),
+        delta.clone(),
+        drive_id,
+        drive.root_id.clone(),
+        stop_rx.clone(),
+    ));
+
     let remote_mounted = mounted.clone();
     let remote_data_dir = config.data_dir.clone();
     #[cfg(windows)]
@@ -1622,20 +2098,31 @@ async fn serve(
     let remote_poll = config.poll;
     let report = config.on_event.clone();
     let mut remote_stop = stop_rx;
-    // The folder may be behind if OneDrive changed while nothing was serving it.
+    let mut prefs = bd_ffi::prefs::sync(&remote_data_dir);
+    #[cfg(windows)]
+    let (mut refresh, mut force_refresh, mut last_reconciled_anchor) = {
+        let pending_pins_exist = !crate::load_pending_pins(&remote_data_dir).is_empty();
+        let initial_anchor = updates.change_anchor(drive_id).ok();
+        let saved_anchor = if !pending_pins_exist {
+            crate::load_reconciled_anchor(&remote_data_dir, drive_id, &remote_folder, &prefs.hidden_folders)
+                .filter(|&saved| initial_anchor.is_some_and(|cur| cur >= saved))
+        } else {
+            None
+        };
+        let force_refresh = saved_anchor.is_none();
+        let refresh = force_refresh || initial_anchor != saved_anchor;
+        (refresh, force_refresh, saved_anchor)
+    };
+    #[cfg(not(windows))]
     let mut refresh = true;
     #[cfg(windows)]
-    let mut force_refresh = true;
+    let mut skipped_retry = SkippedRetryState::new();
     #[cfg(windows)]
-    let mut last_reconciled_anchor: Option<i64> = None;
-    #[cfg(windows)]
-    let mut retry_skipped_at: Option<u32> = None;
+    let mut remote_synced = false;
     let mut ticks = tokio::time::interval(TICK);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut tick = 0u32;
     let mut ticks_since_poll = POLL_EVERY_FALLBACK;
     let mut push_due = false;
-    let mut prefs = bd_ffi::prefs::sync(&remote_data_dir);
     let push_handle: Option<PushHandle> = if remote_poll {
         let data_dir = remote_data_dir.clone();
         Some(PushWatcher::spawn(
@@ -1671,7 +2158,6 @@ async fn serve(
                 push_due = true;
             }
             _ = ticks.tick() => {
-                tick = tick.wrapping_add(1);
                 ticks_since_poll = ticks_since_poll.saturating_add(1);
             }
         }
@@ -1680,6 +2166,9 @@ async fn serve(
         }
         let now = bd_ffi::prefs::sync(&remote_data_dir);
         let unpaused = prefs.paused && !now.paused;
+        if now.hidden_folders != prefs.hidden_folders {
+            crate::clear_reconciled_anchor(&remote_data_dir);
+        }
         if now.hidden_folders != prefs.hidden_folders || now.paused != prefs.paused {
             refresh = true;
             #[cfg(windows)]
@@ -1728,33 +2217,48 @@ async fn serve(
             ticks_since_poll = 0;
             match observe_remote(&mut delta, &mut updates, drive_id, |_| {}).await {
                 Ok(scan) => {
+                    #[cfg(windows)]
+                    {
+                        remote_synced = true;
+                    }
                     if scan.upserted + scan.deleted > 0 {
                         drive.clear_downloading();
                         refresh = true;
                     }
-                    if let Ok(mount_scan) = bd_sync::observe_mounts(&mut delta, &mut updates, drive_id, |_| {}).await {
-                        if mount_scan.upserted + mount_scan.deleted > 0 {
-                            drive.clear_downloading();
-                            refresh = true;
+                    match bd_sync::observe_mounts(&mut delta, &mut updates, drive_id, |_| {}).await {
+                        Ok(mount_scan) => {
+                            if mount_scan.upserted + mount_scan.deleted > 0 {
+                                drive.clear_downloading();
+                                refresh = true;
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(target: "bd::mount", drive_id, err = %err, "observe_mounts failed");
                         }
                     }
                     if bd_ffi::library::load(&remote_data_dir).is_some() {
-                        if let Ok(bd_ffi::library::PermsSyncOutcome::Completed { changed }) =
-                            bd_ffi::library::sync_permissions_or_schedule(
-                                &remote_data_dir,
-                                &auth,
-                                &updates,
-                                drive_id,
-                                false,
-                                Some(nudge.clone()),
-                            )
-                            .await
+                        match bd_ffi::library::sync_permissions_or_schedule(
+                            &remote_data_dir,
+                            &auth,
+                            &updates,
+                            drive_id,
+                            false,
+                            Some(nudge.clone()),
+                        )
+                        .await
                         {
-                            refresh |= changed > 0;
+                            Ok(bd_ffi::library::PermsSyncOutcome::Completed { changed }) => {
+                                refresh |= changed > 0;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(target: "bd::mount", drive_id, err = %err, "sync_permissions_or_schedule failed");
+                            }
                         }
                     }
                 }
                 Err(e) => {
+                    tracing::warn!(target: "bd::mount", drive_id, err = %e, "observe_remote failed");
                     bd_activity::log_error("sync", &remote_label, format!("OneDrive could not be read: {e}"));
                     report(Event::Trouble(format!("OneDrive could not be read: {e}")));
                 }
@@ -1762,37 +2266,57 @@ async fn serve(
         }
         #[cfg(windows)]
         {
-            let skipped_due = retry_skipped_at.is_some_and(|at| tick >= at);
+            let now_inst = Instant::now();
+            let skipped_due = skipped_retry.is_due(now_inst);
             let stale = remote_mounted.is_stale();
             if !refresh && !stale && !skipped_due && !force_refresh {
                 continue;
             }
             let current_anchor = updates.change_anchor(drive_id).ok();
+            let anchor_changed = current_anchor.is_some() && current_anchor != last_reconciled_anchor;
             // Skip redundant full folder walks when a nudge fired with no new remote changes.
-            if !force_refresh
-                && !stale
-                && !skipped_due
-                && current_anchor.is_some()
-                && current_anchor == last_reconciled_anchor
-            {
+            if !force_refresh && !stale && !skipped_due && !anchor_changed && current_anchor.is_some() {
                 refresh = false;
                 continue;
             }
-            let plan = if !force_refresh && !stale && !skipped_due {
-                match (last_reconciled_anchor, current_anchor) {
+            let plan = if force_refresh || stale {
+                skipped_retry.clear();
+                RefreshPlan::Full
+            } else if refresh && anchor_changed {
+                let mut plan = match (last_reconciled_anchor, current_anchor) {
                     (Some(from_anchor), Some(cur)) if cur > from_anchor => drive
                         .locked()
                         .map(|provider| plan_incremental_refresh(&provider, drive_id, &drive.root_id, from_anchor))
                         .unwrap_or(RefreshPlan::Full),
                     _ => RefreshPlan::Full,
+                };
+                if let RefreshPlan::Incremental { ref mut targets, .. } = plan {
+                    if let Some(due_targets) = skipped_retry.take_due(now_inst) {
+                        targets.extend(due_targets);
+                    }
+                    skipped_retry.reset_backoff();
+                } else {
+                    skipped_retry.clear();
+                }
+                plan
+            } else if let Some(targets) = skipped_retry.take_due(now_inst) {
+                RefreshPlan::Incremental {
+                    targets,
+                    anchor: last_reconciled_anchor.or(current_anchor).unwrap_or(0),
                 }
             } else {
-                RefreshPlan::Full
+                refresh = false;
+                continue;
             };
             refresh = false;
             force_refresh = false;
-            retry_skipped_at = None;
             // The refresh walks the folder: keep it off the async threads.
+            let is_full_refresh = matches!(plan, RefreshPlan::Full);
+            let target_count = match &plan {
+                RefreshPlan::Incremental { targets, .. } => targets.len(),
+                RefreshPlan::Full => 0,
+            };
+            let refresh_started = Instant::now();
             let m = remote_mounted.clone();
             let (refresh_result, reconciled_anchor) = match plan {
                 RefreshPlan::Incremental { targets, anchor } => (
@@ -1810,38 +2334,87 @@ async fn serve(
                     current_anchor,
                 ),
             };
+            let refresh_ms = refresh_started.elapsed().as_millis() as u64;
             if let Ok(provider) = drive.locked() {
                 provider.store().shrink_memory();
             }
             match refresh_result {
                 Ok(done) => {
-                    let pending_pins = crate::take_pending_pins(&remote_data_dir);
+                    if is_full_refresh || done != Default::default() || refresh_ms >= 200 {
+                        tracing::info!(
+                            target: "bd::mount",
+                            drive_id,
+                            mode = if is_full_refresh { "full" } else { "incremental" },
+                            target_folders = target_count,
+                            created = done.created,
+                            updated = done.updated,
+                            removed = done.removed,
+                            skipped = done.skipped,
+                            duration_ms = refresh_ms,
+                            "folder refresh complete"
+                        );
+                    }
+                    let pending_pins = crate::load_pending_pins(&remote_data_dir);
                     if !pending_pins.is_empty() {
                         let pin_folder = remote_folder.clone();
-                        let (restored, skipped) = tokio::task::spawn_blocking(move || {
-                            bd_cloudfiles::takeover::restore_pin_states(&pin_folder, &pending_pins)
+                        let pending_for_restore = pending_pins.clone();
+                        let (restored, mut remaining) = tokio::task::spawn_blocking(move || {
+                            bd_cloudfiles::takeover::restore_pin_states(&pin_folder, &pending_for_restore)
                         })
                         .await
-                        .unwrap_or((0, 0));
+                        .unwrap_or((0, pending_pins));
+                        let mut pruned = 0usize;
+                        if !remaining.is_empty()
+                            && is_full_refresh
+                            && (remote_synced || current_anchor.is_some_and(|a| a > 0))
+                        {
+                            let (kept, dropped) = prune_missing_remote_pins(&drive, remaining);
+                            remaining = kept;
+                            pruned = dropped;
+                        }
+                        crate::save_pending_pins(&remote_data_dir, &remaining);
                         bd_activity::log_info(
                             "folder",
                             &remote_label,
                             format!(
-                                "Restored offline pin state on {restored} item(s) after takeover ({skipped} skipped)"
+                                "Restored offline pin state on {restored} item(s) after takeover ({} remaining, {pruned} pruned)",
+                                remaining.len()
                             ),
                         );
                     }
+                    if let Some(anchor) = reconciled_anchor.filter(|&a| a > 0) {
+                        if last_reconciled_anchor != Some(anchor) {
+                            last_reconciled_anchor = Some(anchor);
+                            crate::save_reconciled_anchor(
+                                &remote_data_dir,
+                                drive_id,
+                                anchor,
+                                &remote_folder,
+                                &prefs.hidden_folders,
+                            );
+                        }
+                    }
                     if done.skipped > 0 {
-                        // Retry skipped (e.g. temporarily in-use) items in ~30 s.
-                        retry_skipped_at = Some(tick + 15);
-                    } else if reconciled_anchor.is_some() {
-                        last_reconciled_anchor = reconciled_anchor;
+                        let newly_skipped = remote_mounted.take_skipped_folders();
+                        if !newly_skipped.is_empty() {
+                            skipped_retry.record_skipped(newly_skipped, Instant::now());
+                        }
+                    } else {
+                        skipped_retry.clear();
                     }
                     if done != Default::default() {
                         report(Event::Refreshed(done));
                     }
                 }
                 Err(e) => {
+                    tracing::warn!(
+                        target: "bd::mount",
+                        drive_id,
+                        mode = if is_full_refresh { "full" } else { "incremental" },
+                        duration_ms = refresh_ms,
+                        err = %e,
+                        "folder refresh failed"
+                    );
                     bd_activity::log_error("folder", &remote_label, format!("Folder refresh failed: {e}"));
                     report(Event::Trouble(format!("the folder could not be refreshed: {e}")));
                 }
@@ -1860,6 +2433,7 @@ async fn serve(
         handle.stop();
     }
     let _ = local_task.await;
+    let _ = fill_task.await;
     bd_activity::log_info("folder", &folder_label, "Folder engine stopped");
     drop(remote_mounted);
     drop(mounted);
@@ -1882,6 +2456,7 @@ pub fn is_registered(data_dir: &Path) -> bool {
 /// become ordinary files, the others leave the folder. Nothing changes on OneDrive.
 #[cfg(windows)]
 pub fn unregister(data_dir: &Path) -> Result<(), String> {
+    crate::clear_reconciled_anchor(data_dir);
     let _ = bd_ffi::office_integration::windows::unregister_betterdrive_root(data_dir);
     let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
     let (_, account) = signed_in(&store)?;
@@ -1908,6 +2483,58 @@ pub fn unregister(data_dir: &Path) -> Result<(), String> {
     let folder = std::fs::read_to_string(&note).map_err(|_| "no folder is served from here".to_string())?;
     bd_fuse::release(Path::new(folder.trim()));
     std::fs::remove_file(note).map_err(|e| e.to_string())
+}
+
+#[cfg(any(windows, test))]
+fn remote_pin_path_exists(drive: &Drive, rel: &Path) -> Result<bool, String> {
+    let mut segments = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(seg) => {
+                let Some(name) = seg.to_str() else {
+                    return Ok(false);
+                };
+                if name.is_empty() {
+                    return Ok(false);
+                }
+                segments.push(name);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Ok(false)
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Ok(false);
+    }
+    let mut current_id = drive.root_id.clone();
+    let last_idx = segments.len() - 1;
+    for (idx, name) in segments.iter().enumerate() {
+        let Some(entry) = drive.child(&current_id, name)? else {
+            return Ok(false);
+        };
+        if idx < last_idx {
+            if !entry.is_folder {
+                return Ok(false);
+            }
+            current_id = entry.id;
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(any(windows, test))]
+fn prune_missing_remote_pins(drive: &Drive, pending: Vec<PathBuf>) -> (Vec<PathBuf>, usize) {
+    let mut kept = Vec::with_capacity(pending.len());
+    let mut pruned = 0usize;
+    for rel in pending {
+        match remote_pin_path_exists(drive, &rel) {
+            Ok(true) | Err(_) => kept.push(rel),
+            Ok(false) => pruned += 1,
+        }
+    }
+    (kept, pruned)
 }
 
 #[cfg(test)]
@@ -1976,6 +2603,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             on_event: Arc::new(|_| {}),
             downloading: DownloadCache::default(),
+            loading_folders: Arc::new(Mutex::new(HashMap::new())),
             account: "test".into(),
         };
         (dir, rt, drive)
@@ -2027,6 +2655,7 @@ mod tests {
             data_dir: dir.to_owned(),
             on_event: Arc::new(|_| {}),
             downloading: DownloadCache::default(),
+            loading_folders: Arc::new(Mutex::new(HashMap::new())),
             account: "user@example.com".into(),
         };
         (drive, drive_id)
@@ -2491,6 +3120,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             on_event: Arc::new(|_| {}),
             downloading: DownloadCache::default(),
+            loading_folders: Arc::new(Mutex::new(HashMap::new())),
             account: "test".into(),
         };
         (drive, rt, dir)
@@ -2827,5 +3457,68 @@ mod tests {
 
         // Reset global prefs so other tests in the same process are unaffected.
         bd_ffi::prefs::store(dir.path(), bd_ffi::prefs::Prefs::default()).unwrap();
+    }
+
+    #[test]
+    fn prune_missing_remote_pins_keeps_present_and_drops_deleted_paths() {
+        let (_dir, _rt, drive) = test_drive(&[
+            remote_item_pkg("R", None, "root", true, false),
+            remote_item_pkg("D", Some("R"), "Documents", true, false),
+            remote_item_pkg("S", Some("D"), "Sub", true, false),
+            remote_item_pkg("F1", Some("D"), "Report.docx", false, false),
+            remote_item_pkg("F2", Some("S"), "Nested.pdf", false, false),
+        ]);
+
+        let candidates = vec![
+            PathBuf::from("Documents/Report.docx"),
+            PathBuf::from("documents/sub/nested.pdf"),
+            PathBuf::from("Documents/Deleted.docx"),
+            PathBuf::from("MissingFolder/item.txt"),
+            PathBuf::from("Documents/Report.docx/not_a_folder.txt"),
+            PathBuf::from("../escape.txt"),
+        ];
+
+        let (kept, pruned) = prune_missing_remote_pins(&drive, candidates);
+        assert_eq!(
+            kept,
+            vec![
+                PathBuf::from("Documents/Report.docx"),
+                PathBuf::from("documents/sub/nested.pdf"),
+            ]
+        );
+        assert_eq!(pruned, 4);
+    }
+
+    #[test]
+    fn skipped_retry_state_targets_only_skipped_folders_with_exponential_backoff() {
+        let mut retry = SkippedRetryState::new();
+        let t0 = Instant::now();
+        assert!(!retry.is_due(t0));
+        assert!(retry.take_due(t0).is_none());
+
+        retry.record_skipped(
+            vec![
+                (PathBuf::from("Docs"), "dir-1".into()),
+                (PathBuf::from("Docs"), "dir-1".into()),
+                (PathBuf::from("Finance"), "dir-2".into()),
+            ],
+            t0,
+        );
+        // Deduplicated and scheduled 30s out.
+        assert!(!retry.is_due(t0 + Duration::from_secs(29)));
+        assert!(retry.is_due(t0 + Duration::from_secs(30)));
+        let due1 = retry.take_due(t0 + Duration::from_secs(30)).unwrap();
+        assert_eq!(due1.len(), 2);
+        assert!(!retry.is_due(t0 + Duration::from_secs(30)));
+
+        // Second consecutive skip doubles backoff to 60s, capped at 600s.
+        let t1 = t0 + Duration::from_secs(30);
+        retry.record_skipped(vec![(PathBuf::from("Docs"), "dir-1".into())], t1);
+        assert!(!retry.is_due(t1 + Duration::from_secs(59)));
+        assert!(retry.is_due(t1 + Duration::from_secs(60)));
+
+        retry.reset_backoff();
+        retry.clear();
+        assert!(!retry.is_due(t1 + Duration::from_secs(1_000)));
     }
 }

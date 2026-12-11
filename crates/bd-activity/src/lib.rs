@@ -93,10 +93,22 @@ fn format_bytes_short(bytes: u64) -> String {
     }
 }
 
-/// Appends one human-readable line to the live in-memory log stream.
+/// Appends one human-readable line to the live in-memory log stream and mirrors
+/// it one-way into `tracing` (`bd::activity`) so diagnostic logs never miss user-visible events.
 pub fn log(level: LogLevel, area: &str, account: &str, message: impl Into<String>) {
     let message = message.into();
     let time_ms = now_ms();
+    match level {
+        LogLevel::Info => {
+            tracing::info!(target: "bd::activity", area = area, account = account, "{message}");
+        }
+        LogLevel::Warn => {
+            tracing::warn!(target: "bd::activity", area = area, account = account, "{message}");
+        }
+        LogLevel::Error => {
+            tracing::error!(target: "bd::activity", area = area, account = account, "{message}");
+        }
+    }
     let mut state = LOG_STATE.lock().unwrap_or_else(|p| p.into_inner());
     state.next += 1;
     let id = state.next;

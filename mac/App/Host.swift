@@ -50,7 +50,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     private struct DomainEntry {
         var domain: NSFileProviderDomain?
         /// Folder state reported to Rust (`BdFolderState`).
-        var state: BdFolderState = cEnum(BdFolderState_Unknown)
+        var state: Int32 = cEnum(BdFolderState_Unknown)
         var cachedPath: String?
         /// Incremented whenever `setFolder` runs so stale XPC callbacks cannot overwrite it.
         var generation: UInt64 = 0
@@ -58,6 +58,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
 
     private var statusItem: NSStatusItem?
     private var summaryItem: NSMenuItem?
+    private var pauseItem: NSMenuItem?
     private var actionItems: [NSMenuItem] = []
     private var updater: SPUStandardUpdaterController?
 
@@ -82,12 +83,17 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     private var reimportRequested: Set<String> = []
     private static let domainReimportVersion = 2
     private var urlHandlerInstalled = false
-    /// Preserves any menu summary/alert set before `ready()` builds the status item.
+    /// Preserves any menu summary/alert/paused state set before `ready()` builds the status item.
     private var currentSummary = "BetterDrive"
     private var currentAlert = false
+    private var currentPaused = false
 
     override init() {
         super.init()
+        if let dir = try? Engine.dataDirectory() {
+            let role = CommandLine.arguments.contains("--ui-window") ? "mac-ui" : "mac-host"
+            BDLog.initialize(sharedDataDir: dir.path, processRole: role)
+        }
         refreshDomainState()
     }
 
@@ -253,13 +259,13 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// Last known state for `domainID`; refreshes from macOS asynchronously without flooding XPC.
-    func currentFolderState(domainID: String) -> BdFolderState {
+    func currentFolderState(domainID: String) -> Int32 {
         lock.lock()
-        let state: BdFolderState
+        let state: Int32
         if let entry = domains[domainID] {
             state = entry.state
         } else {
-            let initial: BdFolderState = knownDomainsLoaded ? cEnum(BdFolderState_Disabled) : cEnum(BdFolderState_Unknown)
+            let initial: Int32 = knownDomainsLoaded ? cEnum(BdFolderState_Disabled) : cEnum(BdFolderState_Unknown)
             domains[domainID] = DomainEntry(state: initial)
             state = initial
         }
@@ -271,6 +277,9 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     /// Adds or removes a domain's Finder folder and waits for macOS to answer. Never call from the main thread.
     func setFolder(domainID: String, displayName: String, enabled: Bool) -> String? {
         precondition(!Thread.isMainThread, "setFolder must not block the main thread")
+        let started = CFAbsoluteTimeGetCurrent()
+        let opId = BDLog.nextOpId("domain")
+        BDLog.info(target: "mac.host", domainId: domainID, opId: opId, "setFolder requested", fields: ["enabled": enabled])
         lock.lock()
         var entry = domains[domainID] ?? DomainEntry()
         entry.generation &+= 1
@@ -349,12 +358,16 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             if let dom = activeDomain {
                 refreshFolderPath(domainID: domainID, domain: dom)
             }
+            BDLog.info(target: "mac.host", domainId: domainID, opId: opId, "setFolder complete", fields: ["enabled": enabled, "duration_ms": Int((CFAbsoluteTimeGetCurrent() - started) * 1000)])
+        } else {
+            BDLog.warn(target: "mac.host", domainId: domainID, opId: opId, "setFolder failed", fields: ["enabled": enabled, "duration_ms": Int((CFAbsoluteTimeGetCurrent() - started) * 1000), "err": failureMessage ?? ""])
         }
         return failureMessage
     }
 
     /// Tells Finder that something changed (no effect while the folder is not enabled).
     func signal(domainID: String) {
+        BDLog.debug(target: "mac.host", domainId: domainID, "signaling FileProvider workingSet")
         let dom = resolvedDomain(for: domainID)
         NSFileProviderManager(for: dom)?.signalEnumerator(for: .workingSet) { _ in }
     }
@@ -375,6 +388,8 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                     bd_app_command(cEnum(BdAppCommand_Refresh))
                 case "open_folder":
                     bd_app_command(cEnum(BdAppCommand_OpenFolder))
+                case "toggle_pause":
+                    bd_app_command(cEnum(BdAppCommand_TogglePause))
                 case "quit":
                     bd_app_command(cEnum(BdAppCommand_Quit))
                     return
@@ -511,10 +526,11 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             case "menu":
                 if let summary = obj["summary"] as? String {
                     let alert = obj["alert"] as? Bool ?? false
-                    onMain { self.setMenu(summary: summary, alert: alert) }
+                    let paused = obj["paused"] as? Bool ?? false
+                    onMain { self.setMenu(summary: summary, alert: alert, paused: paused) }
                 }
             case "labels":
-                if let titles = obj["titles"] as? [String], titles.count >= 5 {
+                if let titles = obj["titles"] as? [String], titles.count >= 7 {
                     onMain { self.setMenuLabels(titles) }
                 }
             case "check_updates":
@@ -573,22 +589,25 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         // Titles come from the window or daemon, in the active language: see setMenuLabels.
         let open = entry(labels[0], #selector(openWindow))
         let folder = entry(labels[1], #selector(openFolderFromMenu))
-        let refresh = entry(labels[2], #selector(refreshNow))
-        let updates = entry(labels[3], #selector(checkUpdates))
+        let pause = entry(currentPaused ? labels[3] : labels[2], #selector(togglePause))
+        let refresh = entry(labels[4], #selector(refreshNow))
+        let updates = entry(labels[5], #selector(checkUpdates))
         updates.isEnabled = updatesAvailable
-        let quit = entry(labels[4], #selector(quit))
+        let quit = entry(labels[6], #selector(quit))
         menu.addItem(open)
         menu.addItem(folder)
+        menu.addItem(pause)
         menu.addItem(refresh)
         menu.addItem(updates)
         menu.addItem(.separator())
         menu.addItem(quit)
-        actionItems = [open, folder, refresh, updates, quit]
+        pauseItem = pause
+        actionItems = [open, folder, pause, refresh, updates, quit]
         menu.autoenablesItems = false
         item.menu = menu
         statusItem = item
         summaryItem = summary
-        setMenu(summary: currentSummary, alert: currentAlert)
+        setMenu(summary: currentSummary, alert: currentAlert, paused: currentPaused)
         refreshDomainState()
     }
 
@@ -598,36 +617,55 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         return item
     }
 
-    /// Titles of the menu entries: open, open folder, refresh, check for updates, quit.
-    private var labels = ["Open BetterDrive", "Open folder", "Refresh now", "Check for updates…", "Quit BetterDrive"]
+    /// Titles of the menu entries: open, open folder, pause, resume, refresh, check for updates, quit.
+    private var labels = [
+        "Open BetterDrive",
+        "Open folder",
+        "Pause syncing",
+        "Resume syncing",
+        "Refresh now",
+        "Check for updates…",
+        "Quit BetterDrive",
+    ]
 
     func setMenuLabels(_ titles: [String]) {
+        guard titles.count >= 7 else { return }
         if isUIChild {
             emitIPC(["op": "labels", "titles": titles])
             return
         }
         labels = titles
-        for (item, title) in zip(actionItems, titles) { item.title = title }
+        if actionItems.count == 6 {
+            actionItems[0].title = titles[0]
+            actionItems[1].title = titles[1]
+            actionItems[2].title = currentPaused ? titles[3] : titles[2]
+            actionItems[3].title = titles[4]
+            actionItems[4].title = titles[5]
+            actionItems[5].title = titles[6]
+        }
     }
 
     /// BetterDrive's own icon (filled cloud with a double chevron), as a template
     /// image: macOS tints it for a light or dark menu bar.
-    func setMenu(summary: String, alert: Bool) {
+    func setMenu(summary: String, alert: Bool, paused: Bool) {
         if isUIChild {
-            if summary == currentSummary && alert == currentAlert {
+            if summary == currentSummary && alert == currentAlert && paused == currentPaused {
                 return
             }
             currentSummary = summary
             currentAlert = alert
-            emitIPC(["op": "menu", "summary": summary, "alert": alert])
+            currentPaused = paused
+            emitIPC(["op": "menu", "summary": summary, "alert": alert, "paused": paused])
             return
         }
-        if summary == currentSummary && alert == currentAlert && statusItem?.button?.toolTip != nil {
+        if summary == currentSummary && alert == currentAlert && paused == currentPaused && statusItem?.button?.toolTip != nil {
             return
         }
         currentSummary = summary
         currentAlert = alert
+        currentPaused = paused
         summaryItem?.title = summary
+        pauseItem?.title = paused ? labels[3] : labels[2]
         let image = NSImage(named: alert ? "MenuIconAlert" : "MenuIcon")
         image?.isTemplate = true
         statusItem?.button?.image = image
@@ -656,6 +694,22 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    @objc private func togglePause() {
+        if isUIChild {
+            bd_app_command(cEnum(BdAppCommand_TogglePause))
+            return
+        }
+        uiProcessLock.lock()
+        let running = uiProcess?.isRunning == true
+        let pipe = uiStdinPipe
+        uiProcessLock.unlock()
+        if running {
+            sendCommandLine("toggle_pause", via: pipe)
+        } else {
+            bd_app_daemon_toggle_pause()
+        }
+    }
+
     @objc private func refreshNow() {
         if isUIChild {
             bd_app_command(cEnum(BdAppCommand_Refresh))
@@ -673,6 +727,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     }
 
     @objc func checkUpdates() {
+        BDLog.info(target: "mac.host", "checkUpdates triggered", fields: ["is_ui_child": isUIChild])
         if isUIChild {
             emitIPC(["op": "check_updates"])
             return
@@ -962,6 +1017,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         let personal_vault: Bool
         let office_locks: Int
         let materialized_files: [String]
+        let shared_library: Bool
     }
 
     private struct CloudStorageInventoryPayload: Encodable {
@@ -1016,6 +1072,29 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                 }
             }
 
+            var scanTargets: [(url: URL, sharedLibrary: Bool)] = []
+            for candidate in candidateFolders {
+                if candidate.lastPathComponent.lowercased().hasPrefix("onedrive-sharedlibraries-") {
+                    let subdirs = ((try? fm.contentsOfDirectory(
+                        at: candidate,
+                        includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                        options: [.skipsHiddenFiles]
+                    )) ?? []).filter { child in
+                        let rv = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        return rv?.isDirectory == true && rv?.isSymbolicLink != true
+                    }
+                    if subdirs.isEmpty {
+                        scanTargets.append((candidate, true))
+                    } else {
+                        for subdir in subdirs {
+                            scanTargets.append((subdir, true))
+                        }
+                    }
+                } else {
+                    scanTargets.append((candidate, false))
+                }
+            }
+
             let keys: Set<URLResourceKey> = [
                 .isRegularFileKey,
                 .isDirectoryKey,
@@ -1028,7 +1107,8 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             ]
 
             var drives: [ScannedOneDriveFolder] = []
-            for folder in candidateFolders {
+            for target in scanTargets {
+                let folder = target.url
                 var hydratedFiles: UInt64 = 0
                 var hydratedBytes: UInt64 = 0
                 var dehydratedFiles: UInt64 = 0
@@ -1102,7 +1182,8 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                     modified_local_count: modifiedLocalCount,
                     personal_vault: personalVault,
                     office_locks: officeLocks,
-                    materialized_files: materializedRelPaths
+                    materialized_files: materializedRelPaths,
+                    shared_library: target.sharedLibrary
                 ))
             }
 
@@ -1132,15 +1213,221 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
         } ?? -1
     }
 
-    /// Copies confirmed unsynced materialized files from `sourceRoot` (inside the granted
-    /// CloudStorage bookmark) into the BetterDrive File Provider domain `domainID`, without
-    /// modifying or deleting source files. Releases both security-scoped resources on return.
-    func copyUnsyncedFiles(sourceRoot: String, domainID: String, relativePaths: [String]) -> Int64 {
-        precondition(!Thread.isMainThread, "copyUnsyncedFiles must not block the main thread")
-        guard !relativePaths.isEmpty else { return 0 }
-        guard let (_, dstRoot) = rootURLSync(domainID: domainID) else { return -1 }
+    private struct UnsyncedCopyFailurePayload: Encodable {
+        let path: String
+        let reason: String
+    }
 
-        let copied: Int64? = withCloudStorageAccess { _ in
+    private struct UnsyncedCopyReportPayload: Encodable {
+        let copied: UInt64
+        let conflict_copies: UInt64
+        let failed_files: [UnsyncedCopyFailurePayload]
+        let fatal_error: String?
+    }
+
+    private static func encodeCopyReport(_ report: UnsyncedCopyReportPayload) -> String {
+        if let data = try? JSONEncoder().encode(report),
+           let str = String(data: data, encoding: .utf8)
+        {
+            return str
+        }
+        return "{\"copied\":0,\"conflict_copies\":0,\"failed_files\":[],\"fatal_error\":\"Failed to encode copy report\"}"
+    }
+
+    private static func conflictCopyCandidateName(fileName: String, attempt: Int) -> String {
+        let suffix = attempt <= 1 ? " (unsynced copy)" : " (unsynced copy \(attempt))"
+        if let dotIdx = fileName.lastIndex(of: "."), dotIdx > fileName.startIndex {
+            let stem = fileName[..<dotIdx]
+            let ext = fileName[dotIdx...]
+            return "\(stem)\(suffix)\(ext)"
+        }
+        return "\(fileName)\(suffix)"
+    }
+
+    private static func posixErrorMessage(_ code: Int32) -> String {
+        if let cStr = Darwin.strerror(code) {
+            return String(cString: cStr)
+        }
+        return "POSIX error \(code)"
+    }
+
+    /// Streams a single verified materialized file from `srcURL` into `dstURL` using a bounded
+    /// 64 KiB buffer. Never overwrites an existing destination: on `EEXIST`, atomically allocates
+    /// a unique conflict-copy filename (`name (unsynced copy).ext`, `name (unsynced copy 2).ext`, …).
+    /// Returns `true` when written as a conflict copy, or throws on any read/write/open/close error.
+    private static func streamCopySingleFile(from srcURL: URL, to dstURL: URL) throws -> Bool {
+        let srcFD = srcURL.withUnsafeFileSystemRepresentation { ptr -> Int32 in
+            guard let ptr else {
+                Darwin.errno = EINVAL
+                return -1
+            }
+            return Darwin.open(ptr, O_RDONLY | O_NOFOLLOW)
+        }
+        if srcFD < 0 {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(Darwin.errno),
+                userInfo: [NSLocalizedDescriptionKey: posixErrorMessage(Darwin.errno)]
+            )
+        }
+        defer { _ = Darwin.close(srcFD) }
+
+        var st = stat()
+        if Darwin.fstat(srcFD, &st) != 0 {
+            let err = Darwin.errno
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(err),
+                userInfo: [NSLocalizedDescriptionKey: posixErrorMessage(err)]
+            )
+        }
+        if (st.st_flags & sfDataless) != 0 {
+            throw NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileReadUnknownError,
+                userInfo: [NSLocalizedDescriptionKey: "File is cloud-only and not locally materialized"]
+            )
+        }
+
+        let parent = dstURL.deletingLastPathComponent()
+        let fileName = dstURL.lastPathComponent
+        var targetURL = dstURL
+        var isConflictCopy = false
+
+        func openExclusive(_ url: URL) -> (fd: Int32, err: Int32) {
+            let fd = url.withUnsafeFileSystemRepresentation { ptr -> Int32 in
+                guard let ptr else {
+                    Darwin.errno = EINVAL
+                    return -1
+                }
+                return Darwin.open(ptr, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o644))
+            }
+            return (fd, fd < 0 ? Darwin.errno : 0)
+        }
+
+        var (dstFD, openErr) = openExclusive(targetURL)
+        if dstFD < 0 && openErr == EEXIST {
+            for attempt in 1...10_000 {
+                let candidate = parent.appendingPathComponent(
+                    conflictCopyCandidateName(fileName: fileName, attempt: attempt),
+                    isDirectory: false
+                )
+                let res = openExclusive(candidate)
+                if res.fd >= 0 {
+                    dstFD = res.fd
+                    targetURL = candidate
+                    isConflictCopy = true
+                    break
+                } else if res.err == EEXIST {
+                    continue
+                } else {
+                    openErr = res.err
+                    break
+                }
+            }
+        }
+
+        if dstFD < 0 {
+            let msg = openErr == EEXIST
+                ? "Could not allocate unique conflict copy filename"
+                : posixErrorMessage(openErr)
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(openErr),
+                userInfo: [NSLocalizedDescriptionKey: msg]
+            )
+        }
+
+        var dstClosed = false
+        var succeeded = false
+        defer {
+            if !dstClosed {
+                _ = Darwin.close(dstFD)
+            }
+            if !succeeded {
+                _ = targetURL.withUnsafeFileSystemRepresentation { ptr in
+                    ptr.map { Darwin.unlink($0) }
+                }
+            }
+        }
+
+        let bufferSize = 64 * 1024
+        var buffer = [UInt8](repeating: 0, count: bufferSize)
+        while true {
+            let bytesRead = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(srcFD, base, bufferSize)
+            }
+            if bytesRead == 0 {
+                break
+            }
+            if bytesRead < 0 {
+                let err = Darwin.errno
+                if err == EINTR { continue }
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(err),
+                    userInfo: [NSLocalizedDescriptionKey: posixErrorMessage(err)]
+                )
+            }
+
+            var offset = 0
+            while offset < bytesRead {
+                let written = buffer.withUnsafeBytes { rawBuf -> Int in
+                    guard let base = rawBuf.baseAddress else { return -1 }
+                    return Darwin.write(dstFD, base.advanced(by: offset), bytesRead - offset)
+                }
+                if written < 0 {
+                    let err = Darwin.errno
+                    if err == EINTR { continue }
+                    throw NSError(
+                        domain: NSPOSIXErrorDomain,
+                        code: Int(err),
+                        userInfo: [NSLocalizedDescriptionKey: posixErrorMessage(err)]
+                    )
+                }
+                offset += written
+            }
+        }
+
+        let closeResult = Darwin.close(dstFD)
+        dstClosed = true
+        if closeResult != 0 {
+            let err = Darwin.errno
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(err),
+                userInfo: [NSLocalizedDescriptionKey: posixErrorMessage(err)]
+            )
+        }
+        succeeded = true
+        return isConflictCopy
+    }
+
+    /// Copies confirmed unsynced materialized files from `sourceRoot` (inside the granted
+    /// CloudStorage bookmark) into the BetterDrive File Provider domain `domainID`, streaming
+    /// bytes without overwriting existing destination files and without modifying or deleting
+    /// source files. Returns a JSON-encoded `UnsyncedCopyReportPayload`.
+    func copyUnsyncedFiles(sourceRoot: String, domainID: String, relativePaths: [String]) -> String {
+        precondition(!Thread.isMainThread, "copyUnsyncedFiles must not block the main thread")
+        guard !relativePaths.isEmpty else {
+            return Self.encodeCopyReport(UnsyncedCopyReportPayload(
+                copied: 0,
+                conflict_copies: 0,
+                failed_files: [],
+                fatal_error: nil
+            ))
+        }
+        guard let (_, dstRoot) = rootURLSync(domainID: domainID) else {
+            return Self.encodeCopyReport(UnsyncedCopyReportPayload(
+                copied: 0,
+                conflict_copies: 0,
+                failed_files: [],
+                fatal_error: "BetterDrive folder is unavailable"
+            ))
+        }
+
+        let report: UnsyncedCopyReportPayload? = withCloudStorageAccess { _ in
             let dstAccessing = dstRoot.startAccessingSecurityScopedResource()
             defer { if dstAccessing { dstRoot.stopAccessingSecurityScopedResource() } }
 
@@ -1155,43 +1442,77 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                 .fileSizeKey,
                 .fileAllocatedSizeKey,
             ]
-            var count: Int64 = 0
+            var copied: UInt64 = 0
+            var conflictCopies: UInt64 = 0
+            var failures: [UnsyncedCopyFailurePayload] = []
+
             for rel in relativePaths {
-                let parts = rel.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
-                guard !parts.isEmpty else { continue }
+                if rel.hasPrefix("/") {
+                    failures.append(UnsyncedCopyFailurePayload(path: rel, reason: "Invalid relative path"))
+                    continue
+                }
+                let rawParts = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+                if rawParts.isEmpty || rawParts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) {
+                    failures.append(UnsyncedCopyFailurePayload(path: rel, reason: "Invalid relative path"))
+                    continue
+                }
+
                 var srcURL = srcBase
                 var dstURL = dstRoot
-                for part in parts {
+                for part in rawParts {
                     srcURL.appendPathComponent(part)
                     dstURL.appendPathComponent(part)
                 }
-                guard let values = try? srcURL.resourceValues(forKeys: keys),
-                      values.isRegularFile == true,
-                      values.isSymbolicLink != true
-                else { continue }
+
+                let values: URLResourceValues
+                do {
+                    values = try srcURL.resourceValues(forKeys: keys)
+                } catch {
+                    failures.append(UnsyncedCopyFailurePayload(path: rel, reason: error.localizedDescription))
+                    continue
+                }
+                guard values.isRegularFile == true, values.isSymbolicLink != true else {
+                    failures.append(UnsyncedCopyFailurePayload(path: rel, reason: "Source is not a regular file"))
+                    continue
+                }
                 // Re-verify 100% locally materialized before opening so a placeholder can never hydrate.
                 let info = Self.inspectFileMaterialization(at: srcURL, values: values)
-                guard info.materialized else { continue }
+                guard info.materialized else {
+                    failures.append(UnsyncedCopyFailurePayload(
+                        path: rel,
+                        reason: "File is cloud-only and not locally materialized"
+                    ))
+                    continue
+                }
 
                 let parent = dstURL.deletingLastPathComponent()
                 do {
                     try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-                    if fm.fileExists(atPath: dstURL.path) {
-                        // Never overwrite an existing different file silently; use atomic data write
-                        // to update destination in-place while leaving source untouched.
-                        let data = try Data(contentsOf: srcURL)
-                        try data.write(to: dstURL, options: .atomic)
-                    } else {
-                        try fm.copyItem(at: srcURL, to: dstURL)
+                    let wasConflict = try Self.streamCopySingleFile(from: srcURL, to: dstURL)
+                    copied += 1
+                    if wasConflict {
+                        conflictCopies += 1
                     }
-                    count += 1
                 } catch {
-                    continue
+                    failures.append(UnsyncedCopyFailurePayload(path: rel, reason: error.localizedDescription))
                 }
             }
-            return count
+
+            return UnsyncedCopyReportPayload(
+                copied: copied,
+                conflict_copies: conflictCopies,
+                failed_files: failures,
+                fatal_error: nil
+            )
         }
-        return copied ?? -1
+
+        let finalReport = report ?? UnsyncedCopyReportPayload(
+            copied: 0,
+            conflict_copies: 0,
+            failed_files: [],
+            fatal_error: "CloudStorage security-scoped access unavailable"
+        )
+        return Self.encodeCopyReport(finalReport)
     }
 
     // MARK: Notifications, folders, and on-demand file actions
@@ -1634,7 +1955,7 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
     // MARK: Launch at login
 
     /// Queries or updates `SMAppService.mainApp` according to `BdLoginItemAction`.
-    func loginItem(_ action: BdLoginItemAction) -> BdLoginItemStatus {
+    func loginItem(_ action: Int32) -> Int32 {
         switch action {
         case cEnum(BdLoginItemAction_Enable):
             do {
@@ -1671,6 +1992,11 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                 let host = HostServices.shared
                 switch String(cString: key) {
                 case "client_id": return strdup(host.clientID)
+                case "client_id_managed": return strdup(host.managedClientID)
+                case "tenant_id": return strdup(host.tenantID)
+                case "cloud": return strdup(host.cloud)
+                case "authority_url": return strdup(host.authorityURL)
+                case "graph_base_url": return strdup(host.graphBaseURL)
                 case "version": return strdup(host.version)
                 case "updates": return strdup(host.updatesAvailable ? "1" : "0")
                 default: return nil
@@ -1706,14 +2032,14 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
             window_visible: { visible in
                 HostServices.shared.setWindowVisible(visible)
             },
-            menu: { summary, alert in
+            menu: { summary, alert, paused in
                 guard let summary else { return }
                 let text = String(cString: summary)
-                onMain { HostServices.shared.setMenu(summary: text, alert: alert) }
+                onMain { HostServices.shared.setMenu(summary: text, alert: alert, paused: paused) }
             },
-            menu_labels: { show, folder, refresh, updates, quit in
-                guard let show, let folder, let refresh, let updates, let quit else { return }
-                let titles = [show, folder, refresh, updates, quit].map { String(cString: $0) }
+            menu_labels: { show, folder, pause, resume, refresh, updates, quit in
+                guard let show, let folder, let pause, let resume, let refresh, let updates, let quit else { return }
+                let titles = [show, folder, pause, resume, refresh, updates, quit].map { String(cString: $0) }
                 onMain { HostServices.shared.setMenuLabels(titles) }
             },
             ready: {
@@ -1751,19 +2077,22 @@ final class HostServices: NSObject, UNUserNotificationCenterDelegate {
                 return HostServices.shared.withCloudStorageAccessForRust(callback: callback, ctx: ctx)
             },
             copy_unsynced_files: { sourceRoot, domainID, relPathsJson in
-                guard let sourceRoot, let relPathsJson else { return -1 }
+                guard let sourceRoot, let relPathsJson else {
+                    return strdup("{\"copied\":0,\"conflict_copies\":0,\"failed_files\":[],\"fatal_error\":\"Invalid copy arguments\"}")
+                }
                 let root = String(cString: sourceRoot)
                 let json = String(cString: relPathsJson)
                 guard let data = json.data(using: .utf8),
                       let relPaths = try? JSONDecoder().decode([String].self, from: data)
                 else {
-                    return -1
+                    return strdup("{\"copied\":0,\"conflict_copies\":0,\"failed_files\":[],\"fatal_error\":\"Invalid relative path list\"}")
                 }
-                return HostServices.shared.copyUnsyncedFiles(
+                let reportJson = HostServices.shared.copyUnsyncedFiles(
                     sourceRoot: root,
                     domainID: domainIDString(domainID),
                     relativePaths: relPaths
                 )
+                return strdup(reportJson)
             },
             notify: { title, body in
                 guard let title, let body else { return }

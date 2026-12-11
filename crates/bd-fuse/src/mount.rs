@@ -86,14 +86,26 @@ pub fn mount(options: &Options, source: Arc<dyn Source>, on_local_change: Option
     ];
     // Several programs read at once, and a download must not hold a listing.
     config.n_threads = Some(8);
+    let started = std::time::Instant::now();
     let session = fuser::spawn_mount(Fs(shared.clone()), folder, &config).map_err(|e| {
         shared.shutdown();
+        tracing::error!(
+            target: "bd::fuse",
+            duration_ms = started.elapsed().as_millis() as u64,
+            err = %e,
+            "FUSE mount failed"
+        );
         if e.kind() == std::io::ErrorKind::NotFound {
             "FUSE is not installed: install the fuse3 package".to_owned()
         } else {
             format!("mounting {}: {e}", folder.display())
         }
     })?;
+    tracing::info!(
+        target: "bd::fuse",
+        duration_ms = started.elapsed().as_millis() as u64,
+        "FUSE mounted"
+    );
     Ok(Mount {
         shared,
         folder: folder.clone(),
@@ -156,11 +168,22 @@ impl Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
+        let started = std::time::Instant::now();
         if let Some(session) = self.session.take() {
-            if session.umount_and_join().is_err() {
+            if let Err(err) = session.umount_and_join() {
+                tracing::warn!(
+                    target: "bd::fuse",
+                    err = %err,
+                    "FUSE umount_and_join failed; forcing lazy unmount"
+                );
                 release(&self.folder);
             }
         }
         self.shared.shutdown();
+        tracing::info!(
+            target: "bd::fuse",
+            duration_ms = started.elapsed().as_millis() as u64,
+            "FUSE unmounted"
+        );
     }
 }

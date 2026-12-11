@@ -185,28 +185,28 @@ pub fn validate_https_url(field: &'static str, raw: &str) -> std::result::Result
     if parsed.scheme() != "https" {
         return Err(PolicyError::InvalidUrl {
             field,
-            url: raw.to_owned(),
+            url: bd_log::redact::sanitize_url(raw),
             reason: "HTTPS is required",
         });
     }
     if parsed.host_str().is_none_or(|h| h.is_empty()) {
         return Err(PolicyError::InvalidUrl {
             field,
-            url: raw.to_owned(),
+            url: bd_log::redact::sanitize_url(raw),
             reason: "host is missing",
         });
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(PolicyError::InvalidUrl {
             field,
-            url: raw.to_owned(),
+            url: bd_log::redact::sanitize_url(raw),
             reason: "embedded credentials are not allowed",
         });
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(PolicyError::InvalidUrl {
             field,
-            url: raw.to_owned(),
+            url: bd_log::redact::sanitize_url(raw),
             reason: "query parameters and fragments are not allowed",
         });
     }

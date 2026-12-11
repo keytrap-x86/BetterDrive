@@ -100,7 +100,13 @@ impl MainView {
             })
     }
 
-    pub(super) fn login_box(&self, prompt: LoginPrompt, tokens: Tokens, cx: &mut Context<Self>) -> Div {
+    pub(super) fn login_box_for(
+        &self,
+        source: &Entity<AppState>,
+        prompt: LoginPrompt,
+        tokens: Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut panel = v_flex()
             .py_3()
             .px_4()
@@ -113,6 +119,7 @@ impl MainView {
         let mut buttons = h_flex().gap_2().pt_1();
         match prompt {
             LoginPrompt::DeviceCode(code) => {
+                let copy_target = source.clone();
                 panel = panel
                     .child(
                         div()
@@ -131,7 +138,9 @@ impl MainView {
                     btn_secondary("login-copy-code")
                         .icon(Icon::new(IconName::Copy))
                         .label(text(t!("account.copy_code")))
-                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.copy_login_code(cx)))),
+                        .on_click(
+                            cx.listener(move |_, _, _, cx| copy_target.update(cx, |s, cx| s.copy_login_code(cx))),
+                        ),
                 );
             }
             LoginPrompt::Browser => {
@@ -143,17 +152,19 @@ impl MainView {
                 );
             }
         }
+        let open_target = source.clone();
+        let cancel_target = source.clone();
         buttons = buttons
             .child(
                 btn_secondary("login-open-page")
                     .icon(Icon::new(IconName::ExternalLink))
                     .label(text(t!("account.open_page")))
-                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_login_page(cx)))),
+                    .on_click(cx.listener(move |_, _, _, cx| open_target.update(cx, |s, cx| s.open_login_page(cx)))),
             )
             .child(
                 btn_ghost("login-cancel", tokens, cx)
                     .label(text(t!("action.cancel")))
-                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.cancel_sign_in(cx)))),
+                    .on_click(cx.listener(move |_, _, _, cx| cancel_target.update(cx, |s, cx| s.cancel_sign_in(cx)))),
             );
         panel.child(buttons)
     }
@@ -453,6 +464,20 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.render_login_box_for(&self.state, id, active, tokens, padded, window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_login_box_for(
+        &self,
+        source: &Entity<AppState>,
+        id: &'static str,
+        active: Option<LoginPrompt>,
+        tokens: Tokens,
+        padded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let present = active.is_some();
         let sample = gpui_kit::base::Presence::new(id, present)
             .transition(crate::motion::spatial(crate::motion::DURATION_REVEAL))
@@ -468,7 +493,7 @@ impl MainView {
             return None;
         }
         let prompt = active.or_else(|| self.motion.last_login_prompt.clone())?;
-        let content = self.login_box(prompt, tokens, cx);
+        let content = self.login_box_for(source, prompt, tokens, cx);
         let wrapped = if padded {
             div().px_4().pb_4().opacity(opacity).child(content).into_any_element()
         } else {

@@ -3,6 +3,119 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.7.0]
+
+### Added
+- **Comprehensive diagnostic logging & Debug Bundle export**: Introduces `bd-log` dual-format rotating logs (AI-readable JSONL and human-readable `.log`), automatic secret redaction, crash persistence, macOS Swift logging bridge (`bd_log_init` / `bd_log_event`), deep instrumentation across engine/RPC/Graph/auth/store/OS adapters/migration, and an in-app **Debug Bundle** export action.
+- **Existing OneDrive / SharePoint folder import via local `.db`**: Reads local `SyncEngineDatabase.db` (including BLOB `syncTokenData`) to reconnect existing OneDrive/SharePoint folders in seconds with plain, non-technical UI copy.
+- **Windows 11 File Explorer address-bar status icon**: Registers `IStorageProviderStatusUISourceFactory` (`--status-ui-server`, offline strikethrough state) with the 3-lobe glossy BetterDrive cloud SVG icon.
+- **Background post-open Office placeholder hydration**: Hydrates cloud-opened Office documents in the background via a detached helper without blocking app startup.
+- **Workspace & folder UX improvements**: Adds a post-onboarding **Nom du dossier** / **Renommer** control in Overview → Folders & offline storage when a folder is disabled, shows total item count on space card hover, and replaces the gradient sidebar active highlight with a flat fill.
+
+### Fixed
+- **Windows resource usage & telemetry accuracy**: Eliminates CPU/RAM usage spikes, hardens long-path reconciliation, skips idle 3-second `drive_stats` full scans on no-op refreshes, and fixes sidebar telemetry metrics.
+- **Fail-closed OneDrive takeover reset & faster revert**: Neutralizes local OneDrive sync state fail-closed after in-place takeover so reverting to OneDrive never triggers mass cloud deletion prompts, and speeds up OneDrive revert.
+- **Folder name preservation & SyncRoot hygiene**: Preserves meaningful SharePoint/OneDrive folder names on takeover revert, prunes orphaned `BetterDrive!*` `SyncRootManager` registry keys, and stops background auto-refresh when a folder is disabled.
+- **Cloud Files & SharePoint compatibility**: Redirects open Explorer tabs before unregistering sync roots, adopts existing directories as on-demand placeholders, normalizes unhyphenated SharePoint list GUIDs, and serializes SharePoint `FetchLimit` as an `Edm.Int64` string.
+- **Profile creation cancellation**: Releases the engine bridge before removing a cancelled new-space profile directory so `+ → Cancel` cleanly reuses the slot.
+- **Live UI text zoom**: Syncs `Theme::font_size` and `Theme::mono_font_size` in `scale.rs` and `theme.rs` so Settings text zoom updates the window immediately without being reset by `Root::render`.
+
+## [0.6.1]
+
+### Added
+- **Unified transactional migration coordinator & shared single/batch pipeline** (#90, #92, #93): Unifies single-drive and multi-drive/SharePoint onboarding into one shared migration pipeline backed by a durable `MultiRootTakeoverJournal` (`InProgress` → `Committed`) with reverse-order rollback + OneDrive restoration on Phase 4 failure, crash-safe startup recovery, live sign-in progress, batch resume, and per-profile Linux `sync_list` & selective-sync import.
+- **OS text scaling, app zoom controls & adaptive layout** (#80, #81, #83, #85, #86): Adds OS text scale detection (Windows Accessibility `TextScaleFactor`, Linux `gsettings`/`GDK_DPI_SCALE`), persistent `UiZoom` (`85%`–`200%`) with keyboard shortcuts & Settings stepper, rem-scaled virtualized geometry, viewport-clamped window bounds persistence, adaptive segment widths & compact toolbar/telemetry layout, bounded Welcome corona settle animation, and pure-Rust layout & `DESIGN.md` token-drift tests.
+- **Unified native tray alerts, updates & pause controls** (#88): Brings alert tray icons, consistent pause/resume controls, and in-tray update indicators across macOS, Windows, and Linux.
+
+### Fixed
+- **macOS migration hardening, entitlements & Login Items** (#82, #87, #89): Adds AppleEvents entitlements and ungates the macOS Login Items button, resolves SharePoint drives by ID or title with verified library takeover, and enforces fail-closed macOS unsynced-file scoping with non-overwriting streaming conflict copies and structured failure reporting.
+- **Windows rollback, uninstall cleanup & pin retries** (#91): Preserves rollback files cleanly, clears the takeover journal on uninstall, and retries pending Cloud Files pin states.
+- **Linux uninstall takeover restoration** (#84): Restores Linux OneDrive takeovers on uninstall and stops custom OneDrive systemd units cleanly.
+
+## [0.6.0]
+
+### Added
+- **Direct Offline OneDrive Database Migration (`SyncEngineDatabase.db` → `state.db`)**:
+  - When migrating an existing OneDrive for Business or SharePoint Document Library on Windows, BetterDrive now opens Microsoft OneDrive's local `%LOCALAPPDATA%\Microsoft\OneDrive\settings\<Account>\SyncEngineDatabase.db` **strictly read-only** and bulk-imports the entire folder & file tree (Graph `driveItem.id`, `QuickXorHash`, `eTag`, `size`, `lastModifiedDateTime`, `shared`, and OneNote packages) directly into BetterDrive's SQLite `state.db` in seconds.
+  - Reduces initial indexing on 800,000-item SharePoint libraries from hundreds of paginated Graph HTTP requests down to **2 HTTP calls total** (`GET /root` + `GET /root/delta?token=latest`), leaving the full tree immediately available offline with zero background crawl needed.
+  - Verifies drive identity via scope matching (`listID` / `lastKnownFolderPath` / `webURL`) and an O(1) cross-check against `od_GraphMetadata_Records.spoCompositeID`, seamlessly falling back to lazy bootstrap for Personal OneDrive or whenever OneDrive's database is absent or unreadable.
+
+## [0.5.3]
+
+### Improved
+- **Truly instant large-drive readiness (< 10 s instead of a 20-minute background crawl)**:
+  - Limits post-mount background warm-up (`bd-mount` on Windows/Linux and periodic macOS refreshes) strictly to top-level unloaded folders (depth 1, capped at 200 folders) so every top-level folder opens immediately and BetterDrive turns **"Up to date"** in a few seconds instead of crawling 800,000+ items in the background.
+  - Deeper subfolders load transparently on demand in ~200 ms the first time you open them in Explorer, Finder, or Linux FUSE, and stay cached locally in SQLite afterwards.
+
+### Fixed
+- **Full metadata on incremental deltas after lazy bootstrap (`DELTA_SELECT`)**:
+  - Fixes `delta_latest_link()` sending `$select=id` instead of `$select={DELTA_SELECT}`, ensuring incremental deltas after lazy bootstrap return full item metadata (`name`, `size`, `eTag`, `file`, `folder`, `parentReference`, hashes, etc.).
+  - Automatically self-heals any legacy `v0.5.0`–`v0.5.2` saved `deltaLink` containing bare `$select=id` on the next poll with zero re-enumeration.
+
+## [0.5.2]
+
+### Fixed
+- **Windows OneDrive startup scheduled task disabling (UAC fallback)**: When clicking *Disable at startup* / *Stop OneDrive* in Settings or Overview and an administrator-owned OneDrive scheduled task (`\OneDrive Startup Task-*` / `\OneDrive Per-Machine Startup Task`) rejects non-elevated `schtasks /Change /DISABLE`, BetterDrive now requests a single UAC prompt (`ShellExecuteExW("runas", "schtasks.exe", ...)`) to disable it and records it in the undo snapshot; if declined or unavailable, surfaces a clear admin-permission error instead of silently resetting the button.
+- **Sidebar progress bar spacing**: Increases expanded sidebar row height (`PROGRESS_EXTRA_H` 24 → 34 px) and adds breathing room below the progress bar so it no longer touches the card's bottom edge.
+
+## [0.5.1]
+
+### Improved
+- **10×–30× faster Windows Phase 4 takeover on huge SharePoint / OneDrive folders**:
+  - Reuses Windows `WIN32_FIND_DATAW` metadata directly from `read_dir` (eliminating redundant per-entry `symlink_metadata` syscalls) and short-circuits non-reparse files/folders, `RECALL_ON_OPEN` unpopulated directories, and pure `RECALL_ON_DATA_ACCESS | OFFLINE` dehydrated stubs with zero kernel handle opens / `CfGetPlaceholderInfo` ioctls.
+  - Limits preflight lock probing (`probe_locked_in_plan`) strictly to hydrated files (`RevertPlaceholder`) and populated directories instead of probing hundreds of thousands of dehydrated stubs.
+  - Parallelizes dehydrated stub cleanup across up to 8 worker threads, skips `WritableFileGuard` unless `PermissionDenied`, and skips `placeholder_info` checks on already-plain NTFS entries.
+- **Live Phase 4 takeover progress in the Migration UI**: Replaces the silent indeterminate `"Taking over..."` bar with live sub-stages and counters (`Scanning (N)…`, `Checking locks…`, `Unregistering OneDrive…`, `Cleaning X / Y · Z%` with a determinate progress bar, `Mounting BetterDrive…`).
+
+## [0.5.0]
+
+### Added
+- **Instant Mount + On-Demand Folder Loading + Parallel Background Indexing for large SharePoint & OneDrive drives**:
+  - Replaces blocking sequential `/delta` enumeration (which could take 20–30 minutes on 800,000+ item SharePoint libraries) with an instant ~2–5 second lazy bootstrap (`delta?token=latest` + root children + targeted parallel pre-loading of ONLY folder chains containing locally hydrated files on disk, preserving 100% `QuickXorHash` takeover accuracy).
+  - Opens any unloaded subfolder on demand in ~200 ms in Windows Explorer, macOS Finder, and Linux FUSE (deduplicated per folder, never holding SQLite locks across network I/O) and uses Graph `folder.childCount == 0` to skip empty folders with zero extra HTTP calls.
+  - Fills remaining unloaded folders in parallel in the background (`bd-mount` on Windows/Linux across 6 concurrent HTTP/2 streams, plus parallel periodic batches on macOS) with live `ItemCount` progress while real-time delta & Socket.IO push stay active.
+  - Adds idempotent `SCHEMA_V17` (`items.children_loaded` + partial index `items_unloaded_folders`) with zero impact on existing drives.
+
+### Fixed
+- **Prevent OneDrive from relaunching or showing a false "restarted" warning after Windows takeover**:
+  - Extends `unpin_onedrive_nav_clsids` to also unpin SharePoint organization Navigation Pane CLSIDs (via `DefaultIcon` / `InProcServer32` and `SyncEngines` mount parents) and defers shell refresh until after `OneDrive.exe` has exited.
+  - Stops `OneDriveStandaloneUpdater.exe` before `/shutdown`, re-clears `HKCU\...\Run\OneDrive` and `StartupApproved\Run` after shutdown in case OneDrive rewrites its Run key on exit, and runs a post-Phase-4 sweep if Windows COM-activated OneDrive during sync-root handoff.
+  - Distinguishes `running` vs `autostart`-only in Overview & Settings (`onedrive.autostart_only`) and respects `StartupApproved\Run` disabled state.
+
+## [0.4.3]
+
+### Fixed
+- **Determinate SharePoint item count & progress during migration**: Fixes `fetch_remote_item_count` and `sync_permissions` / `sync_permissions_or_schedule` failing with HTTP 404 on migrated Windows SharePoint libraries whose `web_url` includes the trailing library path segment (`/Shared Documents`) by automatically falling back to the parent site URL (`split_drive_web_url`) and `GetByTitle`.
+- **Automatic `AllSites.Read` consent during batch migration**: Triggers the non-blocking one-time SharePoint REST consent when `resolve_library` reports `needsSharepointRestConsent` (matching the "Add SharePoint" flow) and calls `refresh_reading_total` on completion so the live progress bar switches to exact `X / Y · Z%` mid-indexing.
+- **Total item count in single-account & manual refresh status**: Updates `watch_read` status text (`status.first_read_progress_total`, `status.reading_progress_total`) to show `items / total (pct%)` whenever the remote item count is known.
+
+## [0.4.2]
+
+### Fixed
+- **Windows in-place takeover placeholder scrub & safe rollback**: Fixes `WinApplier` falsely reporting thousands of `"still hold foreign cloud placeholders"` errors after `SyncRootId::unregister()` already removed dehydrated stubs (`NotFound`) or reverted hydrated files (`!is_placeholder`), passes the Microsoft-documented `FILE_WRITE_DATA` / `WRITE_DAC` access masks to `CfRevertPlaceholder` (fixing `0x8007017A` access-denied failures), and hardens rollback so OneDrive is **never** automatically relaunched after `unregister()` has removed dehydrated stubs (preventing OneDrive from interpreting removed stubs as mass cloud deletions).
+- **End-to-end OneDrive + SharePoint batch migration UX & speed**:
+  - Runs Phase 2 Graph delta indexing **in parallel** across all selected OneDrive & SharePoint drives (skipping inline SharePoint REST permission checks during migration; `bd-mount` syncs permissions asynchronously after mount) and replaces post-takeover/post-revert `find_onedrive()` disk walks with instant `find_onedrive_status()`.
+  - Replaces the frozen setup form with a dedicated **live Migration Progress screen** showing per-drive phase, live item counts / progress bars, and a safe **Cancel** button during Phases 1–2 (preserving committed SQLite delta cursors for instant resume).
+  - Defers adding newly created SharePoint libraries to the workspace sidebar until Phase 4 mounts them (no more half-configured `"Add a library"` sidebar entries mid-migration), prevents `refresh_onedrive()` from wiping detected drives during onboarding, and displays live item counts in the sidebar while indexing.
+
+## [0.4.1]
+
+### Fixed
+- **Windows OneDrive & SharePoint Office lock false positives**: Stops flagging dehydrated cloud-only `~$*` stubs or orphaned/stale `~$*` lock files from SharePoint as active Office locks during migration preflight; verifies actual open OS handles with a non-hydrating Win32 share-mode probe on the lock file and matching Office companion documents (including Word's 1–2 character filename truncation).
+- **Instant two-phase Windows onboarding discovery**: Publishes OneDrive and SharePoint libraries immediately from the Windows Registry and Cloud Files sync roots (with an `Accounts\Business*\Tenants\*` fallback) instead of blocking the onboarding wizard for up to a minute while auditing large folder trees; runs the full per-drive disk audit in the background and enriches local/cloud badges as it completes.
+- **Onboarding wizard multi-drive flow**: Automatically brings users to Step 2 (`OneDrive`) once if detection completes right after sign-in instead of silently skipping it, and displays all selected OneDrive and SharePoint folders with their combined local size on Step 3 (`Folder`).
+
+## [0.4.0]
+
+Milestone release consolidating the real-time sync engine, enterprise & multi-platform parity, architecture overhaul, and stability fixes introduced across `0.3.34`–`0.3.36`:
+
+### Highlights
+- **Real-time sync & offline resilience**: Microsoft Graph Socket.IO push notifications with adaptive fallback polling, durable SQLite offline outbox with causal replay, unified conflict-copy handling, and concurrent SQLite WAL readers with cancellable transfers.
+- **Cross-drive & enterprise readiness**: Unified cross-drive shared folders & shortcuts, incremental SharePoint change-log permission sync, native OS enterprise MDM policies (macOS, Windows, Linux), and sovereign cloud presets (GCC High, DoD, 21Vianet China).
+- **Platform parity & migration**: Full Windows OneDrive takeover/migration suite, macOS `odopen://` + Office AutoSave integration, and Linux desktop file-manager extensions, selective eviction, and relative-path exclusions.
+- **Reliability fixes**: macOS Unicode NFC normalization and safe `filenameCollision` handling for accented folders (`Vidéos`, `Pièces jointes`), plus Windows transient HTTP 423 lock handling, `SCHEMA_V16` self-healing migration, and accurate Cloud Files error codes.
+- **Architecture & CI**: Shared `bd-adapter-core`, `cbindgen` C headers with `BdHostVTable` + FFI panic guards, shared `bd-sync` reconciliation planner, domain-split `bd-app`, and workspace `rustfmt`/`cargo-deny` CI gates.
+
 ## [0.3.36]
 
 ### Architecture & Refactoring

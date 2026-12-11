@@ -2,6 +2,7 @@
 //! directly; system services go through [`Host`].
 
 mod accounts;
+pub(crate) mod diagnostics;
 #[cfg(windows)]
 mod explorer_win;
 mod host;
@@ -13,18 +14,25 @@ mod linux;
 #[cfg(all(target_os = "macos", feature = "mac-host"))]
 mod mac;
 pub mod mac_ffi;
+pub(crate) mod migration_tx;
 pub(crate) mod motion;
 #[cfg(any(windows, target_os = "linux"))]
 mod mounted_host;
+pub(crate) mod onedrive_folder_import;
 #[cfg(target_os = "linux")]
 mod onedrive_linux;
 #[cfg(any(all(target_os = "macos", feature = "mac-host"), test))]
 mod onedrive_mac;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) mod onedrive_reset;
 #[cfg(windows)]
 mod onedrive_win;
+pub(crate) mod scale;
 mod settings;
 pub(crate) mod sharepoint_discovery;
 mod state;
+#[cfg(windows)]
+mod status_ui_win;
 pub(crate) mod takeover_journal;
 pub(crate) mod telemetry;
 pub(crate) mod theme;
@@ -42,30 +50,31 @@ use std::time::Duration;
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::StreamExt as _;
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
-#[cfg(target_os = "macos")]
 use gpui_kit::KeyBinding;
 use gpui_kit::{
-    actions, px, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, Entity, Global,
-    GraphicalEnvironment, Menu, MenuItem, QuitMode, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    WindowingRequest,
+    actions, point, px, size, AnyWindowHandle, App, AppContext as _, AssetSource, AsyncApp, Bounds, DisplayId, Entity,
+    Global, GraphicalEnvironment, Menu, MenuItem, Pixels, QuitMode, SharedString, Size, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, WindowingRequest,
 };
 use rust_i18n::t;
 
 use accounts::Accounts;
 pub use host::{Host, MenuLabels, StubHost};
-use settings::Appearance;
+use settings::{Appearance, SavedWindowBounds, UiZoom};
 use view::MainView;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
-actions!(betterdrive, [Quit, ShowMain, RefreshAll]);
+actions!(betterdrive, [Quit, ShowMain, RefreshAll, ZoomIn, ZoomOut, ResetZoom]);
 
 /// Commands sent to the app from outside the window (menu bar).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     ShowWindow,
     Refresh,
     OpenFolder,
+    TogglePause,
+    CheckUpdates,
     Quit,
 }
 
@@ -85,7 +94,10 @@ pub fn system_host() -> Result<Arc<dyn Host>, bool> {
     }
     match windows::WindowsHost::new() {
         Ok(host) => Ok(host),
-        Err(_) => Err(false),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize WindowsHost");
+            Err(false)
+        }
     }
 }
 
@@ -97,7 +109,10 @@ pub fn system_host() -> Result<Arc<dyn Host>, bool> {
     }
     match linux::LinuxHost::new() {
         Ok(host) => Ok(host),
-        Err(_) => Err(false),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize LinuxHost");
+            Err(false)
+        }
     }
 }
 
@@ -172,9 +187,17 @@ pub fn run_helper() -> bool {
         bd_ffi::office_integration::windows::OFFICE_TAKEOVER_OFF_FLAG => {
             let _ = bd_ffi::office_integration::windows::disable_office_takeover();
         }
+        status_ui_win::STATUS_UI_SERVER_FLAG => {
+            status_ui_win::run_out_of_proc_server();
+        }
         explorer_win::OPEN_OFFICE_SMART_FLAG => {
             if let Some(item) = target {
                 explorer_win::open_office_smart(&item);
+            }
+        }
+        explorer_win::HYDRATE_FILE_FLAG => {
+            if let Some(item) = target {
+                explorer_win::hydrate_file_deferred(&item);
             }
         }
         explorer_win::OPEN_OFFICE_FLAG
@@ -194,7 +217,8 @@ pub fn run_helper() -> bool {
 
 /// Helper modes of the Linux app: item context-menu actions (`--share`,
 /// `--copy-link`, `--manage-access`, `--view-online`, `--version-history`,
-/// `--free-file`) and non-hydrating sync status queries (`--status`).
+/// `--free-file`), non-hydrating sync status queries (`--status`), and
+/// headless uninstall rollback (`--restore-on-uninstall`).
 /// Returns `true` when handled and the process should exit.
 #[cfg(target_os = "linux")]
 pub fn run_helper() -> bool {
@@ -202,6 +226,15 @@ pub fn run_helper() -> bool {
     let flag = args.next().unwrap_or_default();
     let target = args.next().map(std::path::PathBuf::from);
     match flag.as_str() {
+        onedrive_linux::RESTORE_ON_UNINSTALL_FLAG => {
+            if let Some(root) = dirs::data_local_dir() {
+                if let Err(err) = onedrive_linux::restore_on_uninstall(&root.join("BetterDrive")) {
+                    eprintln!("BetterDrive: could not restore OneDrive during uninstall: {err}");
+                    std::process::exit(1);
+                }
+            }
+            true
+        }
         linux::SHARE_FLAG
         | linux::COPY_LINK_FLAG
         | linux::MANAGE_ACCESS_FLAG
@@ -263,6 +296,7 @@ struct Assets;
 gpui_kit::assets::icon_assets!(
     AppIcons,
     [
+        ALargeSmall,
         Activity,
         ArrowDown,
         ArrowUp,
@@ -299,6 +333,7 @@ gpui_kit::assets::icon_assets!(
         Loader,
         Lock,
         LockOpen,
+        Minus,
         Moon,
         Package,
         Pause,
@@ -392,9 +427,109 @@ struct Shell {
     ui_initialized: bool,
     opening_window: bool,
     cleanup_gen: u64,
+    window_bounds_dirty: bool,
 }
 
 impl Global for Shell {}
+
+pub(crate) fn mark_window_bounds_dirty(dirty: bool, cx: &mut App) {
+    cx.global_mut::<Shell>().window_bounds_dirty = dirty;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ResolvedWindowGeometry {
+    window_bounds: WindowBounds,
+    min_size: Size<Pixels>,
+    display_id: Option<DisplayId>,
+}
+
+fn intersection_area(a: Bounds<Pixels>, b: Bounds<Pixels>) -> f32 {
+    let ax0: f32 = a.origin.x.into();
+    let ay0: f32 = a.origin.y.into();
+    let ax1 = ax0 + f32::from(a.size.width);
+    let ay1 = ay0 + f32::from(a.size.height);
+
+    let bx0: f32 = b.origin.x.into();
+    let by0: f32 = b.origin.y.into();
+    let bx1 = bx0 + f32::from(b.size.width);
+    let by1 = by0 + f32::from(b.size.height);
+
+    let overlap_w = (ax1.min(bx1) - ax0.max(bx0)).max(0.0);
+    let overlap_h = (ay1.min(by1) - ay0.max(by0)).max(0.0);
+    overlap_w * overlap_h
+}
+
+/// Resolves initial window bounds and minimum size clamped to the visible work area of the
+/// target display. Falls back to centering on the primary display when no saved bounds exist
+/// or the previously used monitor is disconnected.
+fn resolve_window_geometry(
+    saved: Option<SavedWindowBounds>,
+    displays: &[(Option<DisplayId>, Bounds<Pixels>)],
+    primary: Option<(Option<DisplayId>, Bounds<Pixels>)>,
+) -> Option<ResolvedWindowGeometry> {
+    let primary = primary.or_else(|| displays.first().copied())?;
+    let valid_saved = saved.filter(|s| s.is_valid());
+
+    let (target_display_id, work_area, restore_position) = if let Some(s) = valid_saved {
+        let saved_rect = Bounds::new(point(px(s.x), px(s.y)), size(px(s.width), px(s.height)));
+        let matched = displays
+            .iter()
+            .copied()
+            .filter_map(|(id, area)| {
+                let overlap = intersection_area(saved_rect, area);
+                (overlap > 0.0).then_some((overlap, id, area))
+            })
+            .max_by(|(a, _, _), (b, _, _)| a.total_cmp(b));
+        if let Some((_, id, area)) = matched {
+            (id, area, true)
+        } else {
+            (primary.0, primary.1, false)
+        }
+    } else {
+        (primary.0, primary.1, false)
+    };
+
+    let work_x: f32 = work_area.origin.x.into();
+    let work_y: f32 = work_area.origin.y.into();
+    let work_w = f32::from(work_area.size.width).max(1.0);
+    let work_h = f32::from(work_area.size.height).max(1.0);
+
+    let min_w = MIN_WINDOW_WIDTH.min(work_w).max(1.0);
+    let min_h = MIN_WINDOW_HEIGHT.min(work_h).max(1.0);
+
+    let (desired_w, desired_h, maximized) = match valid_saved {
+        Some(s) => (s.width, s.height, s.maximized),
+        None => (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, false),
+    };
+
+    let w = desired_w.clamp(min_w, work_w);
+    let h = desired_h.clamp(min_h, work_h);
+
+    let (x, y) = if restore_position {
+        let s = valid_saved.expect("restore_position requires valid saved bounds");
+        let max_x = work_x + (work_w - w).max(0.0);
+        let max_y = work_y + (work_h - h).max(0.0);
+        (s.x.clamp(work_x, max_x), s.y.clamp(work_y, max_y))
+    } else {
+        (
+            work_x + ((work_w - w) * 0.5).max(0.0),
+            work_y + ((work_h - h) * 0.5).max(0.0),
+        )
+    };
+
+    let bounds = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+    let window_bounds = if maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    };
+
+    Some(ResolvedWindowGeometry {
+        window_bounds,
+        min_size: size(px(min_w), px(min_h)),
+        display_id: target_display_id,
+    })
+}
 
 fn ensure_ui_initialized(cx: &mut App) {
     if cx.global::<Shell>().ui_initialized {
@@ -412,8 +547,39 @@ pub(crate) fn refresh_app_menus(cx: &mut App) {
         MenuItem::action(t!("menu.show").into_owned(), ShowMain),
         MenuItem::action(t!("menu.refresh").into_owned(), RefreshAll),
         MenuItem::separator(),
+        MenuItem::action(t!("menu.zoom_in").into_owned(), ZoomIn),
+        MenuItem::action(t!("menu.zoom_out").into_owned(), ZoomOut),
+        MenuItem::action(t!("menu.zoom_reset").into_owned(), ResetZoom),
+        MenuItem::separator(),
         MenuItem::action(t!("menu.quit").into_owned(), Quit),
     ])]);
+}
+
+#[derive(Clone, Copy)]
+enum ZoomChange {
+    In,
+    Out,
+    Reset,
+}
+
+fn adjust_ui_zoom(change: ZoomChange, cx: &mut App) {
+    let (app_state, window_handle) = {
+        let shell = cx.global::<Shell>();
+        (shell.accounts.read(cx).first(), shell.window)
+    };
+    let sys = scale::cached_system_scale(cx);
+    let current = app_state.read(cx).settings.ui_zoom;
+    let next = match change {
+        ZoomChange::In => current.step_up(sys),
+        ZoomChange::Out => current.step_down(sys),
+        ZoomChange::Reset => UiZoom::System,
+    };
+    app_state.update(cx, |s, cx| s.set_ui_zoom(next, cx));
+    if let Some(handle) = window_handle {
+        let _ = handle.update(cx, |_, window, cx| {
+            scale::apply_text_scale(next, Some(window), cx);
+        });
+    }
 }
 
 /// Applies the appearance choice: light, dark, or whatever the system uses now.
@@ -427,6 +593,24 @@ pub(crate) fn apply_appearance(appearance: Appearance, window: Option<&mut Windo
         Appearance::Dark => Theme::change(ThemeMode::Dark, window, cx),
     }
     theme::apply_theme(cx);
+}
+
+/// Default initial window width in logical pixels.
+pub const DEFAULT_WINDOW_WIDTH: f32 = 940.0;
+/// Default initial window height in logical pixels.
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 660.0;
+/// Minimum allowed window width in logical pixels.
+pub const MIN_WINDOW_WIDTH: f32 = 680.0;
+/// Minimum allowed window height in logical pixels.
+pub const MIN_WINDOW_HEIGHT: f32 = 480.0;
+
+/// Clamps the default window dimensions to fit within a target display size
+/// while never shrinking below the minimum window size.
+pub fn clamped_default_window_size(display_w: f32, display_h: f32) -> (f32, f32) {
+    (
+        DEFAULT_WINDOW_WIDTH.min(display_w).max(MIN_WINDOW_WIDTH),
+        DEFAULT_WINDOW_HEIGHT.min(display_h).max(MIN_WINDOW_HEIGHT),
+    )
 }
 
 fn open_main_window(cx: &mut App) {
@@ -455,13 +639,29 @@ fn open_main_window(cx: &mut App) {
     }
     WINDOW_OPEN.store(true, Ordering::Relaxed);
     accounts.update(cx, |accounts, cx| accounts.on_window_opened(cx));
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+    let saved_bounds = accounts.read(cx).first().read(cx).settings.window_bounds;
+    let displays: Vec<(Option<DisplayId>, Bounds<Pixels>)> = cx
+        .displays()
+        .into_iter()
+        .map(|d| (Some(d.id()), d.visible_bounds()))
+        .collect();
+    let primary = cx.primary_display().map(|d| (Some(d.id()), d.visible_bounds()));
+    let (window_bounds, window_min_size, display_id) = match resolve_window_geometry(saved_bounds, &displays, primary) {
+        Some(resolved) => (resolved.window_bounds, resolved.min_size, resolved.display_id),
+        None => (
+            WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+                cx,
+            )),
+            size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)),
             None,
-            size(px(940.), px(660.)),
-            cx,
-        ))),
-        window_min_size: Some(size(px(680.), px(480.))),
+        ),
+    };
+    let options = WindowOptions {
+        window_bounds: Some(window_bounds),
+        window_min_size: Some(window_min_size),
+        display_id,
         titlebar: Some(TitlebarOptions {
             title: Some("BetterDrive".into()),
             ..TitleBar::title_bar_options()
@@ -568,6 +768,7 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
             ui_initialized: false,
             opening_window: false,
             cleanup_gen: 0,
+            window_bounds_dirty: false,
         });
 
         let (sender, mut receiver) = unbounded();
@@ -595,6 +796,21 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                         let state = cx.global::<Shell>().accounts.read(cx).shown();
                         state.update(cx, |state, cx| state.open_folder(cx));
                     }
+                    Command::TogglePause => {
+                        let states = cx.global::<Shell>().accounts.read(cx).list.clone();
+                        if states.is_empty() {
+                            return;
+                        }
+                        let all_paused = states.iter().all(|state| state.read(cx).is_paused());
+                        let next_paused = !all_paused;
+                        for state in states {
+                            state.update(cx, |state, cx| state.set_paused(next_paused, cx));
+                        }
+                    }
+                    Command::CheckUpdates => {
+                        let state = cx.global::<Shell>().accounts.read(cx).shown();
+                        state.update(cx, |state, cx| state.check_updates(cx));
+                    }
                     Command::Quit => cx.quit(),
                 });
             }
@@ -614,20 +830,47 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
                 state.update(cx, |state, cx| state.refresh(cx));
             }
         });
+        cx.on_action(|_: &ZoomIn, cx| adjust_ui_zoom(ZoomChange::In, cx));
+        cx.on_action(|_: &ZoomOut, cx| adjust_ui_zoom(ZoomChange::Out, cx));
+        cx.on_action(|_: &ResetZoom, cx| adjust_ui_zoom(ZoomChange::Reset, cx));
         #[cfg(target_os = "macos")]
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-=", ZoomIn, None),
+            KeyBinding::new("cmd-+", ZoomIn, None),
+            KeyBinding::new("cmd-shift-=", ZoomIn, None),
+            KeyBinding::new("cmd--", ZoomOut, None),
+            KeyBinding::new("cmd-0", ResetZoom, None),
+        ]);
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([
+            KeyBinding::new("ctrl-=", ZoomIn, None),
+            KeyBinding::new("ctrl-+", ZoomIn, None),
+            KeyBinding::new("ctrl-shift-=", ZoomIn, None),
+            KeyBinding::new("ctrl--", ZoomOut, None),
+            KeyBinding::new("ctrl-0", ResetZoom, None),
+        ]);
         refresh_app_menus(cx);
 
         let closing = host.clone();
         cx.on_window_closed(move |cx, _| {
             if cx.windows().is_empty() {
                 WINDOW_OPEN.store(false, Ordering::Relaxed);
-                let gen = {
+                let (gen, flush_settings) = {
                     let shell = cx.global_mut::<Shell>();
                     shell.window = None;
                     shell.cleanup_gen = shell.cleanup_gen.wrapping_add(1);
-                    shell.cleanup_gen
+                    let dirty = std::mem::take(&mut shell.window_bounds_dirty);
+                    let accounts = shell.accounts.clone();
+                    (shell.cleanup_gen, dirty.then_some(accounts))
                 };
+                if let Some(accounts) = flush_settings {
+                    let settings = accounts.read(cx).first().read(cx).settings.clone();
+                    cx.background_spawn(async move {
+                        settings.save();
+                    })
+                    .detach();
+                }
                 closing.set_window_visible(false);
                 // Asked each time: on Linux it depends on the desktop having a tray.
                 if closing.quit_on_close() {
@@ -732,4 +975,96 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         }
         take_link(cx);
     });
+}
+
+#[cfg(test)]
+mod window_bounds_tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn default_bounds_center_on_standard_display() {
+        let primary = (None, rect(0., 0., 1920., 1040.));
+        let resolved = resolve_window_geometry(None, &[primary], Some(primary)).unwrap();
+        assert_eq!(resolved.min_size, size(px(680.), px(480.)));
+        assert_eq!(
+            resolved.window_bounds,
+            WindowBounds::Windowed(rect(490., 190., 940., 660.))
+        );
+    }
+
+    #[test]
+    fn default_bounds_clamp_to_910x512_high_dpi_work_area() {
+        // 1366x768 at 150% DPI (~910x512 logical viewport).
+        let primary = (None, rect(0., 0., 910., 512.));
+        let resolved = resolve_window_geometry(None, &[primary], Some(primary)).unwrap();
+        assert_eq!(resolved.min_size, size(px(680.), px(480.)));
+        assert_eq!(resolved.window_bounds, WindowBounds::Windowed(rect(0., 0., 910., 512.)));
+    }
+
+    #[test]
+    fn tiny_display_shrinks_min_size_to_fit_work_area() {
+        let primary = (None, rect(0., 24., 600., 400.));
+        let resolved = resolve_window_geometry(None, &[primary], Some(primary)).unwrap();
+        assert_eq!(resolved.min_size, size(px(600.), px(400.)));
+        assert_eq!(
+            resolved.window_bounds,
+            WindowBounds::Windowed(rect(0., 24., 600., 400.))
+        );
+    }
+
+    #[test]
+    fn restored_bounds_clamp_partially_offscreen_window_into_visible_work_area() {
+        let primary = (None, rect(0., 30., 1440., 870.));
+        let saved = SavedWindowBounds {
+            x: 1000.0,
+            y: 10.0,
+            width: 800.0,
+            height: 600.0,
+            maximized: false,
+        };
+        let resolved = resolve_window_geometry(Some(saved), &[primary], Some(primary)).unwrap();
+        assert_eq!(
+            resolved.window_bounds,
+            WindowBounds::Windowed(rect(640., 30., 800., 600.))
+        );
+    }
+
+    #[test]
+    fn restored_bounds_on_disconnected_monitor_recenter_on_primary() {
+        let primary = (None, rect(0., 0., 1280., 760.));
+        let saved_on_disconnected = SavedWindowBounds {
+            x: 2000.0,
+            y: 100.0,
+            width: 1000.0,
+            height: 700.0,
+            maximized: true,
+        };
+        let resolved = resolve_window_geometry(Some(saved_on_disconnected), &[primary], Some(primary)).unwrap();
+        assert_eq!(
+            resolved.window_bounds,
+            WindowBounds::Maximized(rect(140., 30., 1000., 700.))
+        );
+    }
+
+    #[test]
+    fn restored_bounds_pick_secondary_display_with_largest_overlap() {
+        let primary = (None, rect(0., 0., 1440., 900.));
+        let secondary = (None, rect(1440., 0., 1920., 1040.));
+        let saved = SavedWindowBounds {
+            x: 1600.0,
+            y: 120.0,
+            width: 1024.0,
+            height: 700.0,
+            maximized: false,
+        };
+        let resolved = resolve_window_geometry(Some(saved), &[primary, secondary], Some(primary)).unwrap();
+        assert_eq!(
+            resolved.window_bounds,
+            WindowBounds::Windowed(rect(1600., 120., 1024., 700.))
+        );
+    }
 }

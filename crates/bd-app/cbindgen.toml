@@ -20,7 +20,7 @@ include = [
     "BdLoginItemAction",
     "BdLoginItemStatus",
     "BdOneDriveAction",
-    "BdProgressCallback",
+    "BdHostProgressCallback",
     "BdCancelCallback",
     "BdBookmarkCallback",
     "BdHostVTable",

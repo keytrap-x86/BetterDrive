@@ -53,6 +53,7 @@ use bd_auth::{Authenticator, BrowserLogin, DeviceCode, DEFAULT_SCOPES};
 use bd_graph::{CancelToken, GraphClient};
 use bd_provider::{Item, Provider, ProviderError};
 use bd_store::Store;
+pub use bd_store::{find_scope_for_folder, inspect_onedrive_db_scopes, OneDriveDbScope};
 pub use bd_sync::push::{PushConfig, WaitOutcome, FALLBACK_POLL_INTERVAL, SAFETY_POLL_INTERVAL};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -148,10 +149,21 @@ impl ReaderPool {
                     }
                 }
             }
+            let wait_started = std::time::Instant::now();
             state = self
                 .available
                 .wait(state)
                 .map_err(|_| Failure::new("internal", "poisoned reader pool lock"))?;
+            let wait_ms = wait_started.elapsed().as_millis() as u64;
+            if wait_ms >= 25 {
+                tracing::warn!(
+                    target: "bd_ffi::pool",
+                    op = "reader_pool_wait",
+                    drive_id = drive,
+                    lock_wait_ms = wait_ms,
+                    "SQLite reader pool contention"
+                );
+            }
         }
     }
 
@@ -295,6 +307,10 @@ pub struct Bridge {
     /// Expected total items for the read in progress (from SharePoint `ItemCount`
     /// or previous drive count on full resync); 0 when unknown or incremental.
     reading_total: AtomicU64,
+    /// Cooperative cancellation flag for an in-flight `refresh()` (e.g. cancelling migration Phase 2).
+    refresh_cancel: AtomicBool,
+    /// In-flight on-demand folder fetches deduplicated by `folder_id`.
+    loading_folders: Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
     /// Optional Socket.IO push-notification watcher for near-instant remote wake-ups.
     push: Mutex<Option<bd_sync::push::PushHandle>>,
 }
@@ -437,7 +453,40 @@ enum Request {
     Refresh {
         /// Do nothing if a read (by this process or another) happened less than this many seconds ago.
         min_interval: Option<u64>,
+        /// Skip inline SharePoint REST permission sync (used during migration pre-indexing;
+        /// `bd-mount` runs permission sync asynchronously once mounted).
+        #[serde(default)]
+        skip_perms: bool,
+        /// Use instant lazy bootstrap (`delta?token=latest` + root children + hydrated chains)
+        /// on initial sync instead of blocking on a full `/delta` enumeration.
+        #[serde(default)]
+        lazy: bool,
+        /// Relative directory chains (e.g. `[["Projects", "2026"]]`) containing locally
+        /// hydrated files whose parent folders must be pre-loaded during lazy bootstrap.
+        #[serde(default)]
+        preload_dirs: Vec<Vec<String>>,
+        /// Optional local Microsoft OneDrive `SyncEngineDatabase.db` path to bulk-import
+        /// metadata offline on initial sync (2 HTTP calls total instead of full enumeration).
+        #[serde(default)]
+        onedrive_db: Option<PathBuf>,
+        /// Local OneDrive/SharePoint mount folder path used to match the scope in `SyncEngineDatabase.db`.
+        #[serde(default)]
+        onedrive_folder: Option<PathBuf>,
+        /// SharePoint ListId GUID used to match the scope in `SyncEngineDatabase.db`.
+        #[serde(default)]
+        onedrive_list_id: Option<String>,
+        /// SharePoint/OneDrive webUrl used as fallback scope matcher in `SyncEngineDatabase.db`.
+        #[serde(default)]
+        onedrive_web_url: Option<String>,
     },
+    /// Cooperatively cancels any in-flight `refresh()` between delta pages, preserving
+    /// already-committed SQLite pages and `resume_link` for instant resume.
+    #[serde(rename = "cancel_refresh")]
+    CancelRefresh,
+    /// Re-queries SharePoint `ItemCount` while an initial `refresh()` is in flight (e.g.
+    /// right after dynamic `AllSites.Read` consent completes) so UI progress turns determinate.
+    #[serde(rename = "refresh_reading_total")]
+    RefreshReadingTotal,
     /// Blocks until a push notification arrives or the adaptive safety/fallback poll timer elapses.
     #[serde(rename = "wait_push")]
     WaitPush {
@@ -530,6 +579,8 @@ enum Request {
     #[serde(rename = "resolve_library")]
     ResolveLibrary {
         #[serde(default)]
+        drive_id: Option<String>,
+        #[serde(default)]
         host: Option<String>,
         #[serde(default)]
         site_id: Option<String>,
@@ -572,6 +623,11 @@ enum Request {
 struct Failure {
     code: &'static str,
     message: String,
+}
+
+struct RefreshOneDriveDb<'a> {
+    db_path: &'a Path,
+    criteria: bd_store::OneDriveDbMatch<'a>,
 }
 
 impl Failure {
@@ -633,8 +689,22 @@ impl Bridge {
             },
             None => Inner::NoAccount(store),
         };
-        // One journal for the app, whatever the number of accounts.
-        bd_activity::open(&profiles::shared_dir(data_dir));
+        // One journal and shared diagnostic log folder for the app, whatever the number of accounts.
+        let shared_dir = profiles::shared_dir(data_dir);
+        bd_activity::open(&shared_dir);
+        let default_spec = std::env::var("BETTERDRIVE_LOG").unwrap_or_else(|_| "info".to_owned());
+        let process_role = if cfg!(target_os = "macos") {
+            "fileprovider"
+        } else {
+            "engine"
+        };
+        bd_log::init(bd_log::LogConfig {
+            logs_dir: shared_dir.join("logs"),
+            process: process_role,
+            version: env!("CARGO_PKG_VERSION"),
+            default_spec,
+            stderr: false,
+        });
         // Clean up any legacy write-scope file left over from earlier read-only-by-default versions.
         let _ = std::fs::remove_file(data_dir.join(WRITE_SCOPE_FILE));
         let mut auth = Authenticator::from_policy(token_path, &policy);
@@ -665,6 +735,8 @@ impl Bridge {
             failed_token_fp: Mutex::new(None),
             reading: AtomicU64::new(0),
             reading_total: AtomicU64::new(0),
+            refresh_cancel: AtomicBool::new(false),
+            loading_folders: Mutex::new(HashMap::new()),
             push: Mutex::new(None),
         })
     }
@@ -745,13 +817,68 @@ impl Bridge {
         cancel: Option<&CancelToken>,
         on_progress: Option<TransferProgress<'_>>,
     ) -> String {
+        let started = std::time::Instant::now();
+        let (peek_op, peek_op_id) = serde_json::from_str::<Value>(request)
+            .ok()
+            .map(|v| {
+                (
+                    v.get("op").and_then(Value::as_str).unwrap_or("unknown").to_owned(),
+                    v.get("op_id").and_then(Value::as_str).map(str::to_owned),
+                )
+            })
+            .unwrap_or_else(|| ("invalid_json".to_owned(), None));
+        let op_id = peek_op_id.unwrap_or_else(|| bd_log::next_op_id("ffi"));
+        let profile = profiles::number(&self.data_dir);
+        let drive_id = self.active_drive.load(Ordering::Relaxed);
+        let span = tracing::info_span!(
+            "ffi.call",
+            op = %peek_op,
+            op_id = %op_id,
+            profile,
+            drive_id
+        );
+        let _entered = span.enter();
+
         let reply = match serde_json::from_str::<Request>(request) {
             Ok(req) => self.dispatch_with_control(req, cancel, on_progress),
             Err(e) => Err(Failure::new("bad_request", e)),
         };
+        let duration_ms = started.elapsed().as_millis() as u64;
         match reply {
-            Ok(v) => json!({ "ok": v }),
-            Err(f) => json!({ "error": f.message, "code": f.code }),
+            Ok(v) => {
+                let is_long_op = matches!(
+                    peek_op.as_str(),
+                    "login_finish" | "consent_scope_finish" | "fetch" | "create_file" | "replace" | "refresh"
+                );
+                if duration_ms >= 200 && !is_long_op {
+                    tracing::warn!(target: "bd_ffi::rpc", duration_ms, outcome = "ok", "slow FFI call");
+                }
+                json!({ "ok": v })
+            }
+            Err(f) => {
+                if matches!(f.code, "not_signed_in" | "cancelled") {
+                    tracing::debug!(
+                        target: "bd_ffi::rpc",
+                        duration_ms,
+                        outcome = "error",
+                        err_kind = "ffi",
+                        err_code = f.code,
+                        err_msg = %f.message,
+                        "FFI call returned non-fatal status"
+                    );
+                } else {
+                    tracing::warn!(
+                        target: "bd_ffi::rpc",
+                        duration_ms,
+                        outcome = "error",
+                        err_kind = "ffi",
+                        err_code = f.code,
+                        err_msg = %f.message,
+                        "FFI call failed"
+                    );
+                }
+                json!({ "error": f.message, "code": f.code })
+            }
         }
         .to_string()
     }
@@ -794,7 +921,42 @@ impl Bridge {
             Request::Delete { id, base, recursive } => {
                 return self.write_with_control(write::Op::Delete { id, base, recursive }, cancel, on_progress)
             }
-            Request::Refresh { min_interval } => return self.refresh(min_interval),
+            Request::Refresh {
+                min_interval,
+                skip_perms,
+                lazy,
+                preload_dirs,
+                onedrive_db,
+                onedrive_folder,
+                onedrive_list_id,
+                onedrive_web_url,
+            } => {
+                let od_hint = onedrive_db.as_deref().map(|db_path| RefreshOneDriveDb {
+                    db_path,
+                    criteria: bd_store::OneDriveDbMatch {
+                        folder: onedrive_folder.as_deref(),
+                        list_id: onedrive_list_id.as_deref(),
+                        web_url: onedrive_web_url.as_deref(),
+                    },
+                });
+                return self.refresh(min_interval, skip_perms, lazy, &preload_dirs, od_hint);
+            }
+            Request::CancelRefresh => {
+                self.refresh_cancel.store(true, Ordering::Relaxed);
+                return Ok(Value::Null);
+            }
+            Request::RefreshReadingTotal => {
+                if self.reading_total.load(Ordering::Relaxed) == 0 {
+                    if let Some(total) = self
+                        .runtime
+                        .block_on(library::fetch_remote_item_count(&self.data_dir, &self.auth))
+                    {
+                        self.reading_total.store(total, Ordering::Relaxed);
+                        return Ok(json!({ "total": total }));
+                    }
+                }
+                return Ok(json!({ "total": self.reading_total.load(Ordering::Relaxed) }));
+            }
             Request::Fetch { id, dest } => return self.fetch(&id, &dest, cancel, on_progress),
             Request::WaitPush {
                 connected_ms,
@@ -849,6 +1011,13 @@ impl Bridge {
                 let name = normalize_nfc(name);
                 prefs::sync(&self.data_dir);
                 let drive = self.current_drive()?;
+                let needs_load = {
+                    let reader = self.readers.checkout(drive)?;
+                    !reader.store().is_folder_loaded(drive, &parent).unwrap_or(true)
+                };
+                if needs_load {
+                    self.ensure_folder_loaded(drive, &parent)?;
+                }
                 let reader = self.readers.checkout(drive)?;
                 let mut cache = HashMap::new();
                 let found = reader
@@ -864,6 +1033,17 @@ impl Bridge {
             Request::Children { parent, cursor, limit } => {
                 prefs::sync(&self.data_dir);
                 let drive = self.current_drive()?;
+                let needs_load = {
+                    let reader = self.readers.checkout(drive)?;
+                    let mut cache = HashMap::new();
+                    if hidden_cached(&reader, drive, &parent, &mut cache) {
+                        return Ok(json!({ "items": [], "next": Value::Null }));
+                    }
+                    !reader.store().is_folder_loaded(drive, &parent).unwrap_or(true)
+                };
+                if needs_load {
+                    self.ensure_folder_loaded(drive, &parent)?;
+                }
                 let reader = self.readers.checkout(drive)?;
                 let mut cache = HashMap::new();
                 if hidden_cached(&reader, drive, &parent, &mut cache) {
@@ -1052,6 +1232,7 @@ impl Bridge {
                 }));
             }
             Request::ResolveLibrary {
+                drive_id,
                 host,
                 site_id,
                 web_id,
@@ -1068,6 +1249,29 @@ impl Bridge {
                     return Err(Failure::new("network", e));
                 }
                 let clean = |opt: Option<String>| opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let canonicalize_guid = |opt: Option<String>| -> Option<String> {
+                    opt.map(|s| {
+                        let trimmed = s
+                            .trim()
+                            .trim_start_matches('{')
+                            .trim_end_matches('}')
+                            .to_ascii_lowercase();
+                        if trimmed.len() == 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            format!(
+                                "{}-{}-{}-{}-{}",
+                                &trimmed[0..8],
+                                &trimmed[8..12],
+                                &trimmed[12..16],
+                                &trimmed[16..20],
+                                &trimmed[20..32]
+                            )
+                        } else {
+                            trimmed
+                        }
+                    })
+                    .filter(|s| !s.is_empty())
+                };
+                let drive_id_input = clean(drive_id);
                 let host = clean(host).or_else(|| {
                     web_url
                         .as_deref()
@@ -1076,12 +1280,11 @@ impl Bridge {
                 });
                 let site_id = clean(site_id);
                 let web_id = clean(web_id);
-                let list_id = clean(list_id);
+                let list_id = canonicalize_guid(clean(list_id));
                 let web_url = clean(web_url);
                 let site_title = clean(site_title);
                 let library_title = clean(library_title);
 
-                // 1. Direct GUID lookup when SiteId, WebId, ListId, and Host are available.
                 let mut resolved_drive: Option<String> = None;
                 let mut resolved_list_id: Option<String> = list_id.clone();
                 let mut resolved_url: Option<String> = web_url.clone();
@@ -1091,14 +1294,36 @@ impl Bridge {
                     (None, Some(l)) => Some(l.clone()),
                     (None, None) => None,
                 };
-                if let (Some(h), Some(s), Some(w), Some(l)) = (&host, &site_id, &web_id, &list_id) {
-                    match self.runtime.block_on(graph.library_drive(h, s, w, l)) {
-                        Ok(id) => resolved_drive = Some(id),
+                // 1. Direct drive_id lookup (e.g. Linux onedrive config / items.sqlite3).
+                if let Some(id) = drive_id_input.as_deref() {
+                    match self.runtime.block_on(graph.library_drive_by_id(id)) {
+                        Ok(res) => {
+                            resolved_drive = Some(res.drive_id);
+                            if resolved_list_id.is_none() {
+                                resolved_list_id = res.list_id;
+                            }
+                            if !res.web_url.is_empty() {
+                                resolved_url = Some(res.web_url);
+                            }
+                            if resolved_title.is_none() && !res.title.is_empty() {
+                                resolved_title = Some(res.title);
+                            }
+                        }
                         Err(bd_graph::GraphError::NotFound) => {}
                         Err(e) => return Err(self.graph_failure(e)),
                     }
                 }
-                // 2. Fallback: Graph site-by-URL lookup.
+                // 2. Direct GUID lookup when SiteId, WebId, ListId, and Host are available.
+                if resolved_drive.is_none() {
+                    if let (Some(h), Some(s), Some(w), Some(l)) = (&host, &site_id, &web_id, &list_id) {
+                        match self.runtime.block_on(graph.library_drive(h, s, w, l)) {
+                            Ok(id) => resolved_drive = Some(id),
+                            Err(bd_graph::GraphError::NotFound) => {}
+                            Err(e) => return Err(self.graph_failure(e)),
+                        }
+                    }
+                }
+                // 3. Fallback: Graph site-by-URL lookup.
                 if resolved_drive.is_none() {
                     if let Some(url_str) = web_url.as_deref() {
                         match self
@@ -1157,7 +1382,7 @@ impl Bridge {
                 };
                 return Ok(json!({
                     "driveId": drive_id,
-                    "listId": resolved_list_id.unwrap_or_else(|| drive_id.clone()),
+                    "listId": canonicalize_guid(resolved_list_id).unwrap_or_else(|| drive_id.clone()),
                     "title": resolved_title.unwrap_or_else(|| "SharePoint".to_owned()),
                     "webUrl": final_url,
                     "sharepointScope": sp_scope,
@@ -1198,6 +1423,8 @@ impl Bridge {
             | Request::StopPush
             | Request::LoginFinish
             | Request::LoginCancel
+            | Request::CancelRefresh
+            | Request::RefreshReadingTotal
             | Request::ConsentScopeBegin { .. }
             | Request::ConsentScopeFinish
             | Request::Refusals
@@ -1483,10 +1710,106 @@ impl Bridge {
         }
     }
 
+    /// Ensures a lazily-indexed folder's direct children have been fetched from Graph
+    /// and committed into SQLite before serving `children` / `child` (e.g. macOS Finder).
+    fn ensure_folder_loaded(&self, drive: i64, folder_id: &str) -> Result<(), Failure> {
+        if bd_store::is_provisional_id(folder_id) {
+            return Ok(());
+        }
+        {
+            let reader = self.readers.checkout(drive)?;
+            if reader.store().is_folder_loaded(drive, folder_id).unwrap_or(true) {
+                return Ok(());
+            }
+            if let Ok(Some(row)) = reader.store().remote_get(drive, folder_id) {
+                if row.remote_drive_id.is_some() {
+                    return Ok(());
+                }
+            }
+        }
+
+        struct BridgeLoadGuard<'a> {
+            map: &'a Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>,
+            key: String,
+            tx: Option<tokio::sync::watch::Sender<bool>>,
+        }
+        impl Drop for BridgeLoadGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut map) = self.map.lock() {
+                    map.remove(&self.key);
+                }
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+
+        loop {
+            let existing_rx = {
+                let mut map = self
+                    .loading_folders
+                    .lock()
+                    .map_err(|_| Failure::new("internal", "poisoned lock"))?;
+                if let Some(rx) = map.get(folder_id) {
+                    Some(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    map.insert(folder_id.to_owned(), rx);
+                    let _guard = BridgeLoadGuard {
+                        map: &self.loading_folders,
+                        key: folder_id.to_owned(),
+                        tx: Some(tx),
+                    };
+                    drop(map);
+                    let graph = self.graph()?;
+                    match self.runtime.block_on(graph.list_all_children(folder_id)) {
+                        Ok(children) => {
+                            let mut store = Store::open(&self.data_dir.join("state.db")).map_err(internal)?;
+                            store
+                                .apply_folder_children(drive, folder_id, &children, true)
+                                .map_err(internal)?;
+                            return Ok(());
+                        }
+                        Err(bd_graph::GraphError::NotFound) => {
+                            if let Ok(store) = Store::open(&self.data_dir.join("state.db")) {
+                                let _ = store.mark_folder_loaded(drive, folder_id);
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => return Err(self.graph_failure(e)),
+                    }
+                }
+            };
+            if let Some(mut rx) = existing_rx {
+                self.runtime.block_on(async {
+                    while !*rx.borrow() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                let reader = self.readers.checkout(drive)?;
+                if reader.store().is_folder_loaded(drive, folder_id).unwrap_or(true) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     /// Runs a delta refresh on a dedicated SQLite WAL connection so `self.inner`
     /// is never held across network I/O (concurrent Finder/Explorer queries stay responsive).
     /// Serialized across processes with `refresh.lock` to prevent concurrent delta stampedes.
-    fn refresh(&self, min_interval: Option<u64>) -> Reply {
+    fn refresh(
+        &self,
+        min_interval: Option<u64>,
+        skip_perms: bool,
+        lazy: bool,
+        preload_dirs: &[Vec<String>],
+        onedrive_db_hint: Option<RefreshOneDriveDb<'_>>,
+    ) -> Reply {
+        const LAZY_BOOTSTRAP_THRESHOLD: u64 = 10_000;
+        let refresh_started = std::time::Instant::now();
+        self.refresh_cancel.store(false, Ordering::Relaxed);
         prefs::invalidate();
         self.invalidate_account_cache();
         prefs::sync(&self.data_dir);
@@ -1554,7 +1877,7 @@ impl Bridge {
         let (_, scan_provider) = cached_provider.as_mut().expect("initialized above");
         let account = self.data_dir.to_string_lossy().into_owned();
         if !prefs::current().paused {
-            let _replay = self.runtime.block_on(outbox::replay_due(
+            let replay = self.runtime.block_on(outbox::replay_due(
                 scan_provider.store(),
                 drive,
                 &mut graph,
@@ -1563,69 +1886,229 @@ impl Bridge {
                     account: Some(&account),
                 },
             ));
+            if replay.changed() || replay.deferred > 0 {
+                tracing::info!(
+                    target: "bd_ffi::outbox",
+                    op = "outbox_replay",
+                    replayed = replay.replayed,
+                    remapped = replay.remapped,
+                    coalesced = replay.coalesced,
+                    refused = replay.refused,
+                    deferred = replay.deferred,
+                    skipped_locked = replay.skipped_locked,
+                    "outbox replay pass finished"
+                );
+            }
         }
         let is_initial_sync = !scan_provider.store().has_completed_initial_sync(drive).unwrap_or(false);
+        let is_sharepoint = library::load(&self.data_dir).is_some();
         let base_items = scan_provider
             .store()
             .counts(drive)
             .map(|c| c.files + c.folders)
             .unwrap_or(0);
-        let mut expected_total = if is_initial_sync {
-            self.runtime
-                .block_on(library::fetch_remote_item_count(&self.data_dir, &self.auth))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        self.reading_total.store(expected_total, Ordering::Relaxed);
-        if is_initial_sync && base_items > 0 {
-            self.reading.store(base_items, Ordering::Relaxed);
-        }
-        let mut doing: Option<bd_activity::Doing> = (min_interval.is_none() || is_initial_sync).then(|| {
-            let task = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
-            if is_initial_sync && base_items > 0 {
-                task.at(base_items);
-            }
-            task
-        });
-        let mut scan = self.runtime.block_on(bd_sync::observe_remote(
-            &mut graph,
-            scan_provider.store_mut(),
-            drive,
-            |scan| {
-                if scan.resynced && expected_total == 0 && base_items > 0 {
-                    expected_total = base_items;
-                    self.reading_total.store(expected_total, Ordering::Relaxed);
-                    if let Some(task) = doing.as_ref() {
-                        task.set_total(expected_total);
+        let mut imported_from_onedrive_db = false;
+        let mut remaining_unloaded = 0u64;
+        let mut doing: Option<bd_activity::Doing> = None;
+        let mut pre_scan: Option<Result<bd_sync::RemoteScan, bd_sync::SyncError>> = None;
+
+        // Fast path: when migrating from an existing OneDrive Business / SharePoint install
+        // with a local `SyncEngineDatabase.db`, import the full tree offline in seconds using
+        // only 2 Graph HTTP calls (`GET /root` + `GET /root/delta?token=latest`).
+        if is_initial_sync && base_items == 0 {
+            if let Some(od_hint) = onedrive_db_hint {
+                doing = Some(bd_activity::begin(&account, bd_activity::Kind::Read, "", 0));
+                match self.runtime.block_on(bd_sync::bootstrap_from_onedrive_db(
+                    &graph,
+                    scan_provider.store_mut(),
+                    drive,
+                    od_hint.db_path,
+                    &od_hint.criteria,
+                    Some(&self.refresh_cancel),
+                    |done, total| {
+                        self.reading.store(done, Ordering::Relaxed);
+                        if total > 0 {
+                            self.reading_total.store(total, Ordering::Relaxed);
+                        }
+                        let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
+                        if let Some(task) = doing.as_ref() {
+                            if total > 0 {
+                                task.set_total(total);
+                            }
+                            task.at(done);
+                        }
+                    },
+                )) {
+                    Ok(Some(report)) => {
+                        imported_from_onedrive_db = true;
+                        bd_activity::log_info(
+                            "sync",
+                            &account,
+                            format!(
+                                "Imported {} items ({} folders, {} files) directly from OneDrive local database",
+                                report.total, report.folders, report.files
+                            ),
+                        );
+                        pre_scan = Some(Ok(bd_sync::RemoteScan {
+                            pages: 1,
+                            upserted: report.total + 1,
+                            deleted: 0,
+                            resynced: false,
+                        }));
+                    }
+                    Ok(None) => {
+                        // Unsupported format, missing/locked DB, or unmatched scope — fall back cleanly.
+                        drop(doing.take());
+                        self.reading.store(0, Ordering::Relaxed);
+                        self.reading_total.store(0, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        pre_scan = Some(Err(e));
                     }
                 }
-                let page_items = scan.upserted + scan.deleted;
-                let display_items = if is_initial_sync && !scan.resynced {
-                    base_items.saturating_add(page_items)
+            }
+        }
+
+        let mut use_lazy = false;
+        let mut scan = match pre_scan {
+            Some(already) => already,
+            None => {
+                let mut expected_total = if is_initial_sync {
+                    self.runtime
+                        .block_on(library::fetch_remote_item_count(&self.data_dir, &self.auth))
+                        .unwrap_or(0)
                 } else {
-                    page_items
+                    0
                 };
-                self.reading.store(display_items, Ordering::Relaxed);
-                let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
-                if display_items > 0 {
-                    let task = doing.get_or_insert_with(|| {
-                        bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total)
-                    });
-                    task.at(display_items);
+                use_lazy = is_initial_sync
+                    && (expected_total >= LAZY_BOOTSTRAP_THRESHOLD || ((lazy || is_sharepoint) && expected_total == 0));
+                self.reading_total.store(expected_total, Ordering::Relaxed);
+                if is_initial_sync && base_items > 0 {
+                    self.reading.store(base_items, Ordering::Relaxed);
                 }
-            },
-        ));
+                doing = (min_interval.is_none() || is_initial_sync).then(|| {
+                    let task = bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total);
+                    if is_initial_sync && base_items > 0 {
+                        task.at(base_items);
+                    }
+                    task
+                });
+                if use_lazy {
+                    self.runtime
+                        .block_on(bd_sync::bootstrap_lazy_drive(
+                            &graph,
+                            scan_provider.store_mut(),
+                            drive,
+                            preload_dirs,
+                            Some(&self.refresh_cancel),
+                            |upserted| {
+                                self.reading.store(upserted, Ordering::Relaxed);
+                                let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
+                                if let Some(task) = doing.as_ref() {
+                                    task.at(upserted);
+                                }
+                            },
+                        ))
+                        .map(|report| {
+                            remaining_unloaded = report.remaining_unloaded_folders;
+                            bd_sync::RemoteScan {
+                                pages: report.preloaded_folders,
+                                upserted: report.upserted,
+                                deleted: 0,
+                                resynced: false,
+                            }
+                        })
+                } else {
+                    self.runtime.block_on(bd_sync::observe_remote_cancellable(
+                        &mut graph,
+                        scan_provider.store_mut(),
+                        drive,
+                        Some(&self.refresh_cancel),
+                        |scan| {
+                            if expected_total == 0 {
+                                let live_total = self.reading_total.load(Ordering::Relaxed);
+                                if live_total > 0 {
+                                    expected_total = live_total;
+                                    if let Some(task) = doing.as_ref() {
+                                        task.set_total(expected_total);
+                                    }
+                                } else if scan.resynced && base_items > 0 {
+                                    expected_total = base_items;
+                                    self.reading_total.store(expected_total, Ordering::Relaxed);
+                                    if let Some(task) = doing.as_ref() {
+                                        task.set_total(expected_total);
+                                    }
+                                }
+                            }
+                            let page_items = scan.upserted + scan.deleted;
+                            let display_items = if is_initial_sync && !scan.resynced {
+                                base_items.saturating_add(page_items)
+                            } else {
+                                page_items
+                            };
+                            self.reading.store(display_items, Ordering::Relaxed);
+                            let _ = bd_model::private_fs::write_private_atomic(&stamp, b"");
+                            if display_items > 0 {
+                                let task = doing.get_or_insert_with(|| {
+                                    bd_activity::begin(&account, bd_activity::Kind::Read, "", expected_total)
+                                });
+                                task.at(display_items);
+                            }
+                        },
+                    ))
+                }
+            }
+        };
         if let Ok(primary_scan) = &mut scan {
-            if let Ok(mount_scan) = self.runtime.block_on(bd_sync::observe_mounts(
-                &mut graph,
-                scan_provider.store_mut(),
-                drive,
-                |_| {},
-            )) {
-                primary_scan.pages += mount_scan.pages;
-                primary_scan.upserted += mount_scan.upserted;
-                primary_scan.deleted += mount_scan.deleted;
+            if !self.refresh_cancel.load(Ordering::Relaxed) {
+                match self.runtime.block_on(bd_sync::observe_mounts(
+                    &mut graph,
+                    scan_provider.store_mut(),
+                    drive,
+                    |_| {},
+                )) {
+                    Ok(mount_scan) => {
+                        primary_scan.pages += mount_scan.pages;
+                        primary_scan.upserted += mount_scan.upserted;
+                        primary_scan.deleted += mount_scan.deleted;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "bd_ffi::refresh",
+                            op = "observe_mounts",
+                            err_msg = %bd_log::redact::sanitize_text(&e.to_string()),
+                            "mounted shared-folder refresh failed"
+                        );
+                    }
+                }
+                // On macOS (no `bd-mount` daemon), warm only top-level unloaded folders (depth 1)
+                // during periodic refreshes so top-level folders open instantly while deeper
+                // subfolders load on demand in ~200 ms without crawling 800k+ item trees.
+                #[cfg(target_os = "macos")]
+                if !is_initial_sync && !prefs::current().paused {
+                    if let Ok(root) = scan_provider.root() {
+                        if scan_provider
+                            .store()
+                            .unloaded_child_folder_count(drive, &root.id)
+                            .unwrap_or(0)
+                            > 0
+                        {
+                            if let Ok(batch) = self.runtime.block_on(bd_sync::fill_unloaded_children_of_batch(
+                                &graph,
+                                scan_provider.store_mut(),
+                                drive,
+                                &root.id,
+                                32,
+                                6,
+                                Some(&self.refresh_cancel),
+                            )) {
+                                primary_scan.pages += batch.folders_filled;
+                                primary_scan.upserted += batch.items_upserted;
+                                remaining_unloaded = batch.remaining_unloaded_folders;
+                            }
+                        }
+                    }
+                }
             }
         }
         drop(doing);
@@ -1635,22 +2118,30 @@ impl Bridge {
         let mut perms_updated = 0usize;
         if let Ok(scan) = &scan {
             self.clear_needs_sign_in();
-            if library::load(&self.data_dir).is_some() {
+            if !skip_perms && is_sharepoint {
                 if min_interval.is_none() {
                     self.auth.clear_scope_cooldowns();
                 }
                 let force_perms = min_interval.is_none();
-                let outcome = self
-                    .runtime
-                    .block_on(library::sync_permissions_or_schedule(
-                        &self.data_dir,
-                        &self.auth,
-                        scan_provider.store(),
-                        drive,
-                        force_perms,
-                        None,
-                    ))
-                    .unwrap_or(library::PermsSyncOutcome::Completed { changed: 0 });
+                let outcome = match self.runtime.block_on(library::sync_permissions_or_schedule(
+                    &self.data_dir,
+                    &self.auth,
+                    scan_provider.store(),
+                    drive,
+                    force_perms,
+                    None,
+                )) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "bd_ffi::perms",
+                            op = "sync_permissions",
+                            err_msg = %bd_log::redact::sanitize_text(&err),
+                            "SharePoint permission sync failed"
+                        );
+                        library::PermsSyncOutcome::Completed { changed: 0 }
+                    }
+                };
                 if let library::PermsSyncOutcome::Completed { changed } = outcome {
                     perms_updated = changed;
                     // If SharePoint REST permissions have never succeeded (e.g. tenant lacks AllSites.Read),
@@ -1667,6 +2158,9 @@ impl Bridge {
         }
         scan_provider.store().shrink_memory();
         let scan = scan.map_err(|e| {
+            if matches!(e, bd_sync::SyncError::Cancelled) {
+                return Failure::new("cancelled", "cancelled");
+            }
             if let bd_sync::SyncError::Graph(bd_graph::GraphError::Auth(auth_err)) = &e {
                 if auth_err.is_permanent_rejection() {
                     self.mark_needs_sign_in();
@@ -1676,7 +2170,44 @@ impl Bridge {
             Failure::new("network", e)
         })?;
         let anchor = scan_provider.anchor().map_err(provider_failure)?;
+        let refresh_ms = refresh_started.elapsed().as_millis() as u64;
+        if scan.upserted > 0
+            || scan.deleted > 0
+            || perms_updated > 0
+            || scan.resynced
+            || use_lazy
+            || imported_from_onedrive_db
+            || refresh_ms >= 500
+        {
+            tracing::info!(
+                target: "bd_ffi::refresh",
+                op = "refresh",
+                pages = scan.pages,
+                upserted = scan.upserted,
+                deleted = scan.deleted,
+                perms_updated,
+                resynced = scan.resynced,
+                lazy = use_lazy,
+                imported_from_onedrive_db,
+                unloaded_folders = remaining_unloaded,
+                anchor,
+                duration_ms = refresh_ms,
+                "refresh completed"
+            );
+        } else {
+            tracing::debug!(
+                target: "bd_ffi::refresh",
+                op = "refresh",
+                pages = scan.pages,
+                anchor,
+                duration_ms = refresh_ms,
+                "refresh completed with no changes"
+            );
+        }
         Ok(json!({
+            "lazy": use_lazy,
+            "importedFromOneDriveDb": imported_from_onedrive_db,
+            "unloadedFolders": remaining_unloaded,
             "pages": scan.pages,
             "upserted": scan.upserted,
             "deleted": scan.deleted,
@@ -3167,7 +3698,10 @@ pub unsafe extern "C" fn bd_open(data_dir: *const c_char) -> *mut BdHandle {
             }
         }
     }))
-    .unwrap_or_else(|_| {
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_open", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
         set_last_error(Some("panic in bd_open".into()));
         std::ptr::null_mut()
     })
@@ -3177,11 +3711,15 @@ pub unsafe extern "C" fn bd_open(data_dir: *const c_char) -> *mut BdHandle {
 /// `handle` must come from `bd_open` and not be used afterwards.
 #[no_mangle]
 pub unsafe extern "C" fn bd_close(handle: *mut BdHandle) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !handle.is_null() {
             drop(Box::from_raw(handle));
         }
-    }));
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_close", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+    }
 }
 
 /// # Safety
@@ -3198,15 +3736,24 @@ pub unsafe extern "C" fn bd_call(handle: *mut BdHandle, request_json: *const c_c
         let bridge = &(*handle).0;
         to_c(bridge.call(request))
     }))
-    .unwrap_or_else(|_| to_c(r#"{"error":"panic in the engine","code":"internal"}"#.to_owned()))
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_call", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        to_c(r#"{"error":"panic in the engine","code":"internal"}"#.to_owned())
+    })
 }
 
 /// Creates a thread-safe cancellation token for [`bd_call_transfer`].
 /// Must be freed with [`bd_cancel_token_free`].
 #[no_mangle]
 pub extern "C" fn bd_cancel_token_new() -> *mut BdCancelToken {
-    std::panic::catch_unwind(|| Box::into_raw(Box::new(BdCancelToken(CancelToken::new()))))
-        .unwrap_or(std::ptr::null_mut())
+    std::panic::catch_unwind(|| Box::into_raw(Box::new(BdCancelToken(CancelToken::new())))).unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_cancel_token_new", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
 }
 
 /// Signals cancellation on `token`. Safe to call from any thread.
@@ -3215,11 +3762,15 @@ pub extern "C" fn bd_cancel_token_new() -> *mut BdCancelToken {
 /// `token` must be null or a valid pointer returned by [`bd_cancel_token_new`] that has not been freed.
 #[no_mangle]
 pub unsafe extern "C" fn bd_cancel(token: *mut BdCancelToken) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !token.is_null() {
             (*token).0.cancel();
         }
-    }));
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_cancel", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+    }
 }
 
 /// Releases a cancellation token created by [`bd_cancel_token_new`].
@@ -3229,11 +3780,15 @@ pub unsafe extern "C" fn bd_cancel(token: *mut BdCancelToken) {
 /// after all calls to [`bd_cancel`] on it have completed.
 #[no_mangle]
 pub unsafe extern "C" fn bd_cancel_token_free(token: *mut BdCancelToken) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !token.is_null() {
             drop(Box::from_raw(token));
         }
-    }));
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_cancel_token_free", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+    }
 }
 
 /// Runs a transfer operation (`fetch`, `create_file`, `replace`, or any other op)
@@ -3277,18 +3832,27 @@ pub unsafe extern "C" fn bd_call_transfer(
         let progress_ref = cb_closure.as_ref().map(|f| f as TransferProgress<'_>);
         to_c(bridge.call_transfer(request, cancel.as_ref(), progress_ref))
     }))
-    .unwrap_or_else(|_| to_c(r#"{"error":"panic in the engine","code":"internal"}"#.to_owned()))
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_call_transfer", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        to_c(r#"{"error":"panic in the engine","code":"internal"}"#.to_owned())
+    })
 }
 
 /// # Safety
 /// `s` must come from `bd_call` or `bd_last_error`, and be released only once.
 #[no_mangle]
 pub unsafe extern "C" fn bd_string_free(s: *mut c_char) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !s.is_null() {
             drop(CString::from_raw(s));
         }
-    }));
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_string_free", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+    }
 }
 
 #[no_mangle]
@@ -3301,13 +3865,23 @@ pub extern "C" fn bd_last_error() -> *mut c_char {
             .unwrap_or_default();
         to_c(msg)
     })
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_last_error", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
 }
 
 /// Returns the primary File Provider domain ID (`"onedrive"`). Must be freed with `bd_string_free`.
 #[no_mangle]
 pub extern "C" fn bd_primary_domain_id() -> *mut c_char {
-    std::panic::catch_unwind(|| to_c(profiles::PRIMARY_DOMAIN_ID.to_owned())).unwrap_or(std::ptr::null_mut())
+    std::panic::catch_unwind(|| to_c(profiles::PRIMARY_DOMAIN_ID.to_owned())).unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_primary_domain_id", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
 }
 
 /// # Safety
@@ -3321,7 +3895,12 @@ pub unsafe extern "C" fn bd_domain_id_for_profile(data_dir: *const c_char) -> *m
         let dir = CStr::from_ptr(data_dir).to_string_lossy();
         to_c(profiles::domain_id(Path::new(dir.as_ref())))
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_domain_id_for_profile", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
 }
 
 /// # Safety
@@ -3341,7 +3920,12 @@ pub unsafe extern "C" fn bd_profile_dir_for_domain(root_dir: *const c_char, doma
         let path = profiles::dir_for_domain(Path::new(root.as_ref()), domain.as_ref());
         to_c(path.to_string_lossy().into_owned())
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_profile_dir_for_domain", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
 }
 
 /// # Safety
@@ -3356,7 +3940,92 @@ pub unsafe extern "C" fn bd_domain_default_display_name(domain_id: *const c_char
         };
         to_c(profiles::default_domain_display_name(domain.as_ref()))
     }))
-    .unwrap_or(std::ptr::null_mut())
+    .unwrap_or_else(|payload| {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        tracing::error!(target: "bd_ffi::panic", fn_name = "bd_domain_default_display_name", panic = %msg, "panic caught at FFI boundary");
+        bd_log::flush();
+        std::ptr::null_mut()
+    })
+}
+
+/// Initializes unified diagnostic logging for external runtimes (such as Swift on macOS).
+/// Idempotent: subsequent calls in the same process are no-ops.
+///
+/// # Safety
+/// `shared_data_dir` and `process_role` must be valid NUL-terminated UTF-8 C strings (or NULL).
+#[no_mangle]
+pub unsafe extern "C" fn bd_log_init(shared_data_dir: *const c_char, process_role: *const c_char) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if shared_data_dir.is_null() {
+            return;
+        }
+        // SAFETY: Caller guarantees non-null pointers are valid NUL-terminated UTF-8 strings.
+        let Ok(dir) = unsafe { CStr::from_ptr(shared_data_dir) }.to_str() else {
+            return;
+        };
+        let role = if process_role.is_null() {
+            "external"
+        } else {
+            // SAFETY: Caller guarantees non-null pointers are valid NUL-terminated UTF-8 strings.
+            match unsafe { CStr::from_ptr(process_role) }.to_str() {
+                Ok("app_daemon") => "app_daemon",
+                Ok("app_ui") => "app_ui",
+                Ok("fileprovider") => "fileprovider",
+                Ok("engine") => "engine",
+                Ok("helper") => "helper",
+                Ok("cli") => "cli",
+                _ => "external",
+            }
+        };
+        let default_spec = std::env::var("BETTERDRIVE_LOG").unwrap_or_else(|_| "info".to_owned());
+        bd_log::init(bd_log::LogConfig {
+            logs_dir: profiles::shared_dir(Path::new(dir)).join("logs"),
+            process: role,
+            version: env!("CARGO_PKG_VERSION"),
+            default_spec,
+            stderr: false,
+        });
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        eprintln!("BetterDrive: panic in bd_log_init: {msg}");
+    }
+}
+
+/// Emits one structured diagnostic event from an external runtime into BetterDrive's
+/// rotating JSONL and human `.log` files.
+///
+/// `level`: `0 = trace`, `1 = debug`, `2 = info`, `3 = warn`, `4 = error`.
+///
+/// # Safety
+/// All non-null string pointers must be valid NUL-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn bd_log_event(
+    level: u8,
+    target: *const c_char,
+    domain_id: *const c_char,
+    op_id: *const c_char,
+    message: *const c_char,
+    fields_json: *const c_char,
+) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let opt_str = |ptr: *const c_char| -> Option<&str> {
+            if ptr.is_null() {
+                None
+            } else {
+                // SAFETY: Caller guarantees non-null pointers are valid NUL-terminated UTF-8 strings.
+                unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+            }
+        };
+        let target = opt_str(target).unwrap_or("external");
+        let domain = opt_str(domain_id);
+        let op_id = opt_str(op_id);
+        let msg = opt_str(message).unwrap_or("");
+        let fields = opt_str(fields_json);
+        bd_log::emit_external(level, target, domain, op_id, msg, fields);
+    })) {
+        let msg = bd_log::crash::format_panic_payload(&*payload);
+        eprintln!("BetterDrive: panic in bd_log_event: {msg}");
+    }
 }
 
 #[cfg(test)]

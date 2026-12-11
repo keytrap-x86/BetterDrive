@@ -24,5 +24,13 @@
         <string>$(PRODUCT_BUNDLE_IDENTIFIER)-spks</string>
         <string>$(PRODUCT_BUNDLE_IDENTIFIER)-spki</string>
     </array>
+    <!-- Allow quitting the official OneDrive app via Apple Events during migration. -->
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+    <key>com.apple.security.temporary-exception.apple-events</key>
+    <array>
+        <string>com.microsoft.OneDrive</string>
+        <string>com.microsoft.OneDrive-mac</string>
+    </array>
 </dict>
 </plist>

@@ -34,6 +34,7 @@ impl MainView {
         let app_onedrive_stopped = app_state.migration.onedrive_stopped;
         let supports_migration = app_state.migration.supports_profile_migration;
         let found = app_state.migration.onedrive.clone();
+        let onedrive_running = found.as_ref().is_some_and(|f| f.running);
         let onedrive_active = found.as_ref().is_some_and(|f| f.running || f.autostart);
         let redirected = found.as_ref().map(|f| f.redirected.clone()).unwrap_or_default();
         let redirected_owners: Vec<String> = found
@@ -84,7 +85,11 @@ impl MainView {
 
         if onedrive_active {
             let detail_text = if app_onedrive_stopped {
-                t!("onedrive.restarted")
+                if onedrive_running {
+                    t!("onedrive.restarted")
+                } else {
+                    t!("onedrive.autostart_only")
+                }
             } else {
                 t!("onedrive.active")
             };
@@ -134,7 +139,11 @@ impl MainView {
                             })
                             .child(
                                 btn_secondary("overview-stop-onedrive")
-                                    .label(text(t!("onedrive.stop")))
+                                    .label(text(if app_onedrive_stopped && !onedrive_running {
+                                        t!("onedrive.disable_autostart")
+                                    } else {
+                                        t!("onedrive.stop")
+                                    }))
                                     .disabled_cursor(app_busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.app.update(cx, |s, cx| s.stop_onedrive(cx));

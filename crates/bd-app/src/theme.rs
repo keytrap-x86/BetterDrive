@@ -236,6 +236,7 @@ impl ButtonFills {
 /// Applies BetterDrive's complete Horizon Dusk theme and IBM Plex typography
 /// to `gpui-component`'s global [`Theme`].
 pub fn apply_theme(cx: &mut App) {
+    let effective_scale = crate::scale::current_effective_scale(cx);
     Theme::update(cx, |theme| {
         let dark = theme.is_dark();
         let t = Tokens::for_mode(dark);
@@ -243,6 +244,8 @@ pub fn apply_theme(cx: &mut App) {
 
         theme.font_family = Tokens::sans_font();
         theme.mono_font_family = Tokens::mono_font();
+        theme.font_size = px(crate::scale::rem_size_px(effective_scale));
+        theme.mono_font_size = px(crate::scale::mono_size_px(effective_scale));
         // Compact 4 px base radius keeps context-menu item hover pills crisp
         // (PopupMenu derives item hover rounding directly from `theme.radius`).
         theme.radius = px(4.);
