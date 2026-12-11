@@ -342,16 +342,16 @@ async fn run_cli(cli: &Cli, dir: &std::path::Path) -> Result<()> {
         } => {
             let folder = match folder {
                 Some(folder) => folder.clone(),
-                None => bd_mount::folder_path(&dir, &dirs::home_dir().context("the user's folder was not found")?),
+                None => bd_mount::folder_path(dir, &dirs::home_dir().context("the user's folder was not found")?),
             };
-            mount::run(&dir, &folder, *read_only, write_folder.as_deref()).await?;
+            mount::run(dir, &folder, *read_only, write_folder.as_deref()).await?;
         }
         #[cfg(any(windows, target_os = "linux"))]
         Command::Unmount { all } => {
             if *all {
-                mount::unmount_all(&dir)?;
+                mount::unmount_all(dir)?;
             } else {
-                mount::unmount(&dir)?;
+                mount::unmount(dir)?;
             }
         }
         #[cfg(not(any(windows, target_os = "linux")))]
