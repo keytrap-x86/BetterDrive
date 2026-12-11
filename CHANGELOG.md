@@ -3,6 +3,23 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.7.0]
+
+### Added
+- **Comprehensive diagnostic logging & Debug Bundle export**: Introduces `bd-log` dual-format rotating logs (AI-readable JSONL and human-readable `.log`), automatic secret redaction, crash persistence, macOS Swift logging bridge (`bd_log_init` / `bd_log_event`), deep instrumentation across engine/RPC/Graph/auth/store/OS adapters/migration, and an in-app **Debug Bundle** export action.
+- **Existing OneDrive / SharePoint folder import via local `.db`**: Reads local `SyncEngineDatabase.db` (including BLOB `syncTokenData`) to reconnect existing OneDrive/SharePoint folders in seconds with plain, non-technical UI copy.
+- **Windows 11 File Explorer address-bar status icon**: Registers `IStorageProviderStatusUISourceFactory` (`--status-ui-server`, offline strikethrough state) with the 3-lobe glossy BetterDrive cloud SVG icon.
+- **Background post-open Office placeholder hydration**: Hydrates cloud-opened Office documents in the background via a detached helper without blocking app startup.
+- **Workspace & folder UX improvements**: Adds a post-onboarding **Nom du dossier** / **Renommer** control in Overview → Folders & offline storage when a folder is disabled, shows total item count on space card hover, and replaces the gradient sidebar active highlight with a flat fill.
+
+### Fixed
+- **Windows resource usage & telemetry accuracy**: Eliminates CPU/RAM usage spikes, hardens long-path reconciliation, skips idle 3-second `drive_stats` full scans on no-op refreshes, and fixes sidebar telemetry metrics.
+- **Fail-closed OneDrive takeover reset & faster revert**: Neutralizes local OneDrive sync state fail-closed after in-place takeover so reverting to OneDrive never triggers mass cloud deletion prompts, and speeds up OneDrive revert.
+- **Folder name preservation & SyncRoot hygiene**: Preserves meaningful SharePoint/OneDrive folder names on takeover revert, prunes orphaned `BetterDrive!*` `SyncRootManager` registry keys, and stops background auto-refresh when a folder is disabled.
+- **Cloud Files & SharePoint compatibility**: Redirects open Explorer tabs before unregistering sync roots, adopts existing directories as on-demand placeholders, normalizes unhyphenated SharePoint list GUIDs, and serializes SharePoint `FetchLimit` as an `Edm.Int64` string.
+- **Profile creation cancellation**: Releases the engine bridge before removing a cancelled new-space profile directory so `+ → Cancel` cleanly reuses the slot.
+- **Live UI text zoom**: Syncs `Theme::font_size` and `Theme::mono_font_size` in `scale.rs` and `theme.rs` so Settings text zoom updates the window immediately without being reset by `Root::render`.
+
 ## [0.6.1]
 
 ### Added
