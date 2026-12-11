@@ -3,6 +3,12 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.7.1]
+
+### Fixed
+- **Automatic SQLite index self-healing & corruption recovery**: Detects `SQLITE_CORRUPT` / `SQLITE_NOTADB` errors (`StoreError::is_corrupt()`), automatically rebuilds secondary indexes (`REINDEX;` + `PRAGMA quick_check(1)`) and retries `apply_delta_page` with zero data loss, and falls back to quarantining an unrecoverable `state.db` (`.corrupt.<timestamp>`) and recreating a clean database on open or refresh.
+- **macOS background daemon backoff & lower idle resource usage**: Reduces `bd-mac-daemon` idle polling from 10 s to 60 s (`min_interval: 55`), adds per-account exponential error backoff (`30s → 60s → 120s → 300s`), closes idle SQLite `ReaderPool` and `refresh_provider` connections in `Bridge::shrink_memory()`, and runs a post-startup memory trim 3 s after window launch.
+
 ## [0.7.0]
 
 ### Added
