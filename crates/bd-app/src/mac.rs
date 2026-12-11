@@ -797,6 +797,25 @@ fn push_daemon_menu(summary: &str, alert: bool, paused: bool) {
     unsafe { (host.menu)(summary.as_ptr(), alert, paused) };
 }
 
+struct DaemonAccount {
+    dir: PathBuf,
+    domain: String,
+    bridge: bd_ffi::Bridge,
+    known_refusals: usize,
+    consecutive_errors: u32,
+    next_retry_at: Option<std::time::Instant>,
+    last_error: Option<String>,
+}
+
+const DAEMON_IDLE_POLL_SECS: u64 = 60;
+const DAEMON_REFRESH_MIN_INTERVAL_SECS: u64 = 55;
+const DAEMON_ERROR_BACKOFF_SECS: [u64; 4] = [30, 60, 120, 300];
+
+fn daemon_error_backoff_duration(consecutive_errors: u32) -> Duration {
+    let idx = (consecutive_errors.saturating_sub(1) as usize).min(DAEMON_ERROR_BACKOFF_SECS.len() - 1);
+    Duration::from_secs(DAEMON_ERROR_BACKOFF_SECS[idx])
+}
+
 fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
     // SAFETY: `host.data_dir` takes no arguments and returns an owned C string freed by `take`.
     let Some(root) = host_vtable()
@@ -808,7 +827,7 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
     init_mac_logging("app_daemon");
     bd_activity::open(&root);
 
-    let mut bridges: Vec<(PathBuf, String, bd_ffi::Bridge, usize)> = Vec::new();
+    let mut accounts: Vec<DaemonAccount> = Vec::new();
     let mut last_sync: Option<String> = None;
     let mut idle_ticks: u32 = 0;
 
@@ -831,8 +850,8 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
                 break;
             }
             if st.ui_open {
-                if !bridges.is_empty() {
-                    bridges.clear();
+                if !accounts.is_empty() {
+                    accounts.clear();
                     crate::reclaim_os_memory();
                 }
                 while st.ui_open && !st.stop {
@@ -856,32 +875,39 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
             .into_iter()
             .filter(|dir| bd_ffi::library::token_path(dir).exists())
             .collect();
-        bridges.retain(|(dir, _, _, _)| active_dirs.contains(dir));
+        accounts.retain(|acct| active_dirs.contains(&acct.dir));
         for dir in &active_dirs {
-            if !bridges.iter().any(|(d, _, _, _)| d == dir) {
+            if !accounts.iter().any(|acct| &acct.dir == dir) {
                 if let Ok(bridge) = bd_ffi::Bridge::open(dir) {
                     let domain = bd_ffi::profiles::domain_id(dir);
-                    let refusal_count = serde_json::from_str::<serde_json::Value>(&bridge.call(r#"{"op":"refusals"}"#))
-                        .ok()
-                        .and_then(|v| v["ok"].as_array().map(|a| a.len()))
-                        .unwrap_or(0);
-                    bridges.push((dir.clone(), domain, bridge, refusal_count));
+                    let known_refusals =
+                        serde_json::from_str::<serde_json::Value>(&bridge.call(r#"{"op":"refusals"}"#))
+                            .ok()
+                            .and_then(|v| v["ok"].as_array().map(|a| a.len()))
+                            .unwrap_or(0);
+                    accounts.push(DaemonAccount {
+                        dir: dir.clone(),
+                        domain,
+                        bridge,
+                        known_refusals,
+                        consecutive_errors: 0,
+                        next_retry_at: None,
+                        last_error: None,
+                    });
                 }
             }
         }
 
-        if toggle_pause && !bridges.is_empty() {
-            let currently_all_paused = bridges
-                .iter()
-                .all(|(dir, _, _, _)| bd_ffi::prefs::Prefs::load(dir).paused);
+        if toggle_pause && !accounts.is_empty() {
+            let currently_all_paused = accounts.iter().all(|acct| bd_ffi::prefs::Prefs::load(&acct.dir).paused);
             let next_paused = !currently_all_paused;
-            for (dir, domain, bridge, _) in &bridges {
-                let mut prefs = bd_ffi::prefs::Prefs::load(dir);
+            for acct in &accounts {
+                let mut prefs = bd_ffi::prefs::Prefs::load(&acct.dir);
                 prefs.paused = next_paused;
                 let req = serde_json::json!({ "op": "set_prefs", "prefs": prefs }).to_string();
-                let _ = bridge.call(&req);
+                let _ = acct.bridge.call(&req);
                 if let Some(host) = host_vtable() {
-                    let dom_c = c_string(domain);
+                    let dom_c = c_string(&acct.domain);
                     // SAFETY: `dom_c` is a valid NUL-terminated C string living through the call.
                     unsafe { (host.signal)(dom_c.as_ptr()) };
                 }
@@ -892,59 +918,79 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
         }
 
         let mut any_paused = false;
-        let mut all_paused = !bridges.is_empty();
+        let mut all_paused = !accounts.is_empty();
         let mut any_alert = false;
         let mut any_error: Option<String> = None;
         let mut did_work = false;
+        let now = std::time::Instant::now();
 
-        if bridges.is_empty() {
+        if accounts.is_empty() {
             push_daemon_menu(&t!("menu.not_connected"), false, false);
         } else {
-            for (dir, domain, bridge, known_refusals) in &mut bridges {
-                let prefs = bd_ffi::prefs::Prefs::load(dir);
+            for acct in &mut accounts {
+                let prefs = bd_ffi::prefs::Prefs::load(&acct.dir);
                 if prefs.paused {
                     any_paused = true;
-                    if *known_refusals > 0 {
+                    if acct.known_refusals > 0 {
                         any_alert = true;
                     }
                     continue;
                 }
                 all_paused = false;
-                let req = if force_refresh {
-                    r#"{"op":"refresh","min_interval":0}"#
+                let backing_off = !force_refresh && acct.next_retry_at.is_some_and(|until| now < until);
+                if backing_off {
+                    any_alert = true;
+                    if any_error.is_none() {
+                        any_error = acct.last_error.clone();
+                    }
                 } else {
-                    r#"{"op":"refresh","min_interval":8}"#
-                };
-                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&bridge.call(req)) {
-                    if let Some(ok) = reply.get("ok") {
-                        let skipped = ok["skipped"].as_bool().unwrap_or(false);
-                        if !skipped {
-                            did_work = true;
-                            let upserted = ok["upserted"].as_u64().unwrap_or(0);
-                            let deleted = ok["deleted"].as_u64().unwrap_or(0);
-                            if upserted > 0 || deleted > 0 {
-                                if let Some(host) = host_vtable() {
-                                    let dom_c = c_string(domain);
-                                    // SAFETY: `dom_c` is a valid NUL-terminated C string living through the call.
-                                    unsafe { (host.signal)(dom_c.as_ptr()) };
+                    let req = if force_refresh {
+                        r#"{"op":"refresh","min_interval":0}"#.to_owned()
+                    } else {
+                        format!(r#"{{"op":"refresh","min_interval":{DAEMON_REFRESH_MIN_INTERVAL_SECS}}}"#)
+                    };
+                    if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&acct.bridge.call(&req)) {
+                        if let Some(ok) = reply.get("ok") {
+                            acct.consecutive_errors = 0;
+                            acct.next_retry_at = None;
+                            acct.last_error = None;
+                            let skipped = ok["skipped"].as_bool().unwrap_or(false);
+                            if !skipped {
+                                did_work = true;
+                                let upserted = ok["upserted"].as_u64().unwrap_or(0);
+                                let deleted = ok["deleted"].as_u64().unwrap_or(0);
+                                if upserted > 0 || deleted > 0 {
+                                    if let Some(host) = host_vtable() {
+                                        let dom_c = c_string(&acct.domain);
+                                        // SAFETY: `dom_c` is a valid NUL-terminated C string living through the call.
+                                        unsafe { (host.signal)(dom_c.as_ptr()) };
+                                    }
                                 }
+                                last_sync = Some(chrono::Local::now().format("%H:%M").to_string());
                             }
-                            last_sync = Some(chrono::Local::now().format("%H:%M").to_string());
-                        }
-                    } else if let Some(err) = reply["error"].as_str() {
-                        any_alert = true;
-                        let code = reply["code"].as_str().unwrap_or_default();
-                        if code == "not_signed_in" {
-                            any_error = Some(t!("hero.session_expired").into_owned());
-                        } else if any_error.is_none() {
-                            any_error = Some(err.to_owned());
+                        } else if let Some(err) = reply["error"].as_str() {
+                            acct.consecutive_errors = acct.consecutive_errors.saturating_add(1);
+                            let delay = daemon_error_backoff_duration(acct.consecutive_errors);
+                            acct.next_retry_at = Some(now + delay);
+                            any_alert = true;
+                            let code = reply["code"].as_str().unwrap_or_default();
+                            let msg = if code == "not_signed_in" {
+                                t!("hero.session_expired").into_owned()
+                            } else {
+                                err.to_owned()
+                            };
+                            acct.last_error = Some(msg.clone());
+                            if any_error.is_none() {
+                                any_error = Some(msg);
+                            }
                         }
                     }
                 }
-                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&bridge.call(r#"{"op":"refusals"}"#)) {
+                if let Ok(reply) = serde_json::from_str::<serde_json::Value>(&acct.bridge.call(r#"{"op":"refusals"}"#))
+                {
                     if let Some(list) = reply["ok"].as_array() {
                         let count = list.len();
-                        if count > *known_refusals && settings.notify_refused {
+                        if count > acct.known_refusals && settings.notify_refused {
                             if let Some(host) = host_vtable() {
                                 let title = c_string(&t!("notify.refused_title"));
                                 let body = c_string(&t!("refusals.title", count = count));
@@ -952,13 +998,13 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
                                 unsafe { (host.notify)(title.as_ptr(), body.as_ptr()) };
                             }
                         }
-                        *known_refusals = count;
+                        acct.known_refusals = count;
                         if count > 0 {
                             any_alert = true;
                         }
                     }
                 }
-                bridge.shrink_memory();
+                acct.bridge.shrink_memory();
             }
 
             let live = bd_activity::live_snapshot();
@@ -984,18 +1030,18 @@ fn daemon_loop(control: Arc<(Mutex<DaemonState>, Condvar)>) {
         }
 
         idle_ticks = idle_ticks.wrapping_add(1);
-        if did_work || idle_ticks.is_multiple_of(6) {
+        if did_work || idle_ticks.is_multiple_of(3) {
             crate::reclaim_os_memory();
         }
 
-        // Sleep up to 10s (woken immediately by UI open/close, Refresh Now, Pause/Resume, or Quit).
+        // Sleep up to 60s (woken immediately by UI open/close, Refresh Now, Pause/Resume, or Quit).
         let (lock, cv) = &*control;
         let st = lock.lock().unwrap_or_else(|p| p.into_inner());
         if st.stop {
             break;
         }
         if !st.ui_open && !st.force_refresh && !st.toggle_pause {
-            let _ = cv.wait_timeout(st, Duration::from_secs(10));
+            let _ = cv.wait_timeout(st, Duration::from_secs(DAEMON_IDLE_POLL_SECS));
         }
     }
 }

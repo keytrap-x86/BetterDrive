@@ -173,14 +173,6 @@ impl ReaderPool {
             state.idle.clear();
         }
     }
-
-    fn shrink_memory(&self) {
-        if let Ok(state) = self.state.lock() {
-            for (_, provider) in &state.idle {
-                provider.store().shrink_memory();
-            }
-        }
-    }
 }
 
 struct ReaderGuard<'a> {
@@ -650,7 +642,20 @@ impl Bridge {
 
     /// Opens a bridge with an explicit [`bd_auth::policy::EnterprisePolicy`].
     pub fn open_with_policy(data_dir: &Path, policy: bd_auth::policy::EnterprisePolicy) -> Result<Self, String> {
-        let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;
+        let db_path = data_dir.join("state.db");
+        let store = match Store::open(&db_path) {
+            Ok(store) => store,
+            Err(err) if err.is_corrupt() => {
+                tracing::warn!(
+                    target: "bd_ffi::store",
+                    db = %db_path.display(),
+                    err = %err,
+                    "state.db corrupted at open; quarantining and recreating clean database"
+                );
+                Store::quarantine_and_recreate(&db_path).map_err(|e| e.to_string())?
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         let mut drive = store
             .list_drives()
             .map_err(|e| e.to_string())?
@@ -711,7 +716,6 @@ impl Bridge {
         if library::needs_sharepoint_scopes(data_dir) {
             auth = auth.with_required_scopes(SHAREPOINT_SCOPES);
         }
-        let db_path = data_dir.join("state.db");
         let active_drive = drive.unwrap_or(0);
         Ok(Self {
             inner: Mutex::new(inner),
@@ -788,7 +792,7 @@ impl Bridge {
         &self.policy
     }
 
-    /// Releases cached SQLite pages across all connections held by this bridge.
+    /// Releases cached SQLite pages and idle auxiliary connections held by this bridge.
     pub fn shrink_memory(&self) {
         if let Ok(inner) = self.inner.lock() {
             match &*inner {
@@ -797,10 +801,41 @@ impl Bridge {
                 Inner::Moving => {}
             }
         }
-        self.readers.shrink_memory();
+        self.readers.clear();
         if let Ok(mut refresh) = self.refresh_provider.lock() {
-            if let Some((_, provider)) = refresh.as_mut() {
-                provider.store().shrink_memory();
+            *refresh = None;
+        }
+    }
+
+    fn quarantine_corrupt_store(&self) {
+        self.readers.clear();
+        if let Ok(mut refresh) = self.refresh_provider.lock() {
+            *refresh = None;
+        }
+        let db_path = self.data_dir.join("state.db");
+        if let Ok(mut inner) = self.inner.lock() {
+            // Drop the live SQLite connection before renaming state.db / WAL / SHM sidecars.
+            *inner = Inner::Moving;
+            match Store::quarantine_and_recreate(&db_path) {
+                Ok(fresh) => {
+                    *inner = Inner::NoAccount(fresh);
+                    self.active_drive.store(0, Ordering::Release);
+                    self.account_checked_at_ms.store(0, Ordering::Release);
+                    self.invalidate_account_cache();
+                    tracing::warn!(
+                        target: "bd_ffi::store",
+                        db = %db_path.display(),
+                        "quarantined unrecoverable state.db; next refresh will re-bootstrap from cloud"
+                    );
+                }
+                Err(err) => {
+                    tracing::error!(
+                        target: "bd_ffi::store",
+                        db = %db_path.display(),
+                        err = %err,
+                        "failed to quarantine and recreate corrupt state.db"
+                    );
+                }
             }
         }
     }
@@ -2157,6 +2192,13 @@ impl Bridge {
             tell_remote_changes(&account, scan_provider, drive, before, scan.upserted, scan.deleted);
         }
         scan_provider.store().shrink_memory();
+        let anchor_result = scan.is_ok().then(|| scan_provider.anchor());
+        let is_store_corrupt = matches!(&scan, Err(bd_sync::SyncError::Store(err)) if err.is_corrupt());
+        if is_store_corrupt {
+            *cached_provider = None;
+            drop(cached_provider);
+            self.quarantine_corrupt_store();
+        }
         let scan = scan.map_err(|e| {
             if matches!(e, bd_sync::SyncError::Cancelled) {
                 return Failure::new("cancelled", "cancelled");
@@ -2169,7 +2211,9 @@ impl Bridge {
             }
             Failure::new("network", e)
         })?;
-        let anchor = scan_provider.anchor().map_err(provider_failure)?;
+        let anchor = anchor_result
+            .expect("anchor queried whenever scan succeeds")
+            .map_err(provider_failure)?;
         let refresh_ms = refresh_started.elapsed().as_millis() as u64;
         if scan.upserted > 0
             || scan.deleted > 0

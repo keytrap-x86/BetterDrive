@@ -20,6 +20,20 @@ pub enum StoreError {
     Cancelled,
 }
 
+impl StoreError {
+    /// True when SQLite reported a malformed database file or corrupted index/table B-tree.
+    pub fn is_corrupt(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                )
+        )
+    }
+}
+
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 const SCHEMA_VERSION: i64 = 17;
@@ -381,6 +395,62 @@ impl Store {
         let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
+    /// Rebuilds secondary SQLite indexes (`REINDEX`) and verifies basic B-tree integrity.
+    /// Returns `Ok(true)` when `PRAGMA quick_check(1)` passes after `REINDEX`.
+    pub fn try_repair_indexes(&mut self) -> Result<bool> {
+        let started = Instant::now();
+        tracing::warn!(target: "bd::store", "SQLite corruption detected; running REINDEX");
+        self.conn.execute_batch("REINDEX;")?;
+        let check: String = self.conn.query_row("PRAGMA quick_check(1);", [], |r| r.get(0))?;
+        let ok = check.eq_ignore_ascii_case("ok");
+        let duration_ms = started.elapsed().as_millis() as u64;
+        if ok {
+            tracing::info!(
+                target: "bd::store",
+                duration_ms,
+                "SQLite secondary indexes rebuilt cleanly"
+            );
+        } else {
+            tracing::warn!(
+                target: "bd::store",
+                duration_ms,
+                quick_check = %check,
+                "SQLite REINDEX completed but integrity check still failed"
+            );
+        }
+        Ok(ok)
+    }
+
+    /// Moves an unrecoverable SQLite database (and any `-wal`/`-shm` sidecars) aside with a
+    /// `.corrupt.<unix_secs>` suffix and initializes a clean replacement database at `path`.
+    pub fn quarantine_and_recreate(path: &Path) -> Result<Self> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state.db");
+        let mut moved = Vec::new();
+        for suffix in ["", "-wal", "-shm"] {
+            let mut src = path.as_os_str().to_os_string();
+            src.push(suffix);
+            let src_path = Path::new(&src);
+            let dst_name = format!("{file_name}{suffix}.corrupt.{ts}");
+            let dst_path = path.with_file_name(dst_name);
+            match std::fs::rename(src_path, &dst_path) {
+                Ok(()) => moved.push(dst_path.display().to_string()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+        }
+        tracing::warn!(
+            target: "bd::store",
+            db = %path.display(),
+            quarantined = ?moved,
+            "quarantined corrupted SQLite database and recreating clean store"
+        );
+        Self::open(path)
+    }
+
     pub fn upsert_account(&self, kind: AccountKind, tenant_id: Option<&str>, username: &str) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO accounts (kind, tenant_id, username) VALUES (?1, ?2, ?3)
@@ -436,7 +506,35 @@ impl Store {
 
     /// Writes a delta page and its cursor in a single transaction: after a hard
     /// stop we resume exactly at the next page, with no gap and no duplicate.
+    /// Automatically attempts a one-shot `REINDEX` repair if SQLite reports a
+    /// corrupted secondary index during upsert.
     pub fn apply_delta_page(
+        &mut self,
+        drive_id: i64,
+        changes: &[RemoteChange],
+        next_link: Option<&str>,
+        delta_link: Option<&str>,
+    ) -> Result<ApplyStats> {
+        match self.apply_delta_page_once(drive_id, changes, next_link, delta_link) {
+            Ok(stats) => Ok(stats),
+            Err(err) if err.is_corrupt() => {
+                tracing::warn!(
+                    target: "bd::store",
+                    drive_id,
+                    err = %err,
+                    "apply_delta_page hit SQLite corruption; attempting REINDEX recovery"
+                );
+                if matches!(self.try_repair_indexes(), Ok(true)) {
+                    self.apply_delta_page_once(drive_id, changes, next_link, delta_link)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn apply_delta_page_once(
         &mut self,
         drive_id: i64,
         changes: &[RemoteChange],
@@ -3406,5 +3504,63 @@ mod tests {
             s.next_delta_request(d).unwrap().as_deref(),
             Some("https://graph.microsoft.com/v1.0/delta?token=latest123")
         );
+    }
+
+    #[test]
+    fn store_error_detects_corrupt_sqlite_codes() {
+        let corrupt = StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some("database disk image is malformed".into()),
+        ));
+        assert!(corrupt.is_corrupt());
+
+        let not_db = StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOTADB),
+            Some("file is not a database".into()),
+        ));
+        assert!(not_db.is_corrupt());
+
+        let busy = StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ));
+        assert!(!busy.is_corrupt());
+    }
+
+    #[test]
+    fn try_repair_indexes_rebuilds_secondary_indexes_and_passes_quick_check() {
+        let mut s = Store::open_in_memory().unwrap();
+        let d = drive(&s);
+        s.apply_delta_page(
+            d,
+            &[
+                item("root", None, "root", true),
+                item("a", Some("root"), "a.txt", false),
+            ],
+            None,
+            Some("delta-1"),
+        )
+        .unwrap();
+        assert!(s.try_repair_indexes().unwrap());
+        assert_eq!(s.counts(d).unwrap().files, 1);
+    }
+
+    #[test]
+    fn quarantine_and_recreate_moves_corrupt_db_aside_and_opens_fresh_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        std::fs::write(&db_path, b"not a valid sqlite database file").unwrap();
+        std::fs::write(dir.path().join("state.db-wal"), b"garbage wal").unwrap();
+
+        let store = Store::quarantine_and_recreate(&db_path).unwrap();
+        assert_eq!(store.list_drives().unwrap().len(), 0);
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .collect();
+        assert!(entries.iter().any(|n| n.starts_with("state.db.corrupt.")));
+        assert!(entries.iter().any(|n| n.starts_with("state.db-wal.corrupt.")));
     }
 }

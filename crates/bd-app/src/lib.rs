@@ -946,6 +946,27 @@ pub fn run(host: Arc<dyn Host>, demo: bool) {
         }
         if !start_hidden {
             show_window(cx);
+            // Release one-shot startup allocations (bundled fonts, SQLite warm-up) shortly after first paint.
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let bridges: Vec<Arc<dyn crate::state::EngineClient>> = cx.update(|cx| {
+                    cx.global::<Shell>()
+                        .accounts
+                        .read(cx)
+                        .list
+                        .iter()
+                        .filter_map(|s| s.read(cx).bridge())
+                        .collect()
+                });
+                cx.background_spawn(async move {
+                    for bridge in bridges {
+                        bridge.shrink_memory();
+                    }
+                })
+                .await;
+                reclaim_os_memory();
+            })
+            .detach();
         } else {
             // Trim any one-shot startup allocations (SQLite migrations, settings load).
             cx.spawn(async move |cx: &mut AsyncApp| {
