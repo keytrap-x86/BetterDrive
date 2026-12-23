@@ -3,6 +3,11 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [0.7.2]
+
+### Fixed
+- On Windows, BetterDrive now keeps both versions when a local file has lost its sync history and differs from the OneDrive file of the same name. The OneDrive version keeps its original name, and the local changes appear in a conflict copy. Identical files sync without a duplicate.
+
 ## [0.7.1]
 
 ### Fixed
