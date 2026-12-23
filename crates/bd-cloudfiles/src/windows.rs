@@ -28,6 +28,7 @@ use crate::acl_win::{
 use crate::move_queue::{spawn_move_worker, MoveQueue, QueuedMove};
 use crate::pool::{DedupPool, EnqueueResult};
 use crate::swap_bases::{SwapBase, SwapBaseStore};
+use crate::unmarked::{matches_content, resolve_existing, UnmarkedResult};
 use crate::{
     chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, safe_entry_path, Entry,
     Presentation, Refreshed, ReplaceOutcome, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE,
@@ -2030,7 +2031,8 @@ fn reconcile_dir(
             };
             // Adopt an existing unmarked local directory that matches a remote folder
             // instead of failing placeholder creation with ERROR_ALREADY_EXISTS.
-            if entry.is_folder && std::fs::symlink_metadata(&local).is_ok_and(|m| m.is_dir()) {
+            let existing = std::fs::symlink_metadata(&local).ok();
+            if entry.is_folder && existing.as_ref().is_some_and(|m| m.is_dir()) {
                 match adopt_existing_dir_placeholder(&local, entry) {
                     Ok(on_demand) => {
                         apply_item_permissions(&local, entry, filter);
@@ -2050,13 +2052,15 @@ fn reconcile_dir(
             }
             // An existing unmarked local file (e.g. just written by Office's `ReplaceFileW`
             // atomic safe-save, or a file whose mark could not be written): never call
-            // `placeholder.create` over it. Adopt as in-sync only if BOTH size and
-            // QuickXorHash match OneDrive; otherwise leave it for `send_one` to upload.
-            if !entry.is_folder && std::fs::symlink_metadata(&local).is_ok() {
-                let hash_matches = std::fs::metadata(&local).is_ok_and(|m| m.is_file() && m.len() == entry.size)
-                    && !entry.version.is_empty()
-                    && bd_hash::hash_file(&local).ok().is_some_and(|h| h == entry.version);
-                if hash_matches {
+            // `placeholder.create` over it. Adopt empty pairs or files whose size
+            // and QuickXorHash match. Let the upload worker resolve the rest.
+            if let Some(meta) = existing.filter(|_| !entry.is_folder) {
+                let hash_matches = meta.is_file() && matches_content(&local, meta.len(), entry).unwrap_or(false);
+                if hash_matches
+                    && meta
+                        .modified()
+                        .is_ok_and(|at| file_snapshot(&local) == Some((meta.len(), at)))
+                {
                     match mark_file(&local, mark(entry)) {
                         Ok(()) => {
                             filter.record_swap_base(&local, &entry.id, &entry.version);
@@ -2816,6 +2820,11 @@ struct UploadOutcome {
     requeue: bool,
 }
 
+fn file_snapshot(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::symlink_metadata(path).ok().filter(|m| m.is_file())?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
 struct HydrationOutcome {
     path: PathBuf,
     requeue: bool,
@@ -3061,6 +3070,13 @@ impl WorkerContext {
 
     fn upload_unmarked(&self, path: PathBuf, parent_id: &str, name: &str, what: &str) -> UploadOutcome {
         let mut sent = Sent::default();
+        if self.source.stays_local_in(parent_id, name) {
+            return UploadOutcome {
+                path,
+                sent,
+                requeue: false,
+            };
+        }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             return UploadOutcome {
                 path,
@@ -3111,12 +3127,18 @@ impl WorkerContext {
                 };
             }
         }
-        let before_stat = std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok()));
-        let local_len = before_stat.map_or(meta.len(), |(len, _)| len);
+        let Some(before_stat) = file_snapshot(&path) else {
+            sent.wait_until(SETTLE);
+            return UploadOutcome {
+                path,
+                sent,
+                requeue: true,
+            };
+        };
+        let local_len = before_stat.0;
         let key = path_key(&path);
-        // Many programs save by writing a whole new file over the old
-        // one, which drops Windows' mark: the item is still the same
-        // for the source, so its content is replaced, not created twice.
+        // An atomic save can drop Windows' mark. A matching name alone
+        // doesn't tell us whether this file was based on that item.
         let same = match self.source.child(parent_id, name) {
             Ok(opt) => opt.filter(|e| !e.is_folder),
             Err(_) => {
@@ -3128,14 +3150,36 @@ impl WorkerContext {
                 };
             }
         };
-        // If an unmarked local file is byte-for-byte identical to the remote file
-        // (same size and QuickXorHash), adopt it in-place without re-uploading.
-        if let Some(old) = &same {
-            if !old.version.is_empty()
-                && local_len == old.size
-                && bd_hash::hash_file(&path).ok().is_some_and(|h| h == old.version)
-            {
-                match mark_file(&path, mark(old)) {
+        let (action, upload_res) = match same {
+            Some(old) => (
+                "replace",
+                resolve_existing(
+                    self.source.as_ref(),
+                    parent_id,
+                    &path,
+                    local_len,
+                    old,
+                    self.get_swap_base(&key),
+                ),
+            ),
+            None => (
+                "create_file",
+                self.source
+                    .create_file(parent_id, name, &path)
+                    .map(UnmarkedResult::Uploaded),
+            ),
+        };
+        match upload_res {
+            Ok(UnmarkedResult::Adopt(old)) => {
+                if file_snapshot(&path) != Some(before_stat) {
+                    sent.wait_until(SETTLE);
+                    return UploadOutcome {
+                        path,
+                        sent,
+                        requeue: true,
+                    };
+                }
+                match mark_file(&path, mark(&old)) {
                     Ok(()) => {
                         self.record_swap_base(&path, &old.id, &old.version);
                         tell_shell_item(path.clone());
@@ -3145,53 +3189,13 @@ impl WorkerContext {
                         self.stale.store(true, Ordering::SeqCst);
                     }
                 }
-                return UploadOutcome {
+                UploadOutcome {
                     path,
                     sent,
                     requeue: false,
-                };
+                }
             }
-        }
-        enum UnmarkedResult {
-            Created(Entry),
-            Replaced(ReplaceOutcome),
-        }
-        let (action, upload_res) = match same {
-            Some(old) => {
-                let Some(base) = self
-                    .get_swap_base(&key)
-                    .filter(|b| b.id == old.id && !b.base_version.is_empty())
-                else {
-                    self.source.refused(
-                        "replace",
-                        what,
-                        &SourceError::refused(
-                            "local file conflicts with an existing item on OneDrive (original base version unknown)",
-                        ),
-                    );
-                    sent.refused += 1;
-                    return UploadOutcome {
-                        path,
-                        sent,
-                        requeue: false,
-                    };
-                };
-                (
-                    "replace",
-                    self.source
-                        .replace(&base.id, &base.base_version, &path)
-                        .map(UnmarkedResult::Replaced),
-                )
-            }
-            None => (
-                "create_file",
-                self.source
-                    .create_file(parent_id, name, &path)
-                    .map(UnmarkedResult::Created),
-            ),
-        };
-        match upload_res {
-            Ok(UnmarkedResult::Created(entry)) | Ok(UnmarkedResult::Replaced(ReplaceOutcome::Replaced(entry))) => {
+            Ok(UnmarkedResult::Uploaded(entry)) => {
                 if !entry.version.is_empty() {
                     self.record_swap_base(&path, &entry.id, &entry.version);
                 } else {
@@ -3199,8 +3203,7 @@ impl WorkerContext {
                 }
                 // Guard against edits written while the upload was in flight:
                 // never mark in-sync if the file changed during upload.
-                let unchanged = before_stat.is_some()
-                    && std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
+                let unchanged = file_snapshot(&path) == Some(before_stat);
                 let new_mark = mark(&entry);
                 let converted = mark_file_state(&path, new_mark.clone(), unchanged);
                 if let Err(e) = converted {
@@ -3208,7 +3211,6 @@ impl WorkerContext {
                     self.stale.store(true, Ordering::SeqCst);
                 } else if unchanged {
                     tell_shell_item(path.clone());
-                    let local_len = before_stat.map_or(0, |(len, _)| len);
                     let is_pinned = std::fs::symlink_metadata(&path)
                         .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_PINNED != 0);
                     self.reconcile_server_rewrite(&path, name, local_len, &entry, &new_mark, is_pinned);
@@ -3232,10 +3234,8 @@ impl WorkerContext {
                     requeue: false,
                 }
             }
-            Ok(UnmarkedResult::Replaced(ReplaceOutcome::Conflicted { server, conflict })) => {
-                let unchanged = before_stat.is_some()
-                    && std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
-                self.reconcile_conflict_placeholder(path, &server, &conflict, true, unchanged)
+            Ok(UnmarkedResult::Conflicted { server, conflict }) => {
+                self.reconcile_conflict_placeholder(path, &server, &conflict, true, Some(before_stat))
             }
             Err(err) => {
                 if err.passing {
@@ -3288,7 +3288,7 @@ impl WorkerContext {
                 requeue: false,
             };
         }
-        let before_stat = std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok()));
+        let before_stat = file_snapshot(&path);
         match self.source.replace(id, version, &path) {
             Ok(ReplaceOutcome::Replaced(entry)) => {
                 if !entry.version.is_empty() {
@@ -3296,8 +3296,7 @@ impl WorkerContext {
                 } else {
                     self.clear_swap_base(&path_key(&path));
                 }
-                let unchanged = before_stat.is_some()
-                    && std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
+                let unchanged = before_stat.is_some() && file_snapshot(&path) == before_stat;
                 let new_mark = mark(&entry);
                 let updated = with_mark(&path, |placeholder| {
                     let opts = if unchanged {
@@ -3333,9 +3332,7 @@ impl WorkerContext {
                 }
             }
             Ok(ReplaceOutcome::Conflicted { server, conflict }) => {
-                let unchanged = before_stat.is_some()
-                    && std::fs::metadata(&path).ok().map(|m| (m.len(), m.modified().ok())) == before_stat;
-                self.reconcile_conflict_placeholder(path, &server, &conflict, false, unchanged)
+                self.reconcile_conflict_placeholder(path, &server, &conflict, false, before_stat)
             }
             Err(err) => {
                 if err.passing {
@@ -3366,7 +3363,7 @@ impl WorkerContext {
         server: &Entry,
         conflict: &Entry,
         was_unmarked: bool,
-        unchanged: bool,
+        before_stat: Option<(u64, std::time::SystemTime)>,
     ) -> UploadOutcome {
         let mut sent = Sent::default();
         // Create the conflict-copy placeholder immediately in the same folder.
@@ -3391,7 +3388,7 @@ impl WorkerContext {
         }
         // If newer edits landed while the conflict copy was uploading, keep the file
         // dirty so the next pass preserves them instead of discarding them.
-        if !unchanged {
+        if before_stat.is_none() || file_snapshot(&path) != before_stat || has_office_lock_file(&path) {
             if let Some(parent) = path.parent() {
                 tell_shell(parent.to_owned());
             }
@@ -3417,30 +3414,45 @@ impl WorkerContext {
             };
             prepared.and_then(|()| update_pinned(&path, server, &server_mark, self))
         } else {
-            let prepared = if was_unmarked {
-                mark_file_state(&path, server_mark.clone(), true)
-            } else {
-                Ok(())
-            };
-            prepared.and_then(|()| {
-                let _ro = WritableFileGuard::acquire(&path);
-                Placeholder::options()
-                    .write_access()
-                    .exclusive()
-                    .open(&path)
-                    .and_then(|mut placeholder| {
-                        let opts = UpdateOptions::default()
-                            .metadata(metadata(server))
-                            .blob(&server_mark)
-                            .dehydrate()
-                            .mark_in_sync();
-                        placeholder.update(opts, None).map(|_| ())
-                    })
-                    .map_err(|e| e.to_string())
-            })
+            let _ro = WritableFileGuard::acquire(&path);
+            Placeholder::options()
+                .write_access()
+                .exclusive()
+                .open(&path)
+                .and_then(|mut placeholder| {
+                    let opts = UpdateOptions::default()
+                        .metadata(metadata(server))
+                        .blob(&server_mark)
+                        .mark_in_sync();
+                    let opts = if was_unmarked {
+                        // Never stamp resident local bytes with the server version
+                        // and then try to reacquire the file to discard them.
+                        let convert = ConvertOptions::default()
+                            .blob(server_mark.clone())
+                            .mark_in_sync()
+                            .dehydrate();
+                        placeholder.convert_to_placeholder(convert, None)?;
+                        opts.update_if_in_sync()
+                    } else {
+                        opts.dehydrate()
+                    };
+                    placeholder.update(opts, None).map(|_| ())
+                })
+                .map_err(|e| e.to_string())
         };
         match aligned {
             Ok(()) => {
+                if was_unmarked {
+                    bd_activity::log_info(
+                        "sync",
+                        &self.folder_label(),
+                        format!(
+                            "Kept the OneDrive version of “{}” and saved local changes as “{}”",
+                            self.rel_what(&path),
+                            conflict.name
+                        ),
+                    );
+                }
                 if !server.version.is_empty() {
                     self.record_swap_base(&path, &server.id, &server.version);
                 } else {
@@ -5651,7 +5663,7 @@ mod tests {
     }
 
     #[test]
-    fn send_one_fails_closed_on_untracked_collision_with_differing_content() {
+    fn send_one_keeps_untracked_collision_local_when_source_denies_replacement() {
         let dir = temp_test_dir("send-one-untracked-collision");
         let local_bytes = b"untracked local content";
         let file = make_settled_temp_file(&dir, "doc.txt", local_bytes);
@@ -5661,7 +5673,10 @@ mod tests {
         assert_eq!(send_and_wait(&filter, &file).refused, 1);
         assert!(source.replace_calls.lock().unwrap().is_empty());
         assert!(source.create_calls.lock().unwrap().is_empty());
-        assert_eq!(source.refused_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            *source.refused_calls.lock().unwrap(),
+            [("replace".into(), "doc.txt".into(), "read-only".into())]
+        );
         assert_eq!(std::fs::read(&file).unwrap(), local_bytes);
 
         let _ = std::fs::remove_dir_all(&dir);

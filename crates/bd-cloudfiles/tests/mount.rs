@@ -208,8 +208,20 @@ impl Source for Memory {
         Ok(entry)
     }
 
-    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, SourceError> {
+    fn check_replace(&self, id: &str) -> Result<(), SourceError> {
+        self.allowed(id)
+    }
+
+    fn check_create(&self, parent_id: &str, name: &str) -> Result<(), SourceError> {
         self.allowed(parent_id)?;
+        if self.child(parent_id, name).unwrap().is_some() {
+            return Err(SourceError::new("name_taken", "already exists", false));
+        }
+        Ok(())
+    }
+
+    fn create_file(&self, parent_id: &str, name: &str, content: &Path) -> Result<Entry, SourceError> {
+        self.check_create(parent_id, name)?;
         let bytes = std::fs::read(content).map_err(|e| SourceError::new("internal", e.to_string(), true))?;
         let id: &'static str = Box::leak(format!("f-{name}").into_boxed_str());
         let entry = file(id, name, bytes.len(), "v1");
@@ -770,6 +782,40 @@ try {
             "conflict copy should hydrate to local conflict edit: {text:?}"
         );
     }
+
+    // A restart or folder import can expose a plain local file and a
+    // same-name OneDrive item before the first reconciliation.
+    let (ok, text) = act(&write(r"Papers\TBSettings.db", "local"));
+    assert!(ok, "writing unmarked database failed: {text}");
+    source.children.lock().unwrap().get_mut("d-docs").unwrap().push(file(
+        "f-settings",
+        "TBSettings.db",
+        5,
+        "remote-settings",
+    ));
+    source.contents.lock().unwrap().insert("f-settings", b"cloud".to_vec());
+    source.writable.lock().unwrap().push("f-settings");
+    let copy = bd_model::names::conflict_name("TBSettings.db", &bd_model::names::computer_name(), 1);
+    wait_for(&format!("create_file d-docs/{copy}"));
+    assert_eq!(source.content("f-settings"), b"cloud");
+    assert_eq!(source.content(&format!("f-{copy}")), b"local");
+    let papers = root.join("Papers");
+    assert!(bd_cloudfiles::is_placeholder_in_sync(&papers.join("TBSettings.db")));
+    assert!(bd_cloudfiles::is_placeholder_in_sync(&papers.join(&copy)));
+    let before = source.log.lock().unwrap().len();
+    assert_eq!(mounted.refresh().unwrap().skipped, 0);
+    mounted.send_local_changes();
+    assert_eq!(source.log.lock().unwrap().len(), before, "duplicate conflict upload");
+    copy_out(
+        &root,
+        &out,
+        &[
+            (r"Papers\TBSettings.db", "server.db"),
+            (&format!(r"Papers\{copy}"), "local.db"),
+        ],
+    );
+    assert_eq!(std::fs::read(out.join("server.db")).unwrap(), b"cloud");
+    assert_eq!(std::fs::read(out.join("local.db")).unwrap(), b"local");
 
     drop(mounted);
 }

@@ -26,5 +26,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Shell",
 ] }
 
+[dev-dependencies]
+bd-hash.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

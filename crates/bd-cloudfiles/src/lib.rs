@@ -99,6 +99,8 @@ pub struct Presentation {
 pub(crate) mod move_queue;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod swap_bases;
+#[cfg(any(windows, test))]
+mod unmarked;
 pub use bd_adapter_core::pool;
 pub mod takeover;
 

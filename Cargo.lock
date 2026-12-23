@@ -812,6 +812,7 @@ dependencies = [
  "bd-model",
  "cloud-filter",
  "serde",
+ "tempfile",
  "tracing",
  "windows-sys 0.61.2",
 ]
