@@ -5,6 +5,9 @@
 ; For Windows on ARM (binaries built for aarch64-pc-windows-msvc):
 ;   ISCC /DAppVersion=0.1.0 /DArm64 /DBinDir=..\target\aarch64-pc-windows-msvc\release windows\installer.iss
 ;
+; Signed release build (Azure Artifact Signing via signtool.exe):
+;   ISCC /DAppVersion=0.1.0 /DSign "/Sazuresign=..." windows\installer.iss
+;
 ; Silent install, for Intune and other deployment tools:
 ;   BetterDrive-x.y.z-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ; Silent uninstall:
@@ -53,6 +56,10 @@ OutputBaseFilename=BetterDrive-{#AppVersion}-windows-x64-setup
 AppMutex=BetterDrive.Running
 CloseApplications=yes
 RestartApplications=no
+#ifdef Sign
+SignTool=azuresign
+SignedUninstaller=yes
+#endif
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"

@@ -637,6 +637,12 @@ pub trait Host: Send + Sync + 'static {
     fn update_file(&self) -> Option<&'static str> {
         None
     }
+    /// Verifies a downloaded update artifact before scheduling or launching
+    /// installation. Platforms with native code-signing checks (Windows) reject
+    /// and delete untrusted artifacts here before the app quits.
+    fn verify_update(&self, _file: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
     /// Installs a downloaded update and starts the new version. The app
     /// quits right after this returns `Ok`.
     fn install_update(&self, _file: &std::path::Path) -> Result<(), String> {
