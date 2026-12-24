@@ -72,19 +72,14 @@ impl AppState {
                         if bd_ffi::is_newer(&version, &current) {
                             let line = t!("status.update_available", version = version).into_owned();
                             // The file this copy can install by itself, with
-                            // the checksum its release publishes.
-                            let file = this.host.update_file().and_then(|ending| {
-                                let asset = release["assets"].as_array()?.iter().find(|a| {
-                                    a["name"]
-                                        .as_str()
-                                        .is_some_and(|name| name.to_lowercase().ends_with(ending))
-                                })?;
-                                Some((
-                                    asset["name"].as_str()?.to_owned(),
-                                    asset["url"].as_str()?.to_owned(),
-                                    asset["digest"].as_str()?.to_owned(),
-                                ))
-                            });
+                            // the checksum and detached Ed25519 signature its
+                            // release publishes. If the release lacks a `.sig`
+                            // asset, skip automatic installation and fall back
+                            // to manual notification.
+                            let file = this
+                                .host
+                                .update_file()
+                                .and_then(|ending| select_update_asset(&release, ending));
                             this.updates.new_version = Some(version.clone().into());
                             match file {
                                 Some(file) => this.install_update(version, file, asked, cx),
@@ -131,13 +126,7 @@ impl AppState {
 
     /// Downloads the new version, checks it, then installs it and restarts
     /// the app. Not asked for by a click: waits until nothing is in progress.
-    fn install_update(
-        &mut self,
-        version: String,
-        (name, url, digest): (String, String, String),
-        asked: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn install_update(&mut self, version: String, asset: UpdateAsset, asked: bool, cx: &mut Context<Self>) {
         let Some(bridge) = self.bridge.clone() else { return };
         if self.updates.updating {
             return;
@@ -147,7 +136,13 @@ impl AppState {
         self.updates.update_note = Some(Status::info(t!("status.update_downloading", version = version.clone())));
         cx.notify();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let request = json!({ "repo": crate::REPOSITORY, "name": name, "url": url, "digest": digest });
+            let request = json!({
+                "repo": crate::REPOSITORY,
+                "name": asset.name,
+                "url": asset.url,
+                "digest": asset.digest,
+                "sig_url": asset.sig_url,
+            });
             let downloaded = cx
                 .background_spawn(async move { call(bridge.as_ref(), "download_update", request) })
                 .await
@@ -216,4 +211,38 @@ impl AppState {
         })
         .detach();
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UpdateAsset {
+    pub(super) name: String,
+    pub(super) url: String,
+    pub(super) digest: String,
+    pub(super) sig_url: String,
+}
+
+/// Finds the release asset matching `ending` together with its detached
+/// `<name>.sig` Ed25519 signature asset. Returns `None` if either asset or
+/// required metadata is missing so callers fall back to manual notification.
+pub(super) fn select_update_asset(release: &serde_json::Value, ending: &str) -> Option<UpdateAsset> {
+    let assets = release["assets"].as_array()?;
+    let asset = assets.iter().find(|a| {
+        a["name"]
+            .as_str()
+            .is_some_and(|name| name.to_lowercase().ends_with(ending))
+    })?;
+    let name = asset["name"].as_str().filter(|s| !s.is_empty())?;
+    let url = asset["url"].as_str().filter(|s| !s.is_empty())?;
+    let digest = asset["digest"].as_str().filter(|s| !s.is_empty())?;
+    let sig_name = format!("{name}.sig");
+    let sig_asset = assets
+        .iter()
+        .find(|a| a["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&sig_name)))?;
+    let sig_url = sig_asset["url"].as_str().filter(|s| !s.is_empty())?;
+    Some(UpdateAsset {
+        name: name.to_owned(),
+        url: url.to_owned(),
+        digest: digest.to_owned(),
+        sig_url: sig_url.to_owned(),
+    })
 }
