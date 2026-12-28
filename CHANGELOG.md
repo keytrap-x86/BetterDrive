@@ -5,8 +5,14 @@ taken from this file.
 
 ## [Unreleased]
 
+## [0.8.0]
+
 ### Added
-- Windows users can move profile folders into BetterDrive at the end of setup or later from **Overview → Import folders**. When disk space is limited, **Progressive move** uploads and verifies one file at a time, removes each matching original only after confirmation and resumes after interruption. With more space, BetterDrive verifies the entire folder on OneDrive before removing originals. Changes at the old location stay there. You can restore the Windows location later.
+- **Windows folder import** lets you move Desktop, Documents, Pictures, Music, Videos and Downloads to BetterDrive. Choose folders during setup or use **Overview → Import folders** later. You can restore their Windows locations from the same screen.
+- **Progressive move** is selected automatically when there is too little space for a second local copy. BetterDrive uploads each file, reads it back from OneDrive and verifies its availability in BetterDrive before removing the unchanged original. The files are available on demand. Opening them requires a connection. Windows switches locations at the end.
+- **Recovery after interruption** resumes from saved progress. While a progressive move is running, both locations are accessible from the app. With enough space for a local copy, BetterDrive waits for the entire folder to sync before removing originals. New, changed and local-only items stay at the original location.
+
+Verification in progressive mode uses about one download in addition to the upload. Keep a separate backup of important files. [Read the Windows folder guide](https://github.com/keytrap-x86/BetterDrive/blob/v0.8.0/docs/windows-profile-folders.md).
 
 ## [0.7.2]
 
