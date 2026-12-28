@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
+#[cfg(windows)]
+mod native;
+
 struct Cloud {
     root: RemoteItem,
     items: RefCell<HashMap<String, RemoteItem>>,

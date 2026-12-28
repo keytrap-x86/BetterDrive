@@ -33,7 +33,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        Self::in_dir(tempfile::tempdir().unwrap())
+    }
+
+    fn in_dir(temp: tempfile::TempDir) -> Self {
         let home = temp.path().canonicalize().unwrap();
         let root = home.join("BetterDrive");
         let data = home.join("data");
