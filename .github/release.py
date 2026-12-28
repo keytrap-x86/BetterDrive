@@ -61,14 +61,23 @@ def release_id(repo, tag):
     return ids
 
 
+def release_assets(release):
+    remote = {a["name"]: a["digest"] for a in release["assets"] if a["state"] == "uploaded"}
+    require(len(remote) == len(release["assets"]), "duplicate or incomplete release files")
+    return remote
+
+
 def draft_assets(repo, tag, rid):
     require(rid, f"no CI draft for {tag}")
     release = api(repo, f"releases/{rid}")
     require(release["tag_name"] == tag and release["draft"] and not release["prerelease"],
             f"{tag} is not the expected draft")
-    remote = {a["name"]: a["digest"] for a in release["assets"] if a["state"] == "uploaded"}
-    require(len(remote) == len(release["assets"]), "duplicate or incomplete release files")
-    return remote
+    return release_assets(release)
+
+
+def require_immutability(repo):
+    require(api(repo, "immutable-releases").get("enabled") is True,
+            "enable release immutability before publishing")
 
 
 def names(files):
@@ -96,6 +105,7 @@ def prepare(repo, tag, sha, directory):
 def approved_run(repo, tag, sha):
     require(not os.environ.get("GITHUB_ACTIONS"), "publish only from the signing Mac")
     require(os.environ.get("CONFIRM_UPDATE_COMMIT") == sha, "confirm the full reviewed commit SHA")
+    require_immutability(repo)
     require(not output("git", "status", "--porcelain"), "the signing checkout must be clean")
     require(output("git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}") == sha,
             "local tag differs from the reviewed commit")
@@ -149,11 +159,15 @@ def publish(repo, tag, sha, mac_files):
         require(draft_assets(repo, tag, rid) == names(files), "draft changed during signing")
         subprocess.run(["gh", "release", "upload", tag, "--repo", repo, *extra], check=True)
         require(api(repo, f"commits/refs/tags/{tag}")["sha"] == sha, "release tag changed")
-        require(draft_assets(repo, tag, rid) == names({**files, **extra}), "final file mismatch")
+        expected_assets = names({**files, **extra})
+        require_immutability(repo)
+        require(draft_assets(repo, tag, rid) == expected_assets, "final file mismatch")
         # Use the verified draft ID, even if a different release appears for this tag.
         published = api(repo, f"releases/{rid}", "--method", "PATCH",
                         "-F", "draft=false", "-f", "make_latest=true")
-        require(not published["draft"] and published["tag_name"] == tag, "publication failed")
+        if (published["draft"] or published["tag_name"] != tag
+                or not published.get("immutable") or release_assets(published) != expected_assets):
+            raise SystemExit(f"WARNING: {tag} may be public. Inspect its files and immutability immediately.")
 
 
 def main(action, repo, version, *paths):

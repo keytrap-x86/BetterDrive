@@ -32,6 +32,8 @@ class ReleaseTest(unittest.TestCase):
         self.remote = release.names(release.assets(self.directory, VERSION))
         self.draft = True
         self.job = "success"
+        self.immutable = True
+        self.swap_at_publish = False
         self.signatures = 0
         self.uploads = 0
         self.skip_signature = self.swap_upload = False
@@ -56,6 +58,8 @@ class ReleaseTest(unittest.TestCase):
 
     def api(self, repo, path, *args):
         self.assertEqual(repo, REPO)
+        if path == "immutable-releases":
+            return {"enabled": self.immutable}
         if path == f"commits/refs/tags/{TAG}":
             return {"sha": SHA}
         if path == "branches/main":
@@ -72,7 +76,10 @@ class ReleaseTest(unittest.TestCase):
             self.assertIn("PATCH", args)
             self.assertIn("latest.json.sig", self.remote)
             self.draft = False
-        return {"draft": self.draft, "prerelease": False, "tag_name": TAG, "assets": [
+            if self.swap_at_publish:
+                self.remote["latest.json"] = "changed"
+        return {"draft": self.draft, "immutable": self.immutable and not self.draft,
+                "prerelease": False, "tag_name": TAG, "assets": [
             {"name": name, "digest": sha, "state": "uploaded"} for name, sha in self.remote.items()
         ]}
 
@@ -167,6 +174,17 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.publish()
         self.assertEqual(self.uploads, 0)
+
+    def test_requires_immutability_before_signing(self):
+        self.immutable = False
+        with self.assertRaisesRegex(SystemExit, "enable release immutability"):
+            self.publish()
+        self.assertEqual((self.signatures, self.uploads), (0, 0))
+
+    def test_concurrent_change_on_publication_raises_an_alert(self):
+        self.swap_at_publish = True
+        with self.assertRaisesRegex(SystemExit, "may be public"):
+            self.publish()
 
     def test_changed_upload_stays_draft(self):
         self.swap_upload = True

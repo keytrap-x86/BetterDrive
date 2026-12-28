@@ -119,7 +119,9 @@ the draft, and builds `latest.json`. This still relies on the integrity of
 the reviewed code, build environment and dependencies. Verify the version
 and commit in the macOS prompt before accepting. A Rust verifier checks
 the signatures and all four files before upload. The publisher then
-checks the entire draft again before publishing it. If interrupted after
+requires GitHub release immutability, checks the complete draft again, and
+verifies the published asset digests and immutable flag. The local GitHub CLI
+must be able to read the repository's release immutability setting. If interrupted after
 upload, inspect the draft and preserve verified files. Never overwrite a
 published version. Use a new version for corrections.
 
