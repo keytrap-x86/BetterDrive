@@ -55,9 +55,10 @@ impl AppState {
             }
             cx.notify();
         }
-        // `BD_VERSION=0.1.0` makes this copy take itself for an older one,
-        // to try an update without waiting for the next release.
-        let current = std::env::var("BD_VERSION").unwrap_or_else(|_| self.updates.version.to_string());
+        let current = self.updates.version.to_string();
+        // Development-only UI simulation. Install checks use the compiled version.
+        #[cfg(debug_assertions)]
+        let current = std::env::var("BD_VERSION").unwrap_or(current);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let reply = cx
                 .background_spawn(async move {
@@ -71,8 +72,7 @@ impl AppState {
                         let version = release["version"].as_str().unwrap_or_default().to_string();
                         if bd_ffi::is_newer(&version, &current) {
                             let line = t!("status.update_available", version = version).into_owned();
-                            // The file this copy can install by itself, with
-                            // the checksum its release publishes.
+                            // Select this platform's file from the verified manifest.
                             let file = this.host.update_file().and_then(|ending| {
                                 let asset = release["assets"].as_array()?.iter().find(|a| {
                                     a["name"]

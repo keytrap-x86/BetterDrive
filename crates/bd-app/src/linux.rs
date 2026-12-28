@@ -812,32 +812,34 @@ impl Host for LinuxHost {
         matches.then_some("-linux-x86_64.tar.gz")
     }
     fn install_update(&self, file: &std::path::Path) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+
         let installed_bin = dirs::home_dir()
             .map(|h| h.join(".local/bin/betterdrive-app"))
             .ok_or_else(|| t!("error.no_data_dir").into_owned())?;
-        let dir = file
-            .parent()
-            .ok_or_else(|| t!("error.no_data_dir").into_owned())?
-            .join("unpacked");
-        let _ = std::fs::remove_dir_all(&dir);
-        bd_model::private_fs::create_private_dir_all(&dir).map_err(|e| e.to_string())?;
+        // The download may have waited for transfers to finish. Feed tar the
+        // verified descriptor so a subsequent pathname swap cannot replace it.
+        let archive = bd_ffi::verify_staged_update(file)?;
+        let parent = file.parent().ok_or_else(|| t!("error.no_data_dir").into_owned())?;
+        let dir = tempfile::Builder::new()
+            .prefix("unpacked-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+            .map_err(|e| e.to_string())?;
         let run = |command: &mut std::process::Command| match command.status() {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => Err(format!("{command:?}: {status}")),
             Err(e) => Err(e.to_string()),
         };
-        let install_res = run(std::process::Command::new("tar")
+        run(std::process::Command::new("tar")
             .arg("-xzf")
-            .arg(file)
+            .arg("-")
             .arg("-C")
-            .arg(&dir))
-        .and_then(|()| {
-            run(std::process::Command::new("sh")
-                .arg(dir.join("BetterDrive").join("install.sh"))
-                .stdout(std::process::Stdio::null()))
-        });
-        let _ = std::fs::remove_dir_all(&dir);
-        install_res?;
+            .arg(dir.path())
+            .stdin(archive))?;
+        run(std::process::Command::new("sh")
+            .arg(dir.path().join("BetterDrive").join("install.sh"))
+            .stdout(std::process::Stdio::null()))?;
         // Wait for this process to exit cleanly (releasing FUSE & socket) before relaunching.
         // Uses strictly POSIX `sleep 1` (dash/ash compatible) and detaches via `setsid` if present.
         let pid = std::process::id().to_string();
@@ -1456,6 +1458,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn unsigned_update_is_rejected_before_unpacking() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = LinuxHost::serving(dir.path().to_owned(), false).unwrap();
+        let file = dir.path().join("BetterDrive-77.1.3-linux-x86_64.tar.gz");
+        std::fs::write(&file, b"untrusted bytes").unwrap();
+        let verification_error = bd_ffi::verify_staged_update(&file).unwrap_err();
+        assert_eq!(host.install_update(&file), Err(verification_error));
     }
 
     #[test]

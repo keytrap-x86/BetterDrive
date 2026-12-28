@@ -226,7 +226,7 @@ pub fn apply_update(parent_pid: u32, installer: &std::path::Path) {
     let Ok(canonical_file) = std::fs::canonicalize(installer) else {
         return;
     };
-    if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
+    if canonical_file.parent() != Some(canonical_dir.as_path()) || !canonical_file.is_file() {
         return;
     }
     if parent_pid != 0 {
@@ -245,6 +245,11 @@ pub fn apply_update(parent_pid: u32, installer: &std::path::Path) {
             return;
         }
     }
+    // The helper can also be started directly. Authenticate the staged file
+    // after waiting and hold its read-only sharing lock through CreateProcess.
+    let Ok(_installer_guard) = bd_ffi::verify_staged_update(&canonical_file) else {
+        return;
+    };
     let keep_autostart = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(RUN_KEY, KEY_READ)
         .and_then(|key| key.get_value::<String, _>(RUN_NAME))
@@ -926,8 +931,9 @@ impl Host for WindowsHost {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const DETACHED: u32 = 0x0000_0200; // CREATE_NEW_PROCESS_GROUP
-                                           // Spawn a helper instance of ourselves to wait on our PID and invoke the
-                                           // installer directly — no `cmd.exe` shell and no arbitrary sleep race.
+
+        // Report a changed or untrusted installer before the parent quits.
+        let _installer_guard = bd_ffi::verify_staged_update(file)?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         std::process::Command::new(exe)
             .arg(APPLY_UPDATE_FLAG)

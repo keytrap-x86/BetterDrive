@@ -74,13 +74,15 @@ BetterDrive's native desktop window is built with [GPUI](https://www.gpui.rs) an
 | Local disk usage & *Free up space* / *Download all* | ✅ | ✅ Instant index + Finder | ✅ |
 | Pause, exclusions, bandwidth limits, folder picker | ✅ | ✅ | ✅ |
 | Reversible OneDrive handoff & profile migration | ✅ Full (incl. Known Folders) | ✅ Quit + Login Items link | ✅ `onedrive` service |
-| Packaging & auto-updates | Per-user installer (`.exe`), SHA-256 self-update | Signed & notarized universal `.dmg` + Sparkle | `.deb` package & per-user `.tar.gz` self-update |
+| Packaging & auto-updates | Per-user installer (`.exe`), signed updates | Signed & notarized universal `.dmg` + Sparkle | Manual `.deb` & signed per-user `.tar.gz` updates |
 
 ---
 
 ## Install
 
-Download the latest build for your platform from the [GitHub Releases](https://github.com/keytrap-x86/BetterDrive/releases/latest) page. BetterDrive checks for and installs updates automatically afterwards.
+Download the latest build for your platform from the [GitHub Releases](https://github.com/keytrap-x86/BetterDrive/releases/latest) page. BetterDrive checks for updates automatically. Debian packages are updated manually.
+
+The Windows and Linux updater in this source tree verifies **both ML-DSA-65 and P-256** over the release manifest, then checks the downloaded file against its SHA-256 digest. The public keys are built into the app. Older releases through v0.8.0 only check the digest. For a first installation or fleet upgrade, verify the installer or archive separately using a trusted copy of the [offline verifier](mac/README.md#verify-a-windows-or-linux-download). Windows Authenticode signing is separate and still pending.
 
 | Your computer | File |
 | --- | --- |
@@ -137,6 +139,7 @@ The remote tree is enumerated once via Microsoft Graph's delta feed and stored i
 | `bd-sync` | Delta observer and two-way reconciliation engine |
 | `bd-activity` | Transfer journal, live log stream, and throughput counters |
 | `bd-provider` | OS-agnostic File Provider / Cloud Files / FUSE query layer |
+| `bd-update-signature` | Verification of both Windows and Linux update signatures |
 | `bd-ffi` | C ABI bridge, preferences, SharePoint link handling, and Office integration |
 | `bd-cloudfiles` | Windows Cloud Files API adapter (incl. atomic Office safe-save handling) |
 | `bd-fuse` | Linux on-demand FUSE filesystem adapter |
