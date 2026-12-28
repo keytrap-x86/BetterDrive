@@ -5,6 +5,13 @@ taken from this file.
 
 ## [Unreleased]
 
+## [0.8.1]
+
+### Security
+- **Windows and Linux updates now require two signatures.** Starting with 0.8.1, BetterDrive verifies both ML-DSA-65 and ECDSA P-256 signatures on the update manifest. It also checks the downloaded file against its signed SHA-256 digest just before installation. If either signature is missing or invalid, the update stops.
+- **First upgrade from 0.8.0 or earlier.** Older clients cannot verify these signatures themselves. For a managed rollout, [verify the package offline](https://github.com/keytrap-x86/BetterDrive/blob/v0.8.1/mac/README.md#verify-a-windows-or-linux-download) using a trusted copy of the verifier before deployment. This also covers the Debian package, which remains a manual install.
+- The release workflow checks the tagged build and its files before signing on the release Mac. Published files are locked against replacement. macOS continues to use Apple notarization and Sparkle.
+
 ## [0.8.0]
 
 ### Added

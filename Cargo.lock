@@ -730,7 +730,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bd-activity"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bd-model",
  "serde",
@@ -741,14 +741,14 @@ dependencies = [
 
 [[package]]
 name = "bd-adapter-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "bd-app"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bd-activity",
  "bd-auth",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "bd-auth"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "bd-cloudfiles"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bd-activity",
  "bd-adapter-core",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "bd-ffi"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "bd-fuse"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bd-adapter-core",
  "bd-hash",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "bd-graph"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-trait",
  "bd-activity",
@@ -893,14 +893,14 @@ dependencies = [
 
 [[package]]
 name = "bd-hash"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
 ]
 
 [[package]]
 name = "bd-log"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bd-model",
  "chrono",
@@ -913,14 +913,14 @@ dependencies = [
 
 [[package]]
 name = "bd-model"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "bd-mount"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bd-activity",
  "bd-adapter-core",
@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "bd-provider"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bd-graph",
  "bd-model",
@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "bd-store"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "bd-model",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "bd-sync"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "bd-update-signature"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "ml-dsa",
  "ring",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "betterdrive"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "bd-auth",
