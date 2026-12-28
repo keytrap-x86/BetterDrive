@@ -41,10 +41,17 @@ fn file(data_dir: &Path) -> std::path::PathBuf {
 impl Prefs {
     /// Missing or unreadable file: defaults.
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read(file(data_dir))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        Self::load_checked(data_dir).unwrap_or_default()
+    }
+
+    /// A migration must not silently bypass a user's exclusions if preferences
+    /// are corrupt or temporarily unreadable.
+    pub fn load_checked(data_dir: &Path) -> std::io::Result<Self> {
+        match std::fs::read(file(data_dir)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {

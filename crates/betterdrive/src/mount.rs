@@ -69,10 +69,24 @@ pub fn unmount(data_dir: &Path) -> Result<()> {
 
 /// Removes registrations for the main account and every additional account profile.
 pub fn unmount_all(root: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let journal = {
+        let journal = bd_ffi::known_folders::Journal::open(root)?;
+        if !journal.records().is_empty() {
+            return Err(anyhow!(
+                "Restore your Windows folders in BetterDrive before removing all registrations."
+            ));
+        }
+        journal
+    };
     let dirs = bd_ffi::profiles::all(root);
     let mut first_err: Option<anyhow::Error> = None;
     for dir in dirs {
-        if let Err(e) = bd_mount::unregister(&dir) {
+        #[cfg(windows)]
+        let result = bd_mount::unregister_with_journal(&dir, &journal);
+        #[cfg(not(windows))]
+        let result = bd_mount::unregister(&dir);
+        if let Err(e) = result {
             if first_err.is_none() {
                 first_err = Some(anyhow!("{}: {e}", dir.display()));
             }

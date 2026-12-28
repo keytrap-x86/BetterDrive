@@ -136,6 +136,8 @@ impl MountedHost {
         if enabled {
             return self.start_engine(icon);
         }
+        #[cfg(windows)]
+        let journal = crate::profile_import::disconnect_guard(&self.data_dir)?;
         let running = self
             .engine
             .lock()
@@ -145,6 +147,9 @@ impl MountedHost {
             engine.stop();
         }
         if bd_mount::is_registered(&self.data_dir) {
+            #[cfg(windows)]
+            bd_mount::unregister_with_journal(&self.data_dir, &journal)?;
+            #[cfg(not(windows))]
             bd_mount::unregister(&self.data_dir)?;
         }
         self.enabled.store(false, Ordering::Relaxed);
@@ -218,7 +223,6 @@ impl MountedHost {
         f(engine.as_ref())
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn is_engine_running(&self) -> bool {
         self.engine.lock().is_ok_and(|engine| engine.is_some())
     }

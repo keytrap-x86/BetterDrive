@@ -11,8 +11,16 @@
 mod engine;
 #[cfg(target_os = "linux")]
 pub use bd_fuse::ItemStatus;
+#[cfg(windows)]
+pub use engine::unregister_with_journal;
 #[cfg(any(windows, target_os = "linux"))]
 pub use engine::{is_registered, unregister, Config, Engine, Event, WriteFolder};
+
+/// Use exactly the same identity, permissions and timestamps as a directory refresh.
+#[cfg(windows)]
+pub fn publish_profile_placeholder(parent: &std::path::Path, item: bd_provider::Item) -> Result<(), String> {
+    bd_cloudfiles::publish_profile_placeholder(parent, &engine::entry_of(item, None))
+}
 
 /// Frees the disk space of the files of `folder` that are safely on OneDrive.
 /// Returns files and bytes freed.

@@ -27,6 +27,7 @@ mod onedrive_mac;
 pub(crate) mod onedrive_reset;
 #[cfg(windows)]
 mod onedrive_win;
+mod profile_import;
 pub(crate) mod scale;
 mod settings;
 pub(crate) mod sharepoint_discovery;
@@ -137,7 +138,8 @@ fn take_link(cx: &mut App) {
 }
 
 /// Helper modes of the Windows app. `--download-all <folder>` reads every
-/// file of the folder (which downloads it) and prints the bytes read;
+/// file of the folder and prints the bytes read. `--hydrate-profile` is the
+/// strict variant for restoring or resuming one recorded Windows folder.
 /// `--share`, `--copy-link`, `--manage-access`, `--view-online`, and
 /// `--version-history` are the entries of Explorer's context menu. True when
 /// this was such a call and the process should exit.
@@ -147,23 +149,43 @@ pub fn run_helper() -> bool {
     let flag = args.next().unwrap_or_default();
     let target = args.next().map(std::path::PathBuf::from);
     match flag.as_str() {
-        windows::DOWNLOAD_FLAG => {
+        windows::DOWNLOAD_FLAG | windows::HYDRATE_PROFILE_FLAG => {
             if let Some(folder) = target {
                 use std::io::Write as _;
-                let never = std::sync::atomic::AtomicBool::new(false);
+                use std::sync::atomic::{AtomicBool, Ordering};
+                let disconnected = AtomicBool::new(false);
+                let mut output = std::io::stdout().lock();
+                let mut report = |line: std::fmt::Arguments<'_>| {
+                    if !disconnected.load(Ordering::Relaxed) {
+                        if let Err(error) = writeln!(output, "{line}").and_then(|_| output.flush()) {
+                            tracing::debug!(%error, "stopping download helper after the parent closed its pipe");
+                            disconnected.store(true, Ordering::Relaxed);
+                        }
+                    }
+                };
                 let mut last = std::time::Instant::now()
                     .checked_sub(std::time::Duration::from_secs(1))
                     .unwrap_or_else(std::time::Instant::now);
-                let (_, bytes) = bd_mount::read_everything_with_progress(&folder, &never, |files, done_bytes, name| {
+                let progress = |files: u64, done_bytes: u64, name: &str| {
                     if last.elapsed() >= std::time::Duration::from_millis(120) {
                         last = std::time::Instant::now();
                         let clean = name.replace(['\t', '\r', '\n'], " ");
-                        println!("P\t{files}\t{done_bytes}\t{clean}");
-                        let _ = std::io::stdout().flush();
+                        report(format_args!("P\t{files}\t{done_bytes}\t{clean}"));
                     }
-                });
-                println!("D\t{bytes}");
-                let _ = std::io::stdout().flush();
+                };
+                let bytes = if flag == windows::HYDRATE_PROFILE_FLAG {
+                    match profile_import::hydrate_for_restore(&folder, &disconnected, progress) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            let clean = error.replace(['\t', '\r', '\n'], " ");
+                            report(format_args!("E\t{clean}"));
+                            return true;
+                        }
+                    }
+                } else {
+                    bd_mount::read_everything_with_progress(&folder, &disconnected, progress).1
+                };
+                report(format_args!("D\t{bytes}"));
             }
         }
         windows::APPLY_UPDATE_FLAG => {

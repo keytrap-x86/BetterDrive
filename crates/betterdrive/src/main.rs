@@ -256,6 +256,17 @@ async fn run_cli(cli: &Cli, dir: &std::path::Path) -> Result<()> {
     let env_layer = cli_layer.with_fallback(bd_auth::policy::load_env_policy());
     let policy = bd_auth::policy::resolve_from_layers(os_layer, env_layer, DEFAULT_CLIENT_ID)?;
 
+    #[cfg(windows)]
+    let _profile_guard = if matches!(cli.command, Command::Logout | Command::Login { .. }) {
+        let journal = bd_ffi::known_folders::Journal::open(dir)?;
+        if journal.protects(dir) {
+            anyhow::bail!("This account hosts Windows folders. Reconnect in BetterDrive or restore them before changing the account.");
+        }
+        Some(journal)
+    } else {
+        None
+    };
+
     match &cli.command {
         Command::Login { device_code, .. } => {
             let client_id = policy.client_id.as_str();

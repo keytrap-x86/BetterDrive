@@ -30,8 +30,8 @@ use crate::pool::{DedupPool, EnqueueResult};
 use crate::swap_bases::{SwapBase, SwapBaseStore};
 use crate::unmarked::{matches_content, resolve_existing, UnmarkedResult};
 use crate::{
-    chunks, mark, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared, safe_entry_path, Entry,
-    Presentation, Refreshed, ReplaceOutcome, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE,
+    chunks, mark, profile_conflict, read_mark, read_mark_locked, read_mark_read_only, read_mark_shared,
+    safe_entry_path, Entry, Presentation, Refreshed, ReplaceOutcome, Sent, Source, SourceError, Wakeup, CHUNK, SETTLE,
 };
 
 /// Custom state property ID registered on the Cloud Files sync root for the
@@ -1268,6 +1268,17 @@ pub fn is_placeholder_in_sync(path: &Path) -> bool {
     placeholder_info(path).is_some_and(|i| !i.blob().is_empty() && i.is_in_sync() && i.modified_data_size() == 0)
 }
 
+/// Read the identity and synchronization state from the same Cloud Files
+/// snapshot. A path, an empty queue, or an unmarked local file is insufficient.
+pub fn synced_identity(path: &Path) -> Option<(String, String)> {
+    let info = placeholder_info(path)?;
+    if !info.is_in_sync() || info.modified_data_size() != 0 {
+        return None;
+    }
+    let (id, version) = read_mark(info.blob())?;
+    (!id.is_empty()).then(|| (id.to_owned(), version.to_owned()))
+}
+
 /// Hydrates a dehydrated Cloud Files file placeholder on demand so its full bytes
 /// are cached locally and Explorer updates its icon from cloud to local in-sync.
 ///
@@ -1757,6 +1768,11 @@ fn reconcile_dir(
         let mut updated_items: Vec<PathBuf> = Vec::new();
         let source = filter.source.as_ref();
         let wanted = source.children(folder_id).map_err(Error::Source)?;
+        let protected = if same_path(dir, &filter.root) {
+            source.protected_root_folders().map_err(Error::Source)?
+        } else {
+            Vec::new()
+        };
         let by_id: HashMap<&str, &Entry> = wanted.iter().map(|e| (e.id.as_str(), e)).collect();
         let mut present = HashSet::new();
         let _dir_guard = WritableDirGuard::acquire(dir);
@@ -1791,6 +1807,14 @@ fn reconcile_dir(
             // neither rename the backup back over the replacement nor create a duplicate.
             if filter.is_swap_backup(id) || filter.source.stays_local(&item_name) {
                 present.insert(id.to_owned());
+                continue;
+            }
+            // Removing or renaming a redirected Desktop would strand the
+            // shell. Keep it available for explicit recovery by the user.
+            if profile_conflict(&protected, &item_name, Some(id), by_id.get(id).copied()) {
+                present.insert(id.to_owned());
+                filter.note(format!("kept Windows folder {} after a remote change", path.display()));
+                done.skipped += 1;
                 continue;
             }
             let Some(entry) = by_id.get(id).copied() else {
@@ -2016,6 +2040,12 @@ fn reconcile_dir(
             }
         }
         for entry in wanted.iter().filter(|e| !present.contains(&e.id)) {
+            // A different remote object can acquire the same name after a
+            // delete/recreate. Never adopt the local profile into that object.
+            if profile_conflict(&protected, &entry.name, None, Some(entry)) {
+                done.skipped += 1;
+                continue;
+            }
             // Never resurrect an item whose local deletion is still being sent to OneDrive.
             if filter.is_deleting(&entry.id) {
                 continue;
@@ -2039,6 +2069,12 @@ fn reconcile_dir(
                         updated_items.push(local.clone());
                         done.updated += 1;
                         if !on_demand {
+                            // A whole tree may have arrived in one rename. A
+                            // refresh can adopt it before the watcher sees it.
+                            if protected.iter().any(|(_, id)| id == &entry.id) {
+                                filter.enqueue_dirty_under(&local);
+                                filter.ctx.wake_local();
+                            }
                             subdirs.push((local, entry.id.clone(), false));
                         }
                         continue;
@@ -3852,6 +3888,15 @@ impl Filter {
                 .ok()
                 .flatten()
                 .filter(|e| e.is_folder);
+            if path.parent().is_some_and(|p| same_path(p, &self.root)) {
+                let Ok(bindings) = self.source.protected_root_folders() else {
+                    return Outcome::Wait(None);
+                };
+                if profile_conflict(&bindings, &name, None, existing.as_ref()) {
+                    self.note(format!("Windows folder {} no longer matches OneDrive", path.display()));
+                    return Outcome::Refused;
+                }
+            }
             if let Some(entry) = existing {
                 match adopt_existing_dir_placeholder(path, &entry) {
                     Ok(on_demand) => {
@@ -4129,7 +4174,7 @@ impl Filter {
                 }
                 Err(match err.code {
                     "locked" => CloudErrorKind::InUse,
-                    "access_denied" | "read_only" => CloudErrorKind::AccessDenied,
+                    "access_denied" | "read_only" | "profile_in_use" => CloudErrorKind::AccessDenied,
                     "network" | "not_signed_in" => CloudErrorKind::NetworkUnavailable,
                     _ => CloudErrorKind::NotSupported,
                 })
@@ -4581,6 +4626,42 @@ fn placeholder(entry: &Entry) -> PlaceholderCreateInfo {
         .mark_in_sync()
 }
 
+/// Publish only metadata for a server-confirmed profile import. A concurrent
+/// folder refresh may have won the race. Never overwrite, adopt a plain file,
+/// or turn an existing dirty placeholder into an in-sync one.
+pub fn publish_profile_placeholder(parent: &Path, entry: &Entry) -> Result<(), String> {
+    let path = crate::safe_entry_path(parent, entry).ok_or("unsafe profile name")?;
+    if bd_model::names::check_name(&entry.name).is_some()
+        || entry.id.is_empty()
+        || entry.id.starts_with("local:")
+        || entry.id.contains(['\n', '\r'])
+        || entry.version.contains(['\n', '\r'])
+        || mark(entry).len() > 4096
+    {
+        return Err("invalid profile item".into());
+    }
+    let matches = || {
+        synced_identity(&path)
+            .is_some_and(|(id, version)| id == entry.id && (entry.is_folder || version == entry.version))
+    };
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) if matches() => return Ok(()),
+        Ok(_) => return Err("a different item is present".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let info = placeholder(entry);
+    // Every child in the import will be materialized explicitly.
+    let info = if entry.is_folder { info.has_no_children() } else { info };
+    if let Err(e) = info.create(parent) {
+        if !matches() {
+            return Err(e.to_string());
+        }
+    }
+    tell_shell_item(path);
+    Ok(())
+}
+
 impl SyncFilter for Filter {
     fn fetch_placeholders(
         &self,
@@ -4605,8 +4686,19 @@ impl SyncFilter for Filter {
             );
             CloudErrorKind::NetworkUnavailable
         })?;
+        let protected = if id == self.root_id {
+            self.source
+                .protected_root_folders()
+                .map_err(|_| CloudErrorKind::NetworkUnavailable)?
+        } else {
+            Vec::new()
+        };
         let mut safe_entries = Vec::with_capacity(entries.len());
         for entry in entries {
+            if profile_conflict(&protected, &entry.name, None, Some(&entry)) {
+                self.note(format!("kept Windows folder after a remote change to {}", entry.name));
+                continue;
+            }
             if bd_model::names::is_safe_filename(&entry.name) {
                 safe_entries.push(entry);
             } else {
@@ -4644,6 +4736,10 @@ impl SyncFilter for Filter {
                                 Ok(on_demand) => {
                                     apply_item_permissions(&child_path, entry, self);
                                     if !on_demand {
+                                        if protected.iter().any(|(_, id)| id == &entry.id) {
+                                            self.enqueue_dirty_under(&child_path);
+                                            self.ctx.wake_local();
+                                        }
                                         self.ctx.stale.store(true, Ordering::SeqCst);
                                     }
                                     tell_shell_item(child_path);
@@ -4875,7 +4971,9 @@ impl SyncFilter for Filter {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let source_name = Self::name_of(&request);
-                if self.source.stays_local(&name) || is_atomic_swap_backup(&source_name, &name) {
+                if !info.is_directory()
+                    && (self.source.stays_local(&name) || is_atomic_swap_backup(&source_name, &name))
+                {
                     // Atomic safe-save (`ReplaceFileW` / Office) renames the existing
                     // placeholder to a temporary backup name before putting the new file
                     // in place and deleting the backup. Allow locally without renaming on

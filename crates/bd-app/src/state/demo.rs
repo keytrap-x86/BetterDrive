@@ -225,6 +225,7 @@ impl AppState {
                 unseen_crash: None,
             },
             migration: MigrationState {
+                profiles: Default::default(),
                 onedrive_refresh: OneDriveRefreshGate::default(),
                 onedrive: Some(OneDriveFound {
                     running: true,

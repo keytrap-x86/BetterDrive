@@ -133,6 +133,16 @@ pub fn remove(data_dir: &Path) -> std::io::Result<()> {
             "the first account's folder holds the app's data",
         ));
     }
+    #[cfg(windows)]
+    let _guard = {
+        let journal = crate::known_folders::Journal::open(data_dir)?;
+        if journal.protects(data_dir) {
+            return Err(std::io::Error::other(
+                "Restore the account's Windows folders before removing it.",
+            ));
+        }
+        journal
+    };
     std::fs::remove_dir_all(data_dir)
 }
 

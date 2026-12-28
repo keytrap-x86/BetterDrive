@@ -63,6 +63,8 @@ en.LaunchAtSignIn=Start BetterDrive when I sign in to Windows
 fr.LaunchAtSignIn=Lancer BetterDrive à l'ouverture de session Windows
 en.DesktopShortcut=Create a desktop shortcut
 fr.DesktopShortcut=Créer un raccourci sur le bureau
+en.RestoreFoldersFirst=Finish any folder import and restore your Windows folders in BetterDrive before uninstalling. Open Overview, then Import folders.
+fr.RestoreFoldersFirst=Terminez tout import en cours et restaurez vos dossiers Windows dans BetterDrive avant la désinstallation. Ouvrez Vue d’ensemble, puis Importer des dossiers.
 
 [Tasks]
 Name: "autostart"; Description: "{cm:LaunchAtSignIn}"
@@ -114,3 +116,33 @@ Filename: "{app}\betterdrive-cli.exe"; Parameters: "unmount --all"; Flags: runhi
 ; Reverts any active in-place OneDrive takeovers, restores migrated Known Folders,
 ; and restores OneDrive if BetterDrive stopped it.
 Filename: "{app}\BetterDrive.exe"; Parameters: "--restore-on-uninstall"; Flags: runhidden; RunOnceId: "RestoreOnUninstall"
+
+[Code]
+var
+  ProfileGuard: TFileStream;
+
+function InitializeUninstall(): Boolean;
+var
+  DataDir: String;
+begin
+  DataDir := ExpandConstant('{localappdata}\BetterDrive\');
+  Result := True;
+  if DirExists(DataDir) then begin
+    try
+      { fmCreate opens this empty lock file exclusively. A running import
+        already has it open. Do not remove the provider during a switch. }
+      ProfileGuard := TFileStream.Create(DataDir + 'profile-install.lock', $FFFF);
+      Result := not FileExists(DataDir + 'profile-folders.json');
+    except
+      Result := False;
+    end;
+    if not Result then
+      SuppressibleMsgBox(CustomMessage('RestoreFoldersFirst'), mbError, MB_OK, IDOK);
+  end;
+end;
+
+procedure DeinitializeUninstall();
+begin
+  if ProfileGuard <> nil then
+    ProfileGuard.Free;
+end;

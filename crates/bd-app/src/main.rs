@@ -15,6 +15,7 @@ fn resolve_process_role(demo: bool) -> &'static str {
     if matches!(
         first_arg.as_str(),
         "--download-all"
+            | "--hydrate-profile"
             | "--apply-update"
             | "--release-links"
             | "--restore-on-uninstall"

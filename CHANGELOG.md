@@ -3,6 +3,11 @@
 What changed in each version of BetterDrive. The release notes on GitHub are
 taken from this file.
 
+## [Unreleased]
+
+### Added
+- Windows users can move profile folders into BetterDrive at the end of setup or later from **Overview → Import folders**. When disk space is limited, **Progressive move** uploads and verifies one file at a time, removes each matching original only after confirmation and resumes after interruption. With more space, BetterDrive verifies the entire folder on OneDrive before removing originals. Changes at the old location stay there. You can restore the Windows location later.
+
 ## [0.7.2]
 
 ### Fixed

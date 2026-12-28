@@ -9,6 +9,7 @@ mod migration_match;
 mod migration_ops;
 mod migration_pipeline;
 mod polling;
+pub(crate) mod profiles;
 mod storage;
 mod sync;
 mod transfers;
@@ -48,12 +49,12 @@ pub use migration_match::{
 pub(crate) use migration_pipeline::{
     run_migration_pipeline, MigrationRunConfig, MigrationRunOutcome, MigrationTargetSpec,
 };
-pub(crate) use types::group_thousands_in_locale;
 pub(crate) use types::{activity_changed, task_belongs_to_account, SharedGlobalSnapshot};
 pub use types::{
     format_profile_folders, group_thousands, human_size, Account, DiskUsage, DownloadCheck, DownloadEstimate,
     FolderList, Refusal, SetupChoices, Status, SyncOverview, TopFolder,
 };
+pub(crate) use types::{group_thousands_in_locale, profile_folder_label};
 
 use types::{refusal_sig, OneDriveRefreshGate};
 
@@ -171,6 +172,7 @@ pub struct UpdateState {
 
 /// OneDrive detection, in-place takeover, profile folder migration, and setup choices.
 pub struct MigrationState {
+    pub(crate) profiles: profiles::ProfileState,
     /// The official OneDrive app, as found at launch and after each change.
     pub onedrive: Option<OneDriveFound>,
     /// Single-flight gate and generation counter for background OneDrive status probes.
@@ -242,6 +244,8 @@ impl AppState {
             }
         }
         let shared_dir = data_dir.as_deref().ok().map(bd_ffi::profiles::shared_dir);
+        let profile_recovery =
+            host.profile_import().is_some() && data_dir.as_deref().is_ok_and(bd_ffi::known_folders::needs_recovery);
         let unseen_crash = (!secondary)
             .then(|| {
                 let logs_dir = bd_log::logs_dir().or_else(|| shared_dir.as_ref().map(|d| d.join("logs")))?;
@@ -336,6 +340,10 @@ impl AppState {
                 unseen_crash,
             },
             migration: MigrationState {
+                profiles: profiles::ProfileState {
+                    recovery: profile_recovery,
+                    ..Default::default()
+                },
                 onedrive: None,
                 onedrive_refresh: OneDriveRefreshGate::default(),
                 onedrive_stopped: host.onedrive_stopped(),
@@ -369,7 +377,7 @@ impl AppState {
             }
         }
         // Someone who already uses the app is not asked to set it up again.
-        if !this.settings.onboarded && this.sync.folder_enabled == Some(true) {
+        if !this.settings.onboarded && (this.sync.folder_enabled == Some(true) || profile_recovery) {
             this.settings.onboarded = true;
             this.settings.save();
         }

@@ -48,6 +48,7 @@ pub(super) fn update_check_delay(base: Duration, max_jitter: Duration) -> Durati
 }
 
 pub(super) fn spawn_initial_loops(state: &mut AppState, cx: &mut Context<AppState>) {
+    state.resume_profile_moves(cx);
     let secondary = state.auth.secondary;
     let host = state.host.clone();
     let manual_updates = state.host.manual_updates();

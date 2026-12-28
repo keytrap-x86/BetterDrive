@@ -22,6 +22,29 @@ pub fn safe_entry_path(dir: &std::path::Path, entry: &Entry) -> Option<std::path
     bd_model::names::is_safe_filename(&entry.name).then(|| dir.join(&entry.name))
 }
 
+/// A redirected shell path and its remote folder ID must travel together.
+/// Check both ends of a rename, including a different item moving *into*
+/// the protected name. A new local directory may not have a placeholder yet.
+#[cfg(any(windows, test))]
+fn profile_conflict(
+    bindings: &[(String, String)],
+    local_name: &str,
+    marked_id: Option<&str>,
+    remote: Option<&Entry>,
+) -> bool {
+    bindings.iter().any(|(name, id)| {
+        // All generated profile folder names are ASCII.
+        let at_path = name.eq_ignore_ascii_case(local_name);
+        let touches = at_path
+            || marked_id == Some(id)
+            || remote.is_some_and(|e| e.id == *id || name.eq_ignore_ascii_case(&e.name));
+        touches
+            && !(at_path
+                && marked_id.is_none_or(|mark| mark == id)
+                && remote.is_some_and(|e| e.is_folder && e.id == *id && e.name == *name))
+    })
+}
+
 /// What a placeholder remembers of its item: identifier, version, and compact
 /// metadata flags (`s` = shared, `r` = read-only, `l` = locked).
 pub fn mark(entry: &Entry) -> Vec<u8> {
@@ -109,16 +132,54 @@ mod acl_win;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use crate::acl_win::clear_all_readonly_state;
+pub use crate::acl_win::{clear_all_readonly_state, protect_profile_staging_dir};
 #[cfg(windows)]
 pub use crate::windows::{
     disk_usage, free_space, free_space_with_progress, hydrate_placeholder, is_placeholder_in_sync, is_registered,
-    mount, unregister, Error, Mount,
+    mount, publish_profile_placeholder, synced_identity, unregister, Error, Mount,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_bindings_cover_both_sides_of_remote_replacements_and_renames() {
+        let bindings = vec![("Desktop".to_owned(), "ours".to_owned())];
+        let mut entry = Entry {
+            id: "ours".into(),
+            name: "Desktop".into(),
+            is_folder: true,
+            size: 0,
+            modified: None,
+            version: String::new(),
+            hash: None,
+            shared: false,
+            read_only: false,
+            locked: false,
+            can_add: true,
+            can_edit: true,
+            can_delete: true,
+            writable: None,
+        };
+        assert!(!profile_conflict(&bindings, "Desktop", None, Some(&entry)));
+        assert!(!profile_conflict(&bindings, "Desktop", Some("ours"), Some(&entry)));
+        assert!(profile_conflict(&bindings, "Desktop", Some("ours"), None));
+        assert!(profile_conflict(&bindings, "Desktop", Some("other"), Some(&entry)));
+        assert!(profile_conflict(&bindings, "Elsewhere", Some("ours"), Some(&entry)));
+        entry.is_folder = false;
+        assert!(profile_conflict(&bindings, "Desktop", None, Some(&entry)));
+        entry.is_folder = true;
+        entry.name = "Renamed".into();
+        assert!(profile_conflict(&bindings, "Desktop", Some("ours"), Some(&entry)));
+        assert!(profile_conflict(&bindings, "Renamed", None, Some(&entry)));
+        entry.id = "other".into();
+        assert!(!profile_conflict(&bindings, "Renamed", None, Some(&entry)));
+        assert!(!profile_conflict(&bindings, "Renamed", Some("other"), None));
+        entry.name = "DESKTOP".into();
+        assert!(profile_conflict(&bindings, "Renamed", Some("other"), Some(&entry)));
+        assert!(profile_conflict(&bindings, "Desktop", None, Some(&entry)));
+    }
 
     #[test]
     fn a_mark_carries_the_identifier_and_the_version() {

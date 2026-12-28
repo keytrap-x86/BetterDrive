@@ -35,6 +35,7 @@ pub const BACKGROUND_FLAG: &str = "--background";
 /// Passed to a helper copy of the app: read every file of the folder that
 /// follows, which downloads them, then print the bytes read.
 pub const DOWNLOAD_FLAG: &str = "--download-all";
+pub const HYDRATE_PROFILE_FLAG: &str = "--hydrate-profile";
 /// Passed to a helper copy of the app: wait for the parent PID to exit, then
 /// launch the downloaded setup executable directly without any shell.
 pub const APPLY_UPDATE_FLAG: &str = "--apply-update";
@@ -313,7 +314,120 @@ impl WindowsHost {
     }
 }
 
+fn download_folder(
+    folder: &std::path::Path,
+    flag: &str,
+    cancel: &AtomicBool,
+    progress: &crate::host::TaskProgress,
+) -> Result<u64, String> {
+    use std::io::{BufRead as _, BufReader};
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // Windows does not call the app for its own reads: a helper process reads the files.
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = std::process::Command::new(exe)
+        .arg(flag)
+        .arg(folder)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| t!("error.engine_unavailable").into_owned())?;
+    std::thread::scope(|scope| {
+        // Drain stdout concurrently even during cancellation, without storing
+        // an unbounded queue of progress messages for a large folder.
+        let reader = scope.spawn(move || {
+            let mut final_bytes = None;
+            for line in BufReader::new(stdout).lines() {
+                let line = line.map_err(|e| e.to_string())?;
+                if let Some(rest) = line.strip_prefix("P\t") {
+                    let mut parts = rest.splitn(3, '\t');
+                    let files = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let bytes = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    progress.update(files, bytes, parts.next().unwrap_or(""));
+                } else if let Some(error) = line.strip_prefix("E\t") {
+                    return Err(error.to_owned());
+                } else if let Ok(bytes) = line.strip_prefix("D\t").unwrap_or(&line).trim().parse::<u64>() {
+                    final_bytes = Some(bytes);
+                }
+            }
+            final_bytes.ok_or_else(|| t!("error.engine_unavailable").into_owned())
+        });
+        loop {
+            let status = child.try_wait();
+            if cancel.load(Ordering::Relaxed) || status.is_err() {
+                if let Err(error) = child.kill() {
+                    tracing::debug!(%error, "download helper already stopped");
+                }
+                child.wait().map_err(|e| e.to_string())?;
+                return status.map(|_| 0).map_err(|e| e.to_string());
+            }
+            if let Ok(Some(status)) = status {
+                if !status.success() {
+                    return Err(t!("error.engine_unavailable").into_owned());
+                }
+                return reader.join().map_err(|_| t!("error.engine_unavailable").into_owned())?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    })
+}
+
+impl crate::profile_import::System for WindowsHost {
+    fn publish_online(
+        &self,
+        parent: &std::path::Path,
+        item: bd_ffi::known_folders::online::ProviderItem,
+    ) -> Result<(), String> {
+        bd_mount::publish_profile_placeholder(parent, item)
+    }
+
+    fn still_redirected(&self, folder: bd_ffi::known_folders::Folder, target: &std::path::Path) -> bool {
+        self.mounted.is_engine_running() && crate::onedrive_win::profile::still_redirected(folder, target)
+    }
+
+    fn synced_identity(&self, path: &std::path::Path) -> Option<(String, String)> {
+        bd_cloudfiles::synced_identity(path)
+    }
+
+    fn inspect(&self) -> Result<crate::profile_import::Environment, String> {
+        crate::onedrive_win::profile::inspect(&self.mounted)
+    }
+
+    fn redirect(
+        &self,
+        folder: bd_ffi::known_folders::Folder,
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> Result<(), String> {
+        crate::onedrive_win::profile::redirect(folder, from, to)
+    }
+
+    fn hydrate(
+        &self,
+        path: &std::path::Path,
+        cancel: &AtomicBool,
+        progress: &crate::host::TaskProgress,
+    ) -> Result<(), String> {
+        download_folder(path, HYDRATE_PROFILE_FLAG, cancel, progress)
+            .map(|_| ())
+            .map_err(|error| {
+                let hint = t!("profile.online_only", path = path.display().to_string());
+                format!("{hint} · {error}")
+            })
+    }
+}
+
 impl Host for WindowsHost {
+    fn profile_import(&self) -> Option<&dyn crate::profile_import::System> {
+        Some(self)
+    }
+
     fn supports_multiple_accounts(&self) -> bool {
         true
     }
@@ -353,8 +467,12 @@ impl Host for WindowsHost {
     fn folder_enabled(&self) -> Option<bool> {
         Some(self.mounted.folder_enabled())
     }
+    fn ensure_can_disconnect(&self) -> Result<(), String> {
+        crate::profile_import::disconnect_guard(self.mounted.data_dir()).map(drop)
+    }
     fn set_folder(&self, enabled: bool) -> Result<(), String> {
         if !enabled {
+            self.ensure_can_disconnect()?;
             crate::status_ui_win::detach_for_folder(&self.folder());
         }
         self.mounted.set_folder(enabled, Self::icon_resource())?;
@@ -371,9 +489,11 @@ impl Host for WindowsHost {
         Some(self.mounted.folder_name())
     }
     fn set_folder_name(&self, name: &str) -> Result<(), String> {
+        let _guard = crate::profile_import::disconnect_guard(self.mounted.data_dir())?;
         self.mounted.set_folder_name(name)
     }
     fn set_folder_place(&self, place: &std::path::Path) -> Result<(), String> {
+        let _guard = crate::profile_import::disconnect_guard(self.mounted.data_dir())?;
         self.mounted.set_folder_place(place)
     }
     fn folder_path(&self) -> Option<PathBuf> {
@@ -425,75 +545,7 @@ impl Host for WindowsHost {
         Ok(bd_mount::free_space(path).1)
     }
     fn download_all(&self, cancel: &AtomicBool, progress: &crate::host::TaskProgress) -> Result<u64, String> {
-        use std::io::{BufRead as _, BufReader};
-        use std::os::windows::process::CommandExt;
-        use std::process::Stdio;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // Windows does not call the app for its own reads: a helper process reads the files.
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let mut child = std::process::Command::new(exe)
-            .arg(DOWNLOAD_FLAG)
-            .arg(self.folder())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let reader_handle = child.stdout.take().map(|stdout| {
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().map_while(Result::ok) {
-                    if tx.send(line).is_err() {
-                        break;
-                    }
-                }
-            })
-        });
-        let mut final_bytes: Option<u64> = None;
-        let apply_line = |line: &str, final_bytes: &mut Option<u64>| {
-            if let Some(rest) = line.strip_prefix("P\t") {
-                let mut parts = rest.splitn(3, '\t');
-                let files = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                let bytes = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                let name = parts.next().unwrap_or("");
-                progress.update(files, bytes, name);
-            } else if let Some(rest) = line.strip_prefix("D\t") {
-                if let Ok(bytes) = rest.trim().parse::<u64>() {
-                    *final_bytes = Some(bytes);
-                }
-            } else if let Ok(bytes) = line.trim().parse::<u64>() {
-                *final_bytes = Some(bytes);
-            }
-        };
-        loop {
-            while let Ok(line) = rx.try_recv() {
-                apply_line(&line, &mut final_bytes);
-            }
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = reader_handle {
-                    let _ = h.join();
-                }
-                return Ok(0);
-            }
-            match child.try_wait().map_err(|e| e.to_string())? {
-                Some(status) => {
-                    if let Some(h) = reader_handle {
-                        let _ = h.join();
-                    }
-                    while let Ok(line) = rx.try_recv() {
-                        apply_line(&line, &mut final_bytes);
-                    }
-                    if !status.success() {
-                        return Err(t!("error.engine_unavailable").into_owned());
-                    }
-                    return final_bytes.ok_or_else(|| t!("error.engine_unavailable").into_owned());
-                }
-                None => std::thread::sleep(std::time::Duration::from_millis(100)),
-            }
-        }
+        download_folder(&self.folder(), DOWNLOAD_FLAG, cancel, progress)
     }
     fn local_disk_usage(&self) -> Option<(u64, u64)> {
         let folder = self.folder();
@@ -565,6 +617,7 @@ impl Host for WindowsHost {
         account_data_dir: &std::path::Path,
     ) -> Result<crate::host::TakeoverSummary, String> {
         let data_dir = self.mounted.data_dir();
+        self.ensure_can_disconnect()?;
         crate::onedrive_win::stop(data_dir)?;
         let summary = match self.take_over_onedrive_folder_without_stopping(onedrive_folder, account_data_dir) {
             Ok(summary) => summary,
@@ -602,6 +655,7 @@ impl Host for WindowsHost {
         on_progress: &(dyn Fn(crate::host::TakeoverStageProgress) + Sync),
     ) -> Result<crate::host::TakeoverSummary, String> {
         let data_dir = self.mounted.data_dir();
+        let journal = crate::profile_import::disconnect_guard(data_dir)?;
         // Snapshot previous folder config so any failure restores everything cleanly.
         let folder_snapshot = crate::host::FolderConfigSnapshot::capture(data_dir, self.folder());
 
@@ -609,7 +663,7 @@ impl Host for WindowsHost {
         //    BetterDrive sync root at a different path before adopting the new root.
         self.mounted.stop_engine();
         if bd_mount::is_registered(data_dir) {
-            let _ = bd_mount::unregister(data_dir);
+            bd_mount::unregister_with_journal(data_dir, &journal)?;
         }
         self.mounted.set_enabled(false);
 
@@ -639,7 +693,7 @@ impl Host for WindowsHost {
         let rollback = |err: String| -> String {
             self.mounted.stop_engine();
             if bd_mount::is_registered(data_dir) {
-                let _ = bd_mount::unregister(data_dir);
+                let _ = bd_mount::unregister_with_journal(data_dir, &journal);
             }
             self.mounted.set_enabled(false);
             bd_mount::save_pending_pins(data_dir, &[]);

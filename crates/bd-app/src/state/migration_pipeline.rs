@@ -442,6 +442,13 @@ pub(crate) fn run_migration_pipeline(
 ) -> Result<MigrationRunOutcome, String> {
     let started = std::time::Instant::now();
     let target_count = specs.len();
+    if config.do_in_place {
+        for target in &specs {
+            if target.takeover_drive.is_some() {
+                target.host.ensure_can_disconnect()?;
+            }
+        }
+    }
     tracing::info!(
         target: "bd::migration",
         targets = target_count,

@@ -26,6 +26,20 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/keytrap-x86/BetterDrive/issues" />
     <Property Id="ALLUSERS" Value="1" />
 
+    <!-- AppSearch runs in the installing user's context. For removal by a
+         deployment service, see the per-user preflight in the Windows guide. -->
+    <Property Id="BD_PROFILE_FOLDERS" Secure="yes">
+      <DirectorySearch Id="ProfileData" Path="[LocalAppDataFolder]BetterDrive" Depth="0">
+        <FileSearch Id="ProfileFolderJournal" Name="profile-folders.json" />
+      </DirectorySearch>
+    </Property>
+    <CustomAction Id="BlockProfileRemoval"
+                  Error="Restore your Windows folders in BetterDrive before uninstalling. Open Overview, then Import folders." />
+    <InstallExecuteSequence>
+      <Custom Action="BlockProfileRemoval" After="InstallValidate"
+              Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE AND BD_PROFILE_FOLDERS' />
+    </InstallExecuteSequence>
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="BetterDrive" />
     </StandardDirectory>

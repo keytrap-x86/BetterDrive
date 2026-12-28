@@ -8,6 +8,7 @@ mod chrome;
 mod components;
 mod inputs;
 mod logs;
+mod profiles;
 mod settings;
 mod setup;
 mod setup_detected;
@@ -564,6 +565,8 @@ impl Render for MainView {
             // Dedicated live migration progress screen: hides the sidebar switcher so newly
             // resolved libraries never expose half-configured "Add library" screens mid-batch.
             self.render_migration_progress(&progress, palette, window, cx)
+        } else if !needs_setup && self.profile_panel_open(cx) {
+            self.render_profile_folders(palette, window, cx)
         } else if needs_setup {
             // The other accounts stay within reach while one is being set up.
             let show_switcher = self.accounts.read(cx).list.len() > 1;
@@ -647,6 +650,7 @@ impl Render for MainView {
                 .gap_x_3()
                 .gap_y_2()
                 .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(text(title)))
+                .children(self.profile_button(cx))
                 .children(activity_tabs);
 
             // Directional page entrance (170ms strong ease-out: 8px vertical glide + fade; instant under Reduce Motion).

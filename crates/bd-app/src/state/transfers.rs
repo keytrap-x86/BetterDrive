@@ -8,11 +8,17 @@ use gpui_kit::{AppContext as _, AsyncApp, Context, WeakEntity};
 use rust_i18n::t;
 use serde_json::{json, Value};
 
-use super::engine::{call, EngineClient};
+use super::engine::{call, call_detailed, EngineClient};
 use super::{AppState, FolderList, Status, TopFolder, TransferState};
 
 pub(super) fn save_prefs_via_engine(bridge: &dyn EngineClient, wanted: &Prefs) -> Result<Prefs, String> {
-    let reply = call(bridge, "set_prefs", json!({ "prefs": wanted }))?;
+    let reply = call_detailed(bridge, "set_prefs", json!({ "prefs": wanted })).map_err(|(code, message)| match code
+        .as_str()
+    {
+        "profile_in_use" => t!("profile.hide").into_owned(),
+        "profile_busy" => t!("profile.busy").into_owned(),
+        _ => message,
+    })?;
     serde_json::from_value::<Prefs>(reply).map_err(|e| e.to_string())
 }
 
@@ -94,6 +100,9 @@ impl AppState {
     }
 
     pub fn set_paused(&mut self, paused: bool, cx: &mut Context<Self>) {
+        if paused {
+            self.migration.profiles.moves.interrupt();
+        }
         self.transfers.paused_notice = paused.then(std::time::Instant::now);
         self.change_prefs(cx, |prefs| prefs.paused = paused);
         if !paused {

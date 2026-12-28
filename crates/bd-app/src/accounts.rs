@@ -600,7 +600,10 @@ impl Accounts {
         let mut list = vec![first];
         if let Ok(root) = host.data_dir() {
             for dir in bd_ffi::profiles::all(&root).into_iter().skip(1) {
-                if !bd_ffi::library::token_path(&dir).exists() {
+                // A missing token must not make a secondary account's Desktop
+                // disappear. Keep it available for reauthentication/recovery.
+                let keep = cfg!(windows) && bd_ffi::known_folders::needs_recovery(&dir);
+                if !keep && !bd_ffi::library::token_path(&dir).exists() {
                     if let Err(err) = bd_ffi::profiles::remove(&dir) {
                         tracing::warn!(
                             dir = %dir.display(),
@@ -1990,6 +1993,7 @@ impl Accounts {
                                 }
                                 s.sync.last_sync = Some(sync_time.clone());
                                 s.status = Status::info(t!("wizard.batch_done", count = 1));
+                                s.offer_profile_import();
                                 s.refresh_total_items(cx);
                                 cx.notify();
                             });
@@ -3073,6 +3077,7 @@ impl Accounts {
                                 s.busy = false;
                                 s.settings.onboarded = true;
                                 s.settings.save();
+                                s.offer_profile_import();
                                 s.sync.notice = Some(notice.clone());
                                 cx.notify();
                             });
@@ -3612,6 +3617,16 @@ impl Accounts {
         if index == 0 || index >= self.list.len() {
             return;
         }
+        let account = &self.list[index];
+        let host = account.read(cx).host.clone();
+        let enabled = account.read(cx).sync.folder_enabled == Some(true);
+        if let Err(e) = host
+            .ensure_can_disconnect()
+            .and_then(|()| if enabled { host.set_folder(false) } else { Ok(()) })
+        {
+            account.update(cx, |s, cx| s.tell(Status::error(e), cx));
+            return;
+        }
         let state = self.list.remove(index);
         if self
             .migration
@@ -3626,20 +3641,10 @@ impl Accounts {
         if index < self._watchers.len() {
             drop(self._watchers.remove(index));
         }
-        let (dir, folder_path, was_enabled, host) = {
-            let s = state.read(cx);
-            (
-                s.host.data_dir().ok(),
-                s.host.folder_path(),
-                s.sync.folder_enabled == Some(true),
-                s.host.clone(),
-            )
-        };
+        let dir = host.data_dir().ok();
+        let folder_path = host.folder_path();
         state.update(cx, |s, cx| s.close_for_forget(cx));
-        if was_enabled {
-            if let Err(err) = host.set_folder(false) {
-                tracing::warn!(error = %err, "failed to disable folder while forgetting account");
-            }
+        if enabled {
             if let Some(folder) = folder_path {
                 let _ = std::fs::remove_dir(&folder);
             }

@@ -234,6 +234,11 @@ pub trait Source: Send + Sync + 'static {
     fn stays_local_in(&self, _parent_id: &str, name: &str) -> bool {
         self.stays_local(name)
     }
+    /// Top-level (local name, remote ID) pairs currently used as Windows Known
+    /// Folders. A remote rename, deletion or replacement must not repoint them.
+    fn protected_root_folders(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
+    }
     /// Told when a change is refused, or fails after the OS applied it.
     fn refused(&self, _action: &str, _what: &str, _err: &SourceError) {}
 }

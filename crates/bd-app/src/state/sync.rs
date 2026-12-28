@@ -249,6 +249,9 @@ impl AppState {
             },
             move |this, usage| {
                 this.sync.folder_enabled = this.host.folder_enabled().or(Some(enabled));
+                if enabled && matches!(this.migration.profiles.step, super::profiles::Step::Inactive) {
+                    this.migration.profiles.step = super::profiles::Step::Open;
+                }
                 this.storage.disk_usage = match usage {
                     Some((files, bytes)) => DiskUsage::Ready { files, bytes },
                     None => DiskUsage::Unavailable,

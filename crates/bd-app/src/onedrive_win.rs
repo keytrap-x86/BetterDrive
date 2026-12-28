@@ -6,6 +6,8 @@
 //! needed to undo stopping OneDrive or migrating profile folders is stored in
 //! BetterDrive's data folder.
 
+pub(crate) mod profile;
+
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt as _;
@@ -1834,6 +1836,10 @@ pub fn cleanup_takeover_account(account_data_dir: &Path, taken_folder: &Path) ->
 /// (`/VERYSILENT`) never hang or skip later rollback phases. When no takeover,
 /// migration, or stopped-OneDrive JSON state files exist, this is a safe no-op.
 pub fn restore_on_uninstall(shared_root: &Path) {
+    if !matches!(bd_ffi::known_folders::Journal::open(shared_root), Ok(j) if j.records().is_empty()) {
+        tracing::warn!("uninstall rollback blocked by outstanding Windows folder imports");
+        return;
+    }
     restore_on_uninstall_with(
         shared_root,
         bd_mount::unregister,
@@ -2378,10 +2384,15 @@ fn migrated_path(data_dir: &Path) -> PathBuf {
 }
 
 fn load_migrated(data_dir: &Path) -> Vec<MigratedRecord> {
-    std::fs::read(migrated_path(data_dir))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    read_migrated(data_dir).unwrap_or_default()
+}
+
+fn read_migrated(data_dir: &Path) -> Result<Vec<MigratedRecord>, String> {
+    match std::fs::read(migrated_path(data_dir)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn save_migrated(data_dir: &Path, records: &[MigratedRecord]) -> Result<(), String> {
@@ -2393,7 +2404,7 @@ fn save_migrated(data_dir: &Path, records: &[MigratedRecord]) -> Result<(), Stri
         }
     }
     let text = serde_json::to_vec_pretty(records).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| e.to_string())
+    bd_model::private_fs::write_private_atomic_synced(&path, &text).map_err(|e| e.to_string())
 }
 
 /// Returns the stable IDs of Known Folders currently migrated into BetterDrive
@@ -2836,10 +2847,17 @@ pub fn migrate_profile_folders(
     let bridge = bd_ffi::Bridge::open(account_data_dir).ok();
     let root_id = bridge.as_ref().and_then(bridge_root_id);
 
-    let mut records = load_migrated(data_dir);
+    let local = bd_ffi::known_folders::Journal::open(data_dir).map_err(crate::profile_import::journal_error)?;
+    let mut records = read_migrated(data_dir)?;
     let mut report = MigrationReport::default();
 
     for pf in selected {
+        if local.records().iter().any(|r| r.folder.id() == pf.id) {
+            report
+                .skipped
+                .push((pf.id.clone(), rust_i18n::t!("profile.disconnect").into_owned()));
+            continue;
+        }
         let Some(kf) = known_folder_by_id(&pf.id) else {
             continue;
         };
@@ -2901,6 +2919,19 @@ pub fn migrate_profile_folders(
 /// Restores Windows profile folders previously migrated by [`migrate_profile_folders`]
 /// back to their recorded previous paths.
 pub fn restore_profile_folders(data_dir: &Path) -> Result<Vec<String>, String> {
+    let local = bd_ffi::known_folders::Journal::open(data_dir).map_err(crate::profile_import::journal_error)?;
+    for rec in read_migrated(data_dir)? {
+        if local.records().iter().any(|r| r.folder.id() == rec.id) {
+            return Err(rust_i18n::t!("profile.disconnect").into_owned());
+        }
+        if let Some(def) = known_folder_by_id(&rec.id) {
+            if !known_folder_path_api(&def.guid)
+                .is_some_and(|p| same_path(&p, &rec.current) || same_path(&p, &rec.previous))
+            {
+                return Err(rust_i18n::t!("profile.changed").into_owned());
+            }
+        }
+    }
     restore_profile_folders_with(
         data_dir,
         |src, dst| copy_unsynced_files(src, dst, None, None, 0),
@@ -2917,7 +2948,7 @@ fn restore_profile_folders_with(
     mut notify_changed: impl FnMut(&Path, &Path),
     mut notify_refresh: impl FnMut(),
 ) -> Result<Vec<String>, String> {
-    let records = load_migrated(data_dir);
+    let records = read_migrated(data_dir)?;
     if records.is_empty() {
         return Ok(Vec::new());
     }

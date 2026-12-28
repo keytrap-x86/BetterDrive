@@ -276,6 +276,15 @@ impl MainView {
             ));
         }
 
+        if choices.folder && self.state.read(cx).supports_profile_import() {
+            summary = summary.child(divider(palette)).child(row(
+                IconName::FolderInput,
+                text(t!("profile.title")),
+                detail(text(t!("profile.next")), palette.muted),
+                palette,
+            ));
+        }
+
         let will_stop_onedrive = crate::accounts::should_stop_onedrive(
             all_drives_selected,
             confirm_stop_partial,

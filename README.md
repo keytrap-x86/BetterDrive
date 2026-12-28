@@ -36,7 +36,7 @@ BetterDrive mounts your OneDrive and SharePoint libraries natively in **File Exp
 | **Personal, Work/School & SharePoint libraries** | ✅ | ✅ | Multi-account side by side + SharePoint browser *"Sync"* (`odopen://`) links on Windows, macOS & Linux |
 | **Explorer / Finder context actions** | ✅ | ✅ | Dedicated `BetterDrive ▸` Explorer submenu (Win) & Finder actions (macOS): *Open with AutoSave*, *Share*, *Copy link*, *Manage access*, *View online*, *Version history* |
 | **Microsoft Office AutoSave & Co-Authoring** | ✅ Win & macOS | ✅ | Native Office URI (`ms-word:`/`ms-excel:`/`ms-powerpoint:`) + atomic safe-save on Windows; Finder *Open with AutoSave* & in-app Office URI handoff on macOS (zero OneDrive dependency) |
-| **Windows Known Folder Move (Desktop, Documents…)** | ✅ | ✅ | Guided reversible profile folder migration & OneDrive handoff |
+| **Windows Known Folder Move (Desktop, Documents…)** | ✅ | ✅ | [Import local folders](docs/windows-profile-folders.md) during setup or from Overview, restore them later, or migrate an existing OneDrive setup |
 | **Selective folder sync (Choose folders)** | ✅ | ✅ | Pick top-level folders kept on this computer |
 | **Exclusions & bandwidth limits** | ✅ | Partial | Custom filename/extension patterns + separate download/upload KB/s caps |
 | **Live Activity feed & real-time Developer Logs** | ✅ | ❌ | Virtualized transfer feed, retry/throttle countdowns, searchable live log stream |
@@ -98,6 +98,8 @@ Download the latest build for your platform from the [GitHub Releases](https://g
 - **Linux:** Debian/Ubuntu: `sudo apt install ./BetterDrive-x.y.z-linux-amd64.deb`. Other distros: extract the `.tar.gz` and run `./install.sh` (see [linux/README.md](linux/README.md)).
 
 On first launch, BetterDrive opens Microsoft sign-in in your browser, optionally migrates settings and profile folders from the official OneDrive app, and mounts your drive right away.
+
+On Windows, the last setup step lets you choose Desktop, Documents, Pictures, Music, Videos and Downloads individually. **Maybe later** skips this step. Open **Overview → Import folders** on the desired account at any time to review the paths, move a folder or restore it. When there is room for a local copy, BetterDrive verifies the entire folder on OneDrive before removing matching originals. When disk space is limited, the review automatically offers **Progressive move**. Each file uploads from its current location, is read back from OneDrive and becomes available on demand in BetterDrive. Only then can that original be removed. Windows switches to the new folder at the end. New, changed and local-only files stay at the old location. [Read about verification, recovery and uninstalling](docs/windows-profile-folders.md).
 
 ---
 

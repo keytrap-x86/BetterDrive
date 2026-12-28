@@ -398,6 +398,10 @@ pub trait Host: Send + Sync + 'static {
     fn folder_enabled(&self) -> Option<bool>;
     /// Adds or removes the folder. May wait: never call from the main thread.
     fn set_folder(&self, enabled: bool) -> Result<(), String>;
+    /// Run before discarding an account, even if its mount isn't running.
+    fn ensure_can_disconnect(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// Tells the file manager that something changed.
     fn signal(&self);
     /// The folder's name in the file manager, when the person can choose it.
@@ -543,6 +547,10 @@ pub trait Host: Send + Sync + 'static {
     /// from OneDrive into BetterDrive?
     fn supports_profile_migration(&self) -> bool {
         false
+    }
+    /// Direct import of local system folders is separate from OneDrive handoff.
+    fn profile_import(&self) -> Option<&dyn crate::profile_import::System> {
+        None
     }
     /// Identifiers of user profile folders currently migrated into BetterDrive by us.
     fn migrated_folders(&self) -> Vec<String> {

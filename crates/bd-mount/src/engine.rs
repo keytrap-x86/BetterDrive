@@ -595,6 +595,18 @@ impl Drive {
 
     /// Checks a change against permissions and any configured write scope, without any network call.
     fn check(&self, op: Op) -> Result<Plan, SourceError> {
+        #[cfg(windows)]
+        if let Op::Delete { id, .. } | Op::Move { id, .. } = &op {
+            if bd_ffi::known_folders::protected(&self.data_dir, id)
+                .map_err(|e| SourceError::new("internal", e.to_string(), true))?
+            {
+                return Err(SourceError::new(
+                    "profile_in_use",
+                    "Restore this Windows folder in BetterDrive before moving or deleting it.",
+                    false,
+                ));
+            }
+        }
         let provider = self.locked().map_err(|m| SourceError::new("internal", m, true))?;
         let guard = Guard {
             store: provider.store(),
@@ -1079,6 +1091,16 @@ impl Drive {
 }
 
 impl Source for Drive {
+    #[cfg(windows)]
+    fn protected_root_folders(&self) -> Result<Vec<(String, String)>, String> {
+        let records = bd_ffi::known_folders::read(&self.data_dir).map_err(|e| e.to_string())?;
+        Ok(records
+            .into_iter()
+            .filter(|r| r.belongs_to(&self.data_dir))
+            .filter_map(|r| Some((r.target.file_name()?.to_str()?.to_owned(), r.remote_id)))
+            .collect())
+    }
+
     fn root_entry(&self) -> Option<Entry> {
         let provider = self.locked().ok()?;
         let item = provider.root().ok()?;
@@ -1622,7 +1644,7 @@ fn is_hidden_or_descendant(provider: &Provider, drive: i64, id: &str, prefs: &bd
     false
 }
 
-fn entry_of(item: bd_provider::Item, writable: Option<bool>) -> Entry {
+pub(crate) fn entry_of(item: bd_provider::Item, writable: Option<bool>) -> Entry {
     Entry {
         modified: item.modified.as_deref().and_then(unix_seconds),
         id: item.id,
@@ -1722,6 +1744,13 @@ fn prepare(config: &Config, local_nudge: Arc<Notify>) -> Result<Prepared, String
     let db = config.data_dir.join("state.db");
     let store = Store::open(&db).map_err(|e| e.to_string())?;
     let (drive_id, account) = signed_in(&store)?;
+    #[cfg(windows)]
+    if let Some(record) = bd_ffi::known_folders::binding(&config.data_dir).map_err(|e| e.to_string())? {
+        let id = store.drive_remote_id(drive_id).map_err(|e| e.to_string())?;
+        if id.as_ref() != Some(&record.drive_id) || record.target.parent() != Some(config.folder.as_path()) {
+            return Err("The drive or location differs from the one used by your Windows folders.".into());
+        }
+    }
     #[cfg(not(windows))]
     let _ = account;
     let provider = Provider::new(store, drive_id);
@@ -2456,6 +2485,17 @@ pub fn is_registered(data_dir: &Path) -> bool {
 /// become ordinary files, the others leave the folder. Nothing changes on OneDrive.
 #[cfg(windows)]
 pub fn unregister(data_dir: &Path) -> Result<(), String> {
+    let journal = bd_ffi::known_folders::Journal::open(data_dir).map_err(|e| e.to_string())?;
+    unregister_with_journal(data_dir, &journal)
+}
+
+/// Keep the same lock from before stopping the worker through unregistering
+/// the sync root. The CLI and the desktop client must both honor it.
+#[cfg(windows)]
+pub fn unregister_with_journal(data_dir: &Path, journal: &bd_ffi::known_folders::Journal) -> Result<(), String> {
+    if journal.protects(data_dir) {
+        return Err("Restore your Windows folders in BetterDrive before disconnecting this account.".into());
+    }
     crate::clear_reconciled_anchor(data_dir);
     let _ = bd_ffi::office_integration::windows::unregister_betterdrive_root(data_dir);
     let store = Store::open(&data_dir.join("state.db")).map_err(|e| e.to_string())?;

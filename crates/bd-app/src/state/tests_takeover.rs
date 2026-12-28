@@ -27,7 +27,44 @@ struct MockTakeoverHost {
     takeover_active: bool,
 }
 
+static PROFILE_IO_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+impl crate::profile_import::System for MockTakeoverHost {
+    fn inspect(&self) -> Result<crate::profile_import::Environment, String> {
+        PROFILE_IO_CALLS.fetch_add(1, Ordering::SeqCst);
+        Err("unexpected folder operation during setup".into())
+    }
+    fn redirect(
+        &self,
+        _: bd_ffi::known_folders::Folder,
+        _: &std::path::Path,
+        _: &std::path::Path,
+    ) -> Result<(), String> {
+        PROFILE_IO_CALLS.fetch_add(1, Ordering::SeqCst);
+        Err("unexpected folder operation during setup".into())
+    }
+    fn hydrate(
+        &self,
+        _: &std::path::Path,
+        _: &std::sync::atomic::AtomicBool,
+        _: &crate::host::TaskProgress,
+    ) -> Result<(), String> {
+        PROFILE_IO_CALLS.fetch_add(1, Ordering::SeqCst);
+        Err("unexpected folder operation during setup".into())
+    }
+}
+
+impl super::EngineClient for MockTakeoverHost {
+    fn call_raw(&self, _: &str) -> String {
+        PROFILE_IO_CALLS.fetch_add(1, Ordering::SeqCst);
+        serde_json::json!({"error":"unexpected engine call during setup"}).to_string()
+    }
+}
+
 impl Host for MockTakeoverHost {
+    fn profile_import(&self) -> Option<&dyn crate::profile_import::System> {
+        Some(self)
+    }
     fn data_dir(&self) -> Result<PathBuf, String> {
         Ok(std::env::temp_dir())
     }
@@ -149,6 +186,7 @@ fn test_app_state(host: Arc<dyn Host>) -> AppState {
             unseen_crash: None,
         },
         migration: MigrationState {
+            profiles: Default::default(),
             onedrive: None,
             onedrive_refresh: OneDriveRefreshGate::default(),
             onedrive_stopped: false,
@@ -158,6 +196,52 @@ fn test_app_state(host: Arc<dyn Host>) -> AppState {
             migrated_folders: Vec::new(),
             setup: SetupChoices::default(),
         },
+    }
+}
+
+#[test]
+fn setup_offers_windows_folders_only_for_a_mounted_personal_or_work_drive() {
+    use super::profiles::Step;
+    for (enabled, library, signed_in, real_bridge, offered) in [
+        (true, false, true, true, true),
+        (true, true, true, true, false),
+        (false, false, true, true, false),
+        (true, false, false, true, false),
+        (true, false, true, false, false),
+    ] {
+        let host = Arc::new(MockTakeoverHost {
+            folder_enabled: Some(enabled),
+            folder_name: Some("BetterDrive".into()),
+            folder_path: None,
+            onedrive: None,
+            onedrive_stopped: false,
+            takeover_active: false,
+        });
+        let mut state = test_app_state(host.clone());
+        state.auth.signed_in = signed_in;
+        state.auth.library = library;
+        if real_bridge {
+            state.bridge = Some(host.clone());
+        }
+        state.apply_setup_outcome(SetupOutcome::Completed {
+            launch: true,
+            loaded_account: None,
+            prefs: Prefs::default(),
+            host_state: HostTakeoverSnapshot::capture(host.as_ref()),
+            migrated_folders: Vec::new(),
+            takeover_notice: None,
+            migrate_result: None,
+            unsynced_result: None,
+            onedrive_err: None,
+            onedrive_kept_running: false,
+            synced_items: 0,
+        });
+        assert!(state.settings.onboarded);
+        assert_eq!(matches!(state.migration.profiles.step, Step::Open), offered);
+        assert_eq!(state.migration.profiles.onboarding, offered);
+        assert!(state.migration.profiles.selected.is_empty());
+        assert_eq!(PROFILE_IO_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(state.supports_profile_import(), !library && signed_in && real_bridge);
     }
 }
 

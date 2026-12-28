@@ -243,6 +243,49 @@ struct TokenResponse {
     scope: String,
 }
 
+/// An interactive sign-in held in memory until its drive has been checked.
+/// A failed identity check must never replace the sync worker's credentials.
+pub struct LoginGrant {
+    stored: StoredToken,
+    invalid: AtomicBool,
+}
+
+impl LoginGrant {
+    fn new(client_id: &str, tok: TokenResponse) -> Result<Self> {
+        let refresh_token = tok
+            .refresh_token
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AuthError::Rejected {
+                code: "no_refresh_token".into(),
+                description: "the offline_access scope was not granted".into(),
+            })?;
+        Ok(Self {
+            stored: StoredToken {
+                client_id: client_id.to_owned(),
+                refresh_token,
+                scopes: tok.scope,
+                access_token: Some(tok.access_token),
+                access_expires_at: Some(now_unix().saturating_add(tok.expires_in)),
+            },
+            invalid: AtomicBool::new(false),
+        })
+    }
+}
+
+#[async_trait]
+impl TokenSource for LoginGrant {
+    async fn access_token(&self) -> Result<String> {
+        if self.invalid.load(Ordering::Acquire) || self.stored.access_expires_at.unwrap_or(0) <= now_unix() {
+            return Err(AuthError::LoginExpired);
+        }
+        self.stored.access_token.clone().ok_or(AuthError::NotLoggedIn)
+    }
+
+    async fn invalidate(&self) {
+        self.invalid.store(true, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ErrorResponse {
     error: String,
@@ -422,6 +465,11 @@ impl Authenticator {
     /// Configured OAuth 2.0 v2.0 authority URL.
     pub fn authority(&self) -> &str {
         &self.authority
+    }
+
+    /// Also used by profiles sharing this authenticator's credential file.
+    pub fn cache_path(&self) -> &Path {
+        &self.cache_path
     }
 
     /// Requires at least `scopes` (e.g. `SHAREPOINT_SCOPES`) whenever refreshing
@@ -623,6 +671,17 @@ impl Authenticator {
         login: BrowserLogin,
         cancel: &AtomicBool,
     ) -> Result<()> {
+        let grant = self.exchange_browser_login(client_id, login, cancel).await?;
+        self.accept_login(&grant).await
+    }
+
+    /// Exchange a browser response without exposing it to other processes.
+    pub async fn exchange_browser_login(
+        &self,
+        client_id: &str,
+        login: BrowserLogin,
+        cancel: &AtomicBool,
+    ) -> Result<LoginGrant> {
         let started = std::time::Instant::now();
         let auth_code = Self::await_browser_code(&login, cancel).await?;
         if cancel.load(Ordering::Relaxed) {
@@ -658,25 +717,7 @@ impl Authenticator {
         if cancel.load(Ordering::Relaxed) {
             return Err(AuthError::Cancelled);
         }
-        let res = self.persist_token(client_id, tok).await;
-        if let Err(ref err) = res {
-            tracing::warn!(
-                target: "bd_auth::login",
-                op = "browser_login",
-                duration_ms = started.elapsed().as_millis() as u64,
-                err_msg = %err,
-                "browser PKCE token persistence failed"
-            );
-        } else {
-            tracing::info!(
-                target: "bd_auth::login",
-                op = "browser_login",
-                duration_ms = started.elapsed().as_millis() as u64,
-                outcome = "ok",
-                "browser PKCE sign-in succeeded"
-            );
-        }
-        res
+        LoginGrant::new(client_id, tok)
     }
 
     /// Step 1 of dynamic one-time browser consent for a secondary organizational resource
@@ -774,33 +815,24 @@ impl Authenticator {
         Ok(())
     }
 
-    async fn persist_token(&self, client_id: &str, tok: TokenResponse) -> Result<()> {
-        let refresh = tok.refresh_token.clone().ok_or_else(|| AuthError::Rejected {
-            code: "no_refresh_token".into(),
-            description: "the offline_access scope was not granted".into(),
-        })?;
-        let expires_at = now_unix().saturating_add(tok.expires_in);
-        let stored = StoredToken {
-            client_id: client_id.to_owned(),
-            refresh_token: refresh,
-            scopes: tok.scope.clone(),
-            access_token: Some(tok.access_token.clone()),
-            access_expires_at: Some(expires_at),
-        };
+    /// Atomically publish the accepted sign-in to the shared credential store.
+    pub async fn accept_login(&self, grant: &LoginGrant) -> Result<()> {
         let lock_path = self.cache_path.clone();
         let _file_lock = tokio::task::spawn_blocking(move || lock_token_file(&lock_path))
             .await
             .map_err(std::io::Error::other)??;
-        self.save(&stored)?;
+        let access_token = grant.access_token().await?;
+        self.save(&grant.stored)?;
         self.set_cached(Some(Cached {
-            access_token: tok.access_token,
-            expires_at,
+            access_token,
+            expires_at: grant.stored.access_expires_at.unwrap_or(0),
         }));
         self.scoped_cached.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.scoped_blocked_until
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        tracing::info!(target: "bd_auth::login", op = "login", outcome = "ok", "sign-in succeeded");
         Ok(())
     }
 
@@ -829,6 +861,17 @@ impl Authenticator {
         code: &DeviceCode,
         cancel: &AtomicBool,
     ) -> Result<()> {
+        let grant = self.exchange_device_login(client_id, code, cancel).await?;
+        self.accept_login(&grant).await
+    }
+
+    /// Poll the device flow, retaining its result only in memory.
+    pub async fn exchange_device_login(
+        &self,
+        client_id: &str,
+        code: &DeviceCode,
+        cancel: &AtomicBool,
+    ) -> Result<LoginGrant> {
         let started = std::time::Instant::now();
         let deadline = now_unix().saturating_add(code.expires_in);
         let mut interval = code.interval.max(1);
@@ -872,16 +915,7 @@ impl Authenticator {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(AuthError::Cancelled);
                     }
-                    self.persist_token(client_id, tok).await?;
-                    tracing::info!(
-                        target: "bd_auth::login",
-                        op = "device_login",
-                        polls,
-                        duration_ms = started.elapsed().as_millis() as u64,
-                        outcome = "ok",
-                        "device code sign-in succeeded"
-                    );
-                    return Ok(());
+                    return LoginGrant::new(client_id, tok);
                 }
                 Err(AuthError::Rejected { code, .. }) if code == "authorization_pending" => {}
                 Err(AuthError::Rejected { code, .. }) if code == "slow_down" => interval += 5,
@@ -2304,6 +2338,36 @@ mod tests {
         assert!(matches!(err_401, AuthError::Rejected { ref code, .. } if code == "http_401"));
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_or_expired_login_cannot_replace_the_active_session() {
+        let cache = unique_cache_path("pending-login");
+        cleanup_cache(&cache);
+        let auth = Authenticator::with_authority(&cache, "http://127.0.0.1:1");
+        let grant = |name: &str, expires_in| {
+            LoginGrant::new(
+                "test",
+                TokenResponse {
+                    access_token: name.into(),
+                    refresh_token: Some(name.into()),
+                    expires_in,
+                    scope: DEFAULT_SCOPES.into(),
+                },
+            )
+            .unwrap()
+        };
+        auth.accept_login(&grant("original", 3600)).await.unwrap();
+        let candidate = grant("candidate", 3600);
+        assert_eq!(candidate.access_token().await.unwrap(), "candidate");
+        assert_eq!(auth.access_token().await.unwrap(), "original");
+        candidate.invalidate().await;
+        assert!(candidate.access_token().await.is_err());
+        assert!(auth.accept_login(&candidate).await.is_err());
+        assert!(auth.accept_login(&grant("expired", 0)).await.is_err());
+        assert_eq!(auth.load().unwrap().refresh_token, "original");
+        assert_eq!(auth.access_token().await.unwrap(), "original");
+        cleanup_cache(&cache);
     }
 
     #[tokio::test]

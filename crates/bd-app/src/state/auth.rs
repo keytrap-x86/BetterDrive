@@ -442,6 +442,7 @@ impl AppState {
             t!("status.unlinking").into_owned(),
             cx,
             move |bridge, host| {
+                host.ensure_can_disconnect()?;
                 // Propagate an error when an active folder could not be removed;
                 // when no folder was enabled, nothing needs to be removed.
                 if had_folder {
@@ -479,6 +480,8 @@ pub(crate) fn format_sign_in_error(code: &str, raw_message: &str) -> String {
 
 pub(super) fn format_sign_in_error_in_locale(code: &str, raw_message: &str, locale: &str) -> String {
     match code {
+        "profile_account" => t!("profile.wrong_drive", locale = locale).into_owned(),
+        "profile_busy" => t!("profile.busy", locale = locale).into_owned(),
         "auth_admin_consent" => t!("error.auth_admin_consent", locale = locale).into_owned(),
         "auth_conditional_access" => t!("error.auth_conditional_access", locale = locale).into_owned(),
         "auth_unauthorized_client" => t!("error.auth_unauthorized_client", locale = locale).into_owned(),

@@ -196,6 +196,80 @@ unsafe fn find_managed_deny_aces(dacl: *const ACL, user_sid: PSID) -> Vec<u32> {
     matches
 }
 
+/// Protect a newly created, empty staging directory before the app puts any
+/// personal data into it. A custom mount's parent may be a shared volume root.
+/// Only this user and LocalSystem need to access the new tree. Keep the handle
+/// open without delete sharing until the staging directory is ready to publish.
+pub fn protect_profile_staging_dir(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::io;
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SET_ACCESS};
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, WinLocalSystemSid, PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_MAX_SID_SIZE,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, WRITE_DAC,
+    };
+
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = handle.metadata()?;
+    if !meta.is_dir()
+        || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || std::fs::read_dir(path)?.next().is_some()
+    {
+        return Err(io::Error::other("expected an empty staging directory"));
+    }
+    let user = current_user_sid().ok_or_else(|| io::Error::other("cannot determine user SID"))?;
+    let mut system = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+    let mut size = SECURITY_MAX_SID_SIZE;
+    let null = std::ptr::null_mut();
+    // SAFETY: both SID buffers are DWORD-aligned, large enough and live through
+    // SetEntriesInAclW. The DACL belongs to LocalAlloc and is freed exactly once.
+    unsafe {
+        if CreateWellKnownSid(WinLocalSystemSid, null, system.as_mut_ptr().cast(), &mut size) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let entries = [user.as_ptr() as PSID, system.as_mut_ptr().cast()].map(|sid| EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_ALL_ACCESS,
+            grfAccessMode: SET_ACCESS,
+            grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            Trustee: TRUSTEE_W {
+                pMultipleTrustee: std::ptr::null_mut(),
+                MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+                TrusteeForm: TRUSTEE_IS_SID,
+                TrusteeType: TRUSTEE_IS_USER,
+                ptstrName: sid.cast(),
+            },
+        });
+        let mut dacl = std::ptr::null_mut();
+        let err = SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), std::ptr::null(), &mut dacl);
+        if err != ERROR_SUCCESS || dacl.is_null() {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        let err = SetSecurityInfo(
+            handle.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null,
+            null,
+            dacl,
+            std::ptr::null(),
+        );
+        LocalFree(dacl as HLOCAL);
+        if err != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+    }
+    Ok(handle)
+}
+
 /// Returns `true` if `dir` currently carries BetterDrive's managed read-only Deny ACE.
 pub(crate) fn has_dir_readonly_acl(dir: &Path) -> bool {
     let Some(sid_bytes) = current_user_sid() else {

@@ -653,6 +653,7 @@ impl AppState {
                 self.transfers.prefs = Arc::new(prefs);
                 self.sync_host_takeover_state(host_state);
                 self.migration.migrated_folders = migrated_folders;
+                self.offer_profile_import();
                 self.sync.last_sync = Some(now());
                 if !self.auth.secondary {
                     self.host.take_sync_links();

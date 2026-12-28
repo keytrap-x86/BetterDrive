@@ -10,6 +10,7 @@
 //! - `anchor`                        → number of the last known change
 //! - `changes`  {anchor, limit?}     → {updated, deleted, anchor, more}
 //! - `status`                        → {signedIn, ready}
+//! - `account`  {cached?, expected_drive_id?} → drive details. An expected ID requires a live match.
 //! - `login_begin` {client_id, scopes?, mode?} → {uri, code, expiresIn, mode}: PKCE browser URL (or device code fallback)
 //! - `login_finish`                  → waits for the confirmation (network, up to 10-15 min); {owner, kind}
 //! - `progress`                      → {reading}: items received by the read in progress, 0 when idle
@@ -24,7 +25,7 @@
 //! - `download_update` {repo, name, url, digest} → {path}: a release file, checked against its published SHA-256
 //! - `library_drive` {link}       → {driveId}: the drive of the library a SharePoint "Sync" link names
 //! - `share_link` {path}            → {url, scope}: a view-only link (organization on a work account)
-//! - `create_folder` {parent, name}  → created item
+//! - `create_folder` {parent, name, require_online?}  → created item (by default can be queued offline)
 //! - `create_file`   {parent, name, src} → created item (never overwrites)
 //! - `replace`       {id, src, base?}    → new content, if version `base` is still the current one
 //! - `move`          {id, parent, name, base?} → renames or moves
@@ -32,6 +33,7 @@
 //! - `refusals`                      → the last 50 refused writes [{when, action, what, code, reason}]
 //! - `clear_refusals`                → empties that journal
 
+pub mod known_folders;
 pub mod library;
 pub mod office_integration;
 pub mod outbox;
@@ -498,6 +500,10 @@ enum Request {
     CreateFolder {
         parent: String,
         name: String,
+        /// Some callers require a real, conflict-checked remote ID before
+        /// committing a local operation. Never queue these in the outbox.
+        #[serde(default)]
+        require_online: bool,
     },
     #[serde(rename = "create_file")]
     CreateFile {
@@ -531,6 +537,10 @@ enum Request {
     Account {
         #[serde(default)]
         cached: bool,
+        /// Sensitive operations need the current identity and quota. Never
+        /// return stale account metadata when an expected drive was supplied.
+        #[serde(default)]
+        expected_drive_id: Option<String>,
     },
     Prefs,
     #[serde(rename = "set_prefs")]
@@ -634,6 +644,51 @@ impl Failure {
 type Reply = Result<Value, Failure>;
 
 impl Bridge {
+    #[cfg(any(windows, test))]
+    fn profile_journal(&self) -> Result<known_folders::Journal, Failure> {
+        known_folders::Journal::open(&self.data_dir).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                Failure::new("profile_busy", e)
+            } else {
+                internal(e)
+            }
+        })
+    }
+
+    // Hold the lock through prefs::store. The rules and hidden ID list are shared by all accounts.
+    #[cfg(any(windows, test))]
+    fn protect_profile_prefs(
+        &self,
+        before: &prefs::Prefs,
+        wanted: &prefs::Prefs,
+    ) -> Result<Option<known_folders::Journal>, Failure> {
+        if wanted.hidden_folders == before.hidden_folders
+            && before.exclude == wanted.exclude
+            && before.exclude_paths == wanted.exclude_paths
+            && before.paused == wanted.paused
+        {
+            return Ok(None);
+        }
+        let journal = self.profile_journal()?;
+        let in_use = || Failure::new("profile_in_use", "Restore the Windows folder before hiding it.");
+        if journal.records().iter().any(|r| {
+            r.target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| wanted.excludes_path(n) && !before.excludes_path(n))
+        }) {
+            return Err(in_use());
+        }
+        if journal
+            .records()
+            .iter()
+            .any(|r| wanted.hides(&r.remote_id) && !before.hides(&r.remote_id))
+        {
+            return Err(in_use());
+        }
+        Ok(Some(journal))
+    }
+
     /// `data_dir` holds `state.db` and `token.json`, as for the command-line tool.
     pub fn open(data_dir: &Path) -> Result<Self, String> {
         let policy = bd_auth::policy::EnterprisePolicy::load().map_err(|e| e.to_string())?;
@@ -929,20 +984,34 @@ impl Bridge {
         // Writes hold the database lock only to check and then to record:
         // during the upload itself, other calls go through.
         let req = match req {
-            Request::CreateFolder { parent, name } => {
+            Request::CreateFolder {
+                parent,
+                name,
+                require_online,
+            } => {
                 let name = normalize_nfc(name);
-                return self.write_with_control(write::Op::CreateFolder { parent, name }, cancel, on_progress);
+                return self.write_with_control(
+                    write::Op::CreateFolder { parent, name },
+                    cancel,
+                    on_progress,
+                    require_online,
+                );
             }
             Request::CreateFile { parent, name, src } => {
                 let name = normalize_nfc(name);
-                return self.write_with_control(write::Op::CreateFile { parent, name, src }, cancel, on_progress);
+                return self.write_with_control(
+                    write::Op::CreateFile { parent, name, src },
+                    cancel,
+                    on_progress,
+                    false,
+                );
             }
             Request::Replace { id, src, base } => {
-                return self.write_with_control(write::Op::Replace { id, src, base }, cancel, on_progress)
+                return self.write_with_control(write::Op::Replace { id, src, base }, cancel, on_progress, false)
             }
             Request::Move { id, parent, name, base } => {
                 let name = normalize_nfc(name);
-                return self.write_with_control(write::Op::Move { id, parent, name, base }, cancel, on_progress);
+                return self.write_with_control(write::Op::Move { id, parent, name, base }, cancel, on_progress, false);
             }
             Request::MatchChild {
                 parent,
@@ -954,7 +1023,7 @@ impl Bridge {
                 return self.match_child(&parent, &name, folder, src.as_deref());
             }
             Request::Delete { id, base, recursive } => {
-                return self.write_with_control(write::Op::Delete { id, base, recursive }, cancel, on_progress)
+                return self.write_with_control(write::Op::Delete { id, base, recursive }, cancel, on_progress, false)
             }
             Request::Refresh {
                 min_interval,
@@ -1168,6 +1237,8 @@ impl Bridge {
                     .filter(|p| seen_paths.insert(p.to_lowercase()))
                     .collect();
                 let before = prefs::sync(&self.data_dir);
+                #[cfg(any(windows, test))]
+                let _profile_guard = self.protect_profile_prefs(&before, &wanted)?;
                 let after = prefs::store(&self.data_dir, wanted).map_err(internal)?;
                 self.invalidate_account_cache();
                 if before.paused && !after.paused {
@@ -1192,7 +1263,10 @@ impl Bridge {
                 }
                 return Ok(json!(*after));
             }
-            Request::Account { cached } => return self.account(cached),
+            Request::Account {
+                cached,
+                expected_drive_id,
+            } => return self.account(cached, expected_drive_id.as_deref()),
             Request::Progress => {
                 let reading = self.reading.load(std::sync::atomic::Ordering::Relaxed);
                 let total = self.reading_total.load(std::sync::atomic::Ordering::Relaxed);
@@ -1435,7 +1509,7 @@ impl Bridge {
                 let graph = self.graph()?;
                 // A personal OneDrive has no organization to limit the link to.
                 let personal = self
-                    .account(true)
+                    .account(true, None)
                     .ok()
                     .is_some_and(|account| account["driveType"] == "personal");
                 let scope = if personal { "anonymous" } else { "organization" };
@@ -1521,6 +1595,17 @@ impl Bridge {
                 }))
             }
             Request::SignOut => {
+                #[cfg(any(windows, test))]
+                let _profile_guard = {
+                    let journal = self.profile_journal()?;
+                    if journal.protects(&self.data_dir) {
+                        return Err(Failure::new(
+                            "profile_in_use",
+                            "Restore your Windows folders before signing out.",
+                        ));
+                    }
+                    journal
+                };
                 prefs::invalidate();
                 // A SharePoint library shares its owning work account's token.json:
                 // unlinking the library must not sign out the owning OneDrive account.
@@ -2275,6 +2360,13 @@ impl Bridge {
             .runtime
             .block_on(graph.drive_info())
             .map_err(|e| self.graph_failure(e))?;
+        #[cfg(any(windows, test))]
+        if known_folders::binding(&self.data_dir)
+            .map_err(internal)?
+            .is_some_and(|binding| binding.drive_id != info.id)
+        {
+            return Err(profile_account_mismatch());
+        }
         cache_drive_metadata(&self.data_dir, &info);
         let mut inner = self.locked()?;
         let _ = attach_info(&mut inner, info)?;
@@ -2381,9 +2473,19 @@ impl Bridge {
         mut op: write::Op,
         cancel: Option<&CancelToken>,
         on_progress: Option<TransferProgress<'_>>,
+        require_online: bool,
     ) -> Reply {
         if cancel.is_some_and(CancelToken::is_cancelled) {
             return Err(Failure::new("cancelled", "transfer cancelled"));
+        }
+        #[cfg(any(windows, test))]
+        if let write::Op::Move { id, .. } | write::Op::Delete { id, .. } = &op {
+            if known_folders::protected(&self.data_dir, id).map_err(internal)? {
+                return Err(Failure::new(
+                    "profile_in_use",
+                    "Restore the Windows folder before moving or deleting it.",
+                ));
+            }
         }
         // Reload shared preferences (exclusions, bandwidth limits, paused) before every write.
         let current_prefs = prefs::sync(&self.data_dir);
@@ -2393,7 +2495,7 @@ impl Bridge {
             }
         }
         let paused = current_prefs.paused;
-        if paused && !op.is_structural() {
+        if paused && (require_online || !op.is_structural()) {
             return Err(Failure::new("paused", "sync is paused"));
         }
         // Resolve any already-remapped provisional IDs before checks and reporting.
@@ -2476,6 +2578,7 @@ impl Bridge {
         let done = self.write_inner(
             op,
             paused,
+            require_online,
             kind,
             &what,
             activity_size,
@@ -2549,6 +2652,7 @@ impl Bridge {
         &self,
         op: write::Op,
         paused: bool,
+        require_online: bool,
         kind: bd_activity::Kind,
         what: &str,
         size: u64,
@@ -2573,6 +2677,9 @@ impl Bridge {
                 }
                 .check(op)?;
                 if paused || outbox::must_queue_structural(provider.store(), drive, plan.op())? {
+                    if require_online {
+                        return Err(W::Changed);
+                    }
                     let queued = outbox::enqueue_structural(provider.store(), drive, &plan)?;
                     return Ok(match queued {
                         Some(item) => write::Recorded::Wrote(item),
@@ -2588,16 +2695,27 @@ impl Bridge {
                 doing = doing.keyed(key);
             }
             let fallback_op = plan.op().clone();
-            let done = match self
-                .runtime
-                .block_on(plan.run_cancellable(&mut graph, cancel, on_progress))
-            {
+            let request = plan.run_cancellable(&mut graph, cancel, on_progress);
+            let result = if let Some(stop) = cancel.filter(|_| require_online) {
+                // Progressive folder creation has already committed an intent.
+                // A lost response is recovered by checking the live parent.
+                self.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        result = request => result,
+                        _ = stop.cancelled() => Err(W::Cancelled),
+                    }
+                })
+            } else {
+                self.runtime.block_on(request)
+            };
+            let done = match result {
                 Ok(done) => {
                     doing.done();
                     done
                 }
                 Err(e) => {
-                    if write::is_transient_write_error(&e) {
+                    if !require_online && write::is_transient_write_error(&e) {
                         let inner = lock()?;
                         let provider = inner.provider().map_err(|f| W::NotSignedIn(f.message))?;
                         let fb_plan = write::Guard {
@@ -2806,6 +2924,44 @@ impl Bridge {
         Ok(Value::Null)
     }
 
+    /// Validate the account in memory before making new credentials visible
+    /// to the drive, including a SharePoint profile sharing its token file.
+    fn accept_login(
+        &self,
+        grant: bd_auth::LoginGrant,
+        cancel: &AtomicBool,
+    ) -> Result<Option<bd_graph::DriveInfo>, Failure> {
+        let grant = Arc::new(grant);
+        #[cfg(any(windows, test))]
+        let journal = self.profile_journal()?;
+        #[cfg(any(windows, test))]
+        let checked = {
+            let owner = self.auth.cache_path().parent().ok_or_else(profile_account_mismatch)?;
+            if let Some(record) = journal.records().iter().find(|r| r.belongs_to(owner)) {
+                let graph = GraphClient::from_policy(grant.clone(), &self.policy).map_err(internal)?;
+                let info = self
+                    .runtime
+                    .block_on(graph.drive_info())
+                    .map_err(|e| self.graph_failure(e))?;
+                if record.drive_id != info.id {
+                    return Err(profile_account_mismatch());
+                }
+                (owner == self.data_dir && library::load(&self.data_dir).is_none()).then_some(info)
+            } else {
+                None
+            }
+        };
+        #[cfg(not(any(windows, test)))]
+        let checked = None;
+        if cancel.load(Ordering::Acquire) {
+            return Err(auth_failure(bd_auth::AuthError::Cancelled));
+        }
+        self.runtime
+            .block_on(self.auth.accept_login(&grant))
+            .map_err(auth_failure)?;
+        Ok(checked)
+    }
+
     fn login_finish(&self) -> Reply {
         let pending = self
             .pending_login
@@ -2830,17 +2986,18 @@ impl Bridge {
         let finished = match flow {
             PendingLoginFlow::Browser(login) => self
                 .runtime
-                .block_on(auth.finish_browser_login_cancellable(&client_id, login, &cancel)),
+                .block_on(auth.exchange_browser_login(&client_id, login, &cancel)),
             PendingLoginFlow::Device(code) => self
                 .runtime
-                .block_on(auth.finish_device_login_cancellable(&client_id, &code, &cancel)),
-        };
+                .block_on(auth.exchange_device_login(&client_id, &code, &cancel)),
+        }
+        .map_err(auth_failure)
+        .and_then(|grant| self.accept_login(grant, &cancel));
         if let Ok(mut active) = self.active_login_cancel.lock() {
             *active = None;
         }
-        finished.map_err(auth_failure)?;
+        let checked = finished?;
         self.clear_needs_sign_in();
-        let graph = self.graph()?;
         // Check existing account before attaching: if re-authenticating an already linked
         // profile, reject if the user signed into a different Microsoft account so state.db
         // is never cross-contaminated.
@@ -2856,13 +3013,15 @@ impl Bridge {
                 _ => None,
             }
         };
-        let info = self
-            .runtime
-            .block_on(graph.drive_info())
-            .map_err(|e| self.graph_failure(e))?;
-        cache_drive_metadata(&self.data_dir, &info);
+        let info = match checked {
+            Some(info) => info,
+            None => self
+                .runtime
+                .block_on(self.graph()?.drive_info())
+                .map_err(|e| self.graph_failure(e))?,
+        };
         let lib = library::load(&self.data_dir);
-        if let Some(expected) = existing_username {
+        if let Some(expected) = &existing_username {
             if lib.is_none() && !expected.eq_ignore_ascii_case(&info.owner) {
                 let _ = self.auth.logout();
                 self.mark_needs_sign_in();
@@ -2871,6 +3030,9 @@ impl Bridge {
                     format!("signed in as {}, expected {expected}", info.owner),
                 ));
             }
+        }
+        cache_drive_metadata(&self.data_dir, &info);
+        if existing_username.is_some() {
             return Ok(json!({ "owner": info.owner, "kind": info.kind.as_str() }));
         }
         let info = match lib {
@@ -3063,7 +3225,7 @@ impl Bridge {
 
     /// Owner and storage. The last answer is kept in a file, shown while
     /// offline and by the other processes.
-    fn account(&self, cached: bool) -> Reply {
+    fn account(&self, cached: bool, expected_drive_id: Option<&str>) -> Reply {
         let path = self.data_dir.join(ACCOUNT_FILE);
         let stored = || -> Option<Value> {
             let mut val: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
@@ -3083,12 +3245,18 @@ impl Bridge {
             }
             Some(val)
         };
-        if cached {
+        if cached && expected_drive_id.is_none() {
             return Ok(stored().unwrap_or(Value::Null));
         }
         let graph = self.graph()?;
         match self.runtime.block_on(graph.account_info()) {
             Ok(info) => {
+                if expected_drive_id.is_some_and(|id| id.is_empty() || info.id != id) {
+                    return Err(Failure::new(
+                        "wrong_account",
+                        "The current OneDrive account has changed.",
+                    ));
+                }
                 // A library has no owner of its own: it is shown by its title
                 // and the account it is read as.
                 let library = library::load(&self.data_dir);
@@ -3112,6 +3280,7 @@ impl Bridge {
                 let _ = write_atomic_file(&path, value.to_string().as_bytes());
                 Ok(value)
             }
+            Err(e) if expected_drive_id.is_some() => Err(self.graph_failure(e)),
             Err(e) => stored().ok_or_else(|| self.graph_failure(e)),
         }
     }
@@ -3561,6 +3730,14 @@ pub fn write_code(e: &write::WriteError) -> &'static str {
         W::Remote(_) => "rejected",
         W::Store(_) => "internal",
     }
+}
+
+#[cfg(any(windows, test))]
+fn profile_account_mismatch() -> Failure {
+    Failure::new(
+        "profile_account",
+        "Sign in with the OneDrive account linked to your Windows folders.",
+    )
 }
 
 fn auth_failure(e: bd_auth::AuthError) -> Failure {
@@ -4123,6 +4300,44 @@ mod tests {
     }
 
     #[test]
+    fn profile_import_guards_disconnect_visibility_and_structural_changes() {
+        let dir = data_dir();
+        let b = Bridge::open(dir.path()).unwrap();
+        let record = known_folders::Record {
+            folder: known_folders::Folder::Documents,
+            movement: Default::default(),
+            account: 1,
+            drive_id: "d".into(),
+            remote_id: "D".into(),
+            original: dir.path().join("Documents"),
+            target: dir.path().join("BetterDrive/Documents"),
+        };
+        let mut journal = known_folders::Journal::open(dir.path()).unwrap();
+        journal.remember(record).unwrap();
+        let hide = json!({"op":"set_prefs", "prefs":{"hidden_folders":["D"]}});
+        assert_eq!(ask(&b, hide.clone())["code"], "profile_busy");
+        drop(journal);
+        for request in [
+            hide,
+            json!({"op":"set_prefs","prefs":{"exclude_paths":["Documents"]}}),
+            json!({"op":"move", "id":"D", "parent":"R", "name":"New"}),
+            json!({"op":"delete", "id":"D", "recursive":true}),
+            json!({"op":"sign_out"}),
+        ] {
+            let response = ask(&b, request);
+            assert_eq!(response["code"], "profile_in_use", "{response}");
+        }
+        assert_eq!(ask(&b, json!({"op":"item","id":"D"}))["ok"]["id"], "D");
+        assert!(prefs::Prefs::load(dir.path()).hidden_folders.is_empty());
+        let ordinary = ask(
+            &b,
+            json!({"op":"set_prefs","prefs":{"paused":true, "hidden_folders":["another"]}}),
+        );
+        assert_eq!(ordinary["ok"]["hidden_folders"], json!(["another"]));
+        assert_eq!(ordinary["ok"]["paused"], true);
+    }
+
+    #[test]
     fn answers_listing_requests_in_json() {
         let dir = data_dir();
         let b = Bridge::open(dir.path()).unwrap();
@@ -4346,6 +4561,12 @@ mod tests {
             ask(&b, json!({"op": "set_prefs", "prefs": {"paused": true}}))["ok"]["paused"],
             true
         );
+        let strict = ask(
+            &b,
+            json!({"op":"create_folder", "parent":"D", "name":"New", "require_online":true}),
+        );
+        assert_eq!(strict["code"], "paused");
+        assert!(ask(&b, json!({"op":"child", "parent":"D", "name":"New"}))["ok"].is_null());
         let queued = ask(&b, json!({"op": "create_folder", "parent": "D", "name": "New"}));
         assert!(
             queued["ok"]["id"].as_str().is_some_and(|id| id.starts_with("local:")),
@@ -4480,6 +4701,139 @@ mod tests {
             }
         });
         (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn profile_reauthentication_checks_the_drive_before_publishing_credentials_even_after_db_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("token.json");
+        let old = json!({
+            "client_id":"test", "refresh_token":"old", "access_token":"original",
+            "access_expires_at":4_000_000_000u64, "scopes":DEFAULT_SCOPES,
+        })
+        .to_string();
+        std::fs::write(&token_path, &old).unwrap();
+        known_folders::Journal::open(dir.path())
+            .unwrap()
+            .remember(known_folders::Record {
+                folder: known_folders::Folder::Documents,
+                movement: Default::default(),
+                account: 1,
+                drive_id: "expected".into(),
+                remote_id: "documents".into(),
+                original: dir.path().join("Documents"),
+                target: dir.path().join("BetterDrive/Documents"),
+            })
+            .unwrap();
+        let identity = Arc::new(Mutex::new("other"));
+        let live = identity.clone();
+        let (base, server) = shared_runtime().unwrap().block_on(spawn_mock_http(move |path, req| {
+            let body = if path == "/devicecode" {
+                json!({"device_code":"test","user_code":"123","verification_uri":"http://localhost",
+                       "expires_in":120,"interval":1})
+            } else if path == "/token" {
+                json!({"access_token":"candidate","refresh_token":"new","expires_in":3600,"scope":DEFAULT_SCOPES})
+            } else if path.starts_with("/me/drive?") && req.to_ascii_lowercase().contains("bearer candidate") {
+                let id = *live.lock().unwrap();
+                if id == "offline" {
+                    return (404, vec![], "{}".to_owned());
+                }
+                json!({"id":id,"driveType":"personal","owner":{"user":{"email":"same@example.invalid"}}})
+            } else {
+                return (404, vec![], "{}".to_owned());
+            };
+            (200, vec![], body.to_string())
+        }));
+        let policy = bd_auth::policy::EnterprisePolicy {
+            authority_url: base.clone(),
+            graph_base_url: base,
+            ..Default::default()
+        };
+        let bridge = Bridge::open_with_policy(dir.path(), policy).unwrap();
+        let login = || {
+            let started = ask(
+                &bridge,
+                json!({"op":"login_begin","client_id":"test","mode":"device_code"}),
+            );
+            assert_eq!(started["ok"]["code"], "123", "{started}");
+            ask(&bridge, json!({"op":"login_finish"}))
+        };
+        for (drive, code) in [("other", "profile_account"), ("offline", "network")] {
+            *identity.lock().unwrap() = drive;
+            let result = login();
+            assert_eq!(result["code"], code, "{result}");
+            assert_eq!(std::fs::read_to_string(&token_path).unwrap(), old);
+            assert!(!dir.path().join(ACCOUNT_FILE).exists());
+            assert_eq!(ask(&bridge, json!({"op":"status"}))["ok"]["ready"], false);
+        }
+        *identity.lock().unwrap() = "expected";
+        assert_eq!(login()["ok"]["owner"], "same@example.invalid");
+        let token: Value = serde_json::from_slice(&std::fs::read(&token_path).unwrap()).unwrap();
+        assert_eq!(token["access_token"], "candidate");
+        assert_eq!(ask(&bridge, json!({"op":"status"}))["ok"]["ready"], true);
+        server.abort();
+    }
+
+    #[test]
+    fn profile_import_requires_a_live_drive_and_reserves_a_real_unshared_folder() {
+        let dir = data_dir();
+        let token = json!({
+            "client_id": "test-client",
+            "refresh_token": "fixture",
+            "scopes": DEFAULT_SCOPES,
+            "access_token": "fixture",
+            "access_expires_at": 4_000_000_000u64,
+        });
+        std::fs::write(dir.path().join("token.json"), token.to_string()).unwrap();
+        let bridge = Bridge::open(dir.path()).unwrap();
+        let offline = Arc::new(AtomicBool::new(false));
+        let server_offline = offline.clone();
+        let (base, server) = bridge.runtime.block_on(spawn_mock_http(move |path, req| {
+            if server_offline.load(Ordering::SeqCst) {
+                return (404, vec![], "{}".to_owned());
+            }
+            let reply = if path.starts_with("/me/drive?") {
+                json!({"id":"d","owner":{"user":{"email":"test@example.invalid"}},"quota":{"total":500,"used":100}})
+            } else if path == "/me/drive/items/R/children" && req.starts_with("POST ") {
+                json!({"id":"cloud-desktop","name":"Desktop","folder":{},"parentReference":{"id":"R"}})
+            } else {
+                return (404, vec![], "{}".to_owned());
+            };
+            (200, vec![], reply.to_string())
+        }));
+        *bridge.graph.lock().unwrap() =
+            Some(GraphClient::with_base(Arc::new(bd_auth::StaticToken("fixture".into())), &base).unwrap());
+        let checked = json!({"op":"account","expected_drive_id":"d"});
+        assert_eq!(ask(&bridge, checked.clone())["ok"]["quotaUsed"], 100);
+        assert_eq!(
+            ask(
+                &bridge,
+                json!({"op":"account","expected_drive_id":"another","cached":true})
+            )["code"],
+            "wrong_account"
+        );
+        let reserved = ask(
+            &bridge,
+            json!({
+                "op":"create_folder", "name":"Desktop", "parent":"R", "require_online":true,
+            }),
+        );
+        assert_eq!(reserved["ok"]["id"], "cloud-desktop", "{reserved}");
+        for (field, expected) in [("folder", true), ("canAdd", true), ("locked", false), ("shared", false)] {
+            assert_eq!(reserved["ok"][field], expected, "{reserved}");
+        }
+        assert_eq!(reserved["ok"]["parent"], "R");
+        assert_eq!(reserved["ok"]["name"], "Desktop");
+        assert_eq!(
+            ask(&bridge, json!({"op":"child","parent":"R","name":"Desktop"})),
+            reserved
+        );
+
+        offline.store(true, Ordering::SeqCst);
+        assert!(ask(&bridge, checked)["error"].is_string());
+        // Existing callers can still use their last known account details.
+        assert_eq!(ask(&bridge, json!({"op":"account"}))["ok"]["driveId"], "d");
+        server.abort();
     }
 
     #[test]
