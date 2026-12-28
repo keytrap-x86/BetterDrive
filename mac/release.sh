@@ -1,7 +1,8 @@
 #!/bin/sh
 # The Mac part of a version: signed and notarised app in a disk image, and
-# the signed update feed. With PUBLISH=1 they are added to the draft release
-# the CI made for the tag, which is then published.
+# the signed update feed. PUBLISH=1 also signs the Windows/Linux manifest
+# and publishes the verified CI draft. Set CONFIRM_UPDATE_COMMIT to the full
+# SHA of the independently reviewed commit before publishing.
 #
 #   VERSION=0.0.2 BUILD=2 NOTARY_PROFILE=betterdrive-notary ./release.sh
 #
@@ -19,6 +20,14 @@ KEY="${UPDATE_PUBLIC_KEY:-$(sed -n 's/^BD_UPDATE_PUBLIC_KEY *= *//p' Config.xcco
 if [ -z "$KEY" ]; then
     echo "error: update public key missing (UPDATE_PUBLIC_KEY or Config.xcconfig)." >&2
     exit 1
+fi
+
+if [ "${PUBLISH:-0}" = "1" ]; then
+    : "${CONFIRM_UPDATE_COMMIT:?set CONFIRM_UPDATE_COMMIT to the reviewed commit SHA}"
+    if ! command -v cargo >/dev/null 2>&1; then
+        export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:/usr/local/opt/rustup/bin:$PATH"
+    fi
+    python3 -I ../.github/release.py preflight "$REPO" "$VERSION"
 fi
 
 VERSION="$VERSION" BUILD="$BUILD" UPDATE_PUBLIC_KEY="$KEY" NOTARY_PROFILE="$NOTARY_PROFILE" ./package.sh
@@ -41,29 +50,16 @@ dist/tools/generate_appcast \
     --download-url-prefix "https://github.com/$REPO/releases/download/v$VERSION/" \
     "$FEED"
 
+set -- "$FEED/$DMG" "$FEED/appcast.xml"
 if [ -n "$PKG" ]; then
     cp "dist/$PKG" "$FEED/$PKG"
-    echo "--- Ready: $FEED/$DMG, $FEED/$PKG and $FEED/appcast.xml"
-else
-    echo "--- Ready: $FEED/$DMG and $FEED/appcast.xml"
+    set -- "$@" "$FEED/$PKG"
 fi
-# Pushing the tag v$VERSION makes the CI prepare a draft release with the
-# Windows and Linux files and the notes. This adds the Mac files to it and
-# publishes it.
+
 if [ "${PUBLISH:-0}" = "1" ]; then
-    if [ -n "$PKG" ]; then
-        gh release upload "v$VERSION" "$FEED/$DMG" "$FEED/$PKG" "$FEED/appcast.xml" --repo "$REPO" --clobber
-    else
-        gh release upload "v$VERSION" "$FEED/$DMG" "$FEED/appcast.xml" --repo "$REPO" --clobber
-    fi
-    gh release edit "v$VERSION" --repo "$REPO" --draft=false --latest
+    python3 -I ../.github/release.py publish "$REPO" "$VERSION" "$@"
     echo "Published: https://github.com/$REPO/releases/tag/v$VERSION"
 else
-    echo "Not published. Once the draft release v$VERSION exists (CI, on the tag):"
-    if [ -n "$PKG" ]; then
-        echo "  gh release upload v$VERSION $FEED/$DMG $FEED/$PKG $FEED/appcast.xml --repo $REPO --clobber"
-    else
-        echo "  gh release upload v$VERSION $FEED/$DMG $FEED/appcast.xml --repo $REPO --clobber"
-    fi
-    echo "  gh release edit v$VERSION --repo $REPO --draft=false --latest"
+    echo "Mac files ready in $FEED. Nothing published."
+    echo "Once tag CI has passed, re-run with PUBLISH=1 and CONFIRM_UPDATE_COMMIT=<reviewed full SHA>."
 fi

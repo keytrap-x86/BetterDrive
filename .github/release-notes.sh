@@ -42,6 +42,8 @@ cat <<NOTES
 | Debian or Ubuntu | [BetterDrive-$version-linux-amd64.deb]($base/BetterDrive-$version-linux-amd64.deb) |
 
 BetterDrive updates itself after that, except when installed from the \`.deb\`.
-The Windows installers are not code-signed yet: Windows may ask for a confirmation.
+The signed [update manifest]($base/latest.json) covers the Windows and Linux downloads.
+Its [detached signature]($base/latest.json.sig) is checked by compatible BetterDrive clients.
+Windows installers do not yet carry an Authenticode signature. Windows may ask for confirmation.
 \`appcast.xml\` is the update feed read by the Mac app.
 NOTES

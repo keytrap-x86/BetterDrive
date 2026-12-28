@@ -51,6 +51,7 @@ bd-auth = { path = "crates/bd-auth" }
 bd-hash = { path = "crates/bd-hash" }
 bd-sync = { path = "crates/bd-sync" }
 bd-provider = { path = "crates/bd-provider" }
+bd-update-signature = { path = "crates/bd-update-signature" }
 
 [profile.release]
 lto = "thin"
