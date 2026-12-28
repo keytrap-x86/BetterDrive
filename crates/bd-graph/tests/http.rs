@@ -13,6 +13,13 @@ use tokio::net::TcpListener;
 use wiremock::matchers::{body_bytes, body_json, header, method, path, query_param};
 use wiremock::{Match, Mock, MockServer, Request, Respond, ResponseTemplate};
 
+/// Each test has its own Tokio runtime, but Graph clients share a connection
+/// pool. Reusing Wiremock's port can pick up a socket owned by a runtime
+/// that is shutting down and spuriously retry a PUT or a range request.
+async fn mock_server() -> MockServer {
+    MockServer::builder().start().await
+}
+
 fn client(server: &MockServer) -> GraphClient {
     GraphClient::with_base(Arc::new(StaticToken("jeton".into())), &server.uri())
         .unwrap()
@@ -29,7 +36,7 @@ fn item_json(id: &str, name: &str, etag: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn delta_follows_links_and_sends_the_token() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let next = format!("{}/suite", server.uri());
     Mock::given(method("GET"))
         .and(path("/me/drive/root/delta"))
@@ -61,7 +68,7 @@ async fn delta_follows_links_and_sends_the_token() {
 
 #[tokio::test]
 async fn throttling_is_retried_after_the_requested_delay() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("GET"))
         .and(path("/me/drive/root/delta"))
         .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
@@ -83,7 +90,7 @@ async fn throttling_is_retried_after_the_requested_delay() {
 
 #[tokio::test]
 async fn expired_delta_token_is_reported() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(410))
         .mount(&server)
@@ -97,7 +104,7 @@ async fn expired_delta_token_is_reported() {
 
 #[tokio::test]
 async fn download_follows_the_redirect_and_writes_the_file() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("GET"))
         .and(path("/me/drive/items/A%211/content"))
         .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/blob", server.uri())))
@@ -119,7 +126,7 @@ async fn download_follows_the_redirect_and_writes_the_file() {
 
 #[tokio::test]
 async fn download_handles_empty_file_and_multi_mib_payload() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("GET"))
         .and(path("/me/drive/items/EMPTY/content"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(Vec::<u8>::new()))
@@ -246,7 +253,7 @@ fn download_uses_bufwriter_and_avoids_per_file_sync_all() {
 
 #[tokio::test]
 async fn small_upload_refuses_to_overwrite_and_reports_name_conflicts() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("PUT"))
         .and(path("/me/drive/items/PARENT:/Note%20%C3%A9t%C3%A9%2Etxt:/content"))
         .and(query_param("@microsoft.graph.conflictBehavior", "fail"))
@@ -279,7 +286,7 @@ async fn small_upload_refuses_to_overwrite_and_reports_name_conflicts() {
 
 #[tokio::test]
 async fn replace_and_delete_are_guarded_by_the_etag() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("PUT"))
         .and(path("/me/drive/items/ID/content"))
         .and(header("if-match", "bon"))
@@ -330,7 +337,7 @@ async fn replace_and_delete_are_guarded_by_the_etag() {
 
 #[tokio::test]
 async fn create_folder_posts_to_children() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("POST"))
         .and(path("/me/drive/items/PARENT/children"))
         .and(wiremock::matchers::body_partial_json(serde_json::json!({
@@ -349,7 +356,7 @@ async fn create_folder_posts_to_children() {
 
 #[tokio::test]
 async fn large_upload_goes_through_a_session_in_ordered_chunks() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let upload_url = format!("{}/session/1", server.uri());
     Mock::given(method("POST"))
         .and(path("/me/drive/items/PARENT:/gros%2Ebin:/createUploadSession"))
@@ -397,7 +404,7 @@ async fn large_upload_goes_through_a_session_in_ordered_chunks() {
 
 #[tokio::test]
 async fn move_is_a_single_patch_and_reports_name_conflicts() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("PATCH"))
         .and(path("/me/drive/items/F1"))
         .and(header("if-match", "e1"))
@@ -443,7 +450,7 @@ async fn move_is_a_single_patch_and_reports_name_conflicts() {
 
 #[tokio::test]
 async fn a_ranged_download_asks_for_the_bytes_and_cuts_a_whole_answer() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("GET"))
         .and(path("/me/drive/items/A/content"))
         .and(header("range", "bytes=10-14"))
@@ -470,7 +477,7 @@ async fn a_ranged_download_asks_for_the_bytes_and_cuts_a_whole_answer() {
 
 #[tokio::test]
 async fn empty_file_uploads_send_explicit_content_length() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("PUT"))
         .and(path("/me/drive/items/P:/empty%2Etxt:/content"))
         .and(header("content-length", "0"))
@@ -531,8 +538,8 @@ impl Respond for RangeResponder {
 
 #[tokio::test]
 async fn ranged_download_caches_redirected_cdn_url_without_leaking_token() {
-    let graph = MockServer::start().await;
-    let cdn = MockServer::start().await;
+    let graph = mock_server().await;
+    let cdn = mock_server().await;
     let payload: Vec<u8> = (0..100u8).collect();
     let cdn_url = format!("{}/blob?sig=preauth", cdn.uri());
 
@@ -578,8 +585,8 @@ async fn ranged_download_caches_redirected_cdn_url_without_leaking_token() {
 }
 
 async fn assert_stale_cdn_status_evicts_and_refreshes(stale_status: u16) {
-    let graph = MockServer::start().await;
-    let cdn = MockServer::start().await;
+    let graph = mock_server().await;
+    let cdn = mock_server().await;
     let payload: Vec<u8> = b"0123456789abcdef".to_vec();
 
     // First redirect points to /blob-v1, second redirect points to /blob-v2.
@@ -649,8 +656,8 @@ async fn cached_download_url_stale_statuses_evict_and_fallback_to_graph() {
 
 #[tokio::test]
 async fn cached_download_url_412_evicts_and_returns_precondition_failed_without_fallback() {
-    let graph = MockServer::start().await;
-    let cdn = MockServer::start().await;
+    let graph = mock_server().await;
+    let cdn = mock_server().await;
     let payload: Vec<u8> = b"abcdefghij".to_vec();
 
     Mock::given(method("GET"))
@@ -720,8 +727,8 @@ impl Match for NoHeader {
 
 #[tokio::test]
 async fn cached_download_url_isolates_etags_and_respects_ttl() {
-    let graph = MockServer::start().await;
-    let cdn = MockServer::start().await;
+    let graph = mock_server().await;
+    let cdn = mock_server().await;
 
     // Distinct If-Match values resolve and cache separate CDN URLs.
     Mock::given(method("GET"))
@@ -784,8 +791,8 @@ async fn cached_download_url_isolates_etags_and_respects_ttl() {
     assert_eq!(c.download_range_matching("VER", 0, 5, None).await.unwrap(), b"ccccc");
 
     // Expired TTL entries must not be reused.
-    let ttl_graph = MockServer::start().await;
-    let ttl_cdn = MockServer::start().await;
+    let ttl_graph = mock_server().await;
+    let ttl_cdn = mock_server().await;
     Mock::given(method("GET"))
         .and(path("/me/drive/items/TTL/content"))
         .respond_with(ResponseTemplate::new(302).insert_header("Location", format!("{}/old", ttl_cdn.uri())))
@@ -826,8 +833,8 @@ async fn cached_download_url_isolates_etags_and_respects_ttl() {
 }
 
 async fn run_100_chunk_benchmark(ttl: Option<Duration>, delay: Duration) -> (usize, usize, Duration) {
-    let graph = MockServer::start().await;
-    let cdn = MockServer::start().await;
+    let graph = mock_server().await;
+    let cdn = mock_server().await;
     let chunk_len = 64usize;
     let chunks = 100usize;
     let payload: Vec<u8> = (0..(chunk_len * chunks)).map(|i| (i % 251) as u8).collect();
@@ -905,7 +912,7 @@ async fn benchmark_100_sequential_ranged_reads_before_and_after_caching() {
 
 #[tokio::test]
 async fn upload_replace_rejects_empty_if_match_without_network_calls() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let dir = tempfile::tempdir().unwrap();
     let small = dir.path().join("small.bin");
     std::fs::write(&small, b"hello").unwrap();
@@ -929,7 +936,7 @@ async fn upload_replace_rejects_empty_if_match_without_network_calls() {
 
 #[tokio::test]
 async fn chunked_upload_replace_sends_if_match_on_session_and_every_chunk_without_auth() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let upload_url = format!("{}/session/replace", server.uri());
     Mock::given(method("POST"))
         .and(path("/me/drive/items/ID/createUploadSession"))
@@ -987,7 +994,7 @@ async fn chunked_upload_replace_sends_if_match_on_session_and_every_chunk_withou
 
 #[tokio::test]
 async fn chunked_upload_replace_412_on_intermediate_chunk_deletes_session() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let upload_url = format!("{}/session/replace-mid", server.uri());
     Mock::given(method("POST"))
         .and(path("/me/drive/items/ID/createUploadSession"))
@@ -1033,7 +1040,7 @@ async fn chunked_upload_replace_412_on_intermediate_chunk_deletes_session() {
 
 #[tokio::test]
 async fn chunked_upload_replace_412_on_final_chunk_deletes_session() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let upload_url = format!("{}/session/replace-final", server.uri());
     Mock::given(method("POST"))
         .and(path("/me/drive/items/ID/createUploadSession"))
@@ -1087,7 +1094,7 @@ async fn chunked_upload_replace_412_on_final_chunk_deletes_session() {
 
 #[tokio::test]
 async fn chunked_upload_new_omits_if_match() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let upload_url = format!("{}/session/new", server.uri());
     Mock::given(method("POST"))
         .and(path("/me/drive/items/PARENT:/new%2Ebin:/createUploadSession"))
@@ -1159,7 +1166,7 @@ impl wiremock::Respond for MutateFileResponder {
 
 #[tokio::test]
 async fn session_upload_mutated_between_chunks_deletes_session_and_returns_local_file_changed() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let upload_url = format!("{}/session/mutate", server.uri());
     Mock::given(method("POST"))
         .and(path("/me/drive/items/PARENT:/mut%2Ebin:/createUploadSession"))
@@ -1210,7 +1217,7 @@ async fn session_upload_mutated_between_chunks_deletes_session_and_returns_local
 
 #[tokio::test]
 async fn session_upload_truncated_between_chunks_deletes_session_and_returns_local_file_changed() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let upload_url = format!("{}/session/trunc", server.uri());
     Mock::given(method("POST"))
         .and(path("/me/drive/items/PARENT:/trunc%2Ebin:/createUploadSession"))
@@ -1249,7 +1256,7 @@ async fn session_upload_truncated_between_chunks_deletes_session_and_returns_loc
 
 #[tokio::test]
 async fn uploads_populate_missing_quick_xor_hash_for_simple_and_session_uploads() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
 
     // 1. Simple upload where Graph omits quickXorHash.
     let small_bytes = b"hello without hash";
@@ -1321,7 +1328,7 @@ async fn uploads_populate_missing_quick_xor_hash_for_simple_and_session_uploads(
 
 #[tokio::test]
 async fn session_upload_resync_recomputes_quick_xor_hash_accurately() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let upload_url = format!("{}/session/resync", server.uri());
     Mock::given(method("POST"))
         .and(path("/me/drive/items/PARENT:/resync%2Ebin:/createUploadSession"))
@@ -1415,7 +1422,7 @@ async fn raw_http_server(response: Vec<u8>) -> (String, Arc<AtomicUsize>) {
 
 #[tokio::test]
 async fn download_retries_on_quickxor_mismatch_and_recovers() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let good = b"good payload bytes".to_vec();
     let bad = b"BAD! payload bytes".to_vec();
     Mock::given(method("GET"))
@@ -1447,7 +1454,7 @@ async fn download_retries_on_quickxor_mismatch_and_recovers() {
 
 #[tokio::test]
 async fn download_rejects_persistent_hash_mismatch_and_removes_file() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("GET"))
         .and(path("/me/drive/items/CORRUPT/content"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(b"corrupted".to_vec()))
@@ -1472,7 +1479,7 @@ async fn download_rejects_persistent_hash_mismatch_and_removes_file() {
 
 #[tokio::test]
 async fn download_does_not_retry_on_412_precondition_failed() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("GET"))
         .and(path("/me/drive/items/STALE/content"))
         .and(header("if-match", "\"v1\""))
@@ -1495,7 +1502,7 @@ async fn download_does_not_retry_on_412_precondition_failed() {
 
 #[tokio::test]
 async fn download_without_expected_hash_still_checks_size_and_computes_receipt() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let payload = b"hello world".to_vec();
     Mock::given(method("GET"))
         .and(path("/me/drive/items/NOHASH/content"))
@@ -1560,7 +1567,7 @@ async fn download_rejects_truncated_200_body_and_removes_file() {
 
 #[tokio::test]
 async fn range_download_rejects_missing_or_misaligned_content_range() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("GET"))
         .and(path("/me/drive/items/MISSING/content"))
         .respond_with(ResponseTemplate::new(206).set_body_bytes(b"abcde".to_vec()))
@@ -1620,7 +1627,7 @@ async fn range_download_rejects_short_206_body_and_truncated_200_fallback() {
 
 #[tokio::test]
 async fn web_url_and_item_web_actions_reject_non_https_and_encode_sharepoint_ids() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let mock_non_https = r#"{"id":"1","webUrl":"file:///tmp/canary.txt","sharepointIds":{"siteUrl":"https://contoso.sharepoint.com/sites/Team","listId":"1111&injected=1","listItemId":"42#frag"}}"#;
     Mock::given(method("GET"))
         .and(path("/me/drive/items/1"))
@@ -1683,7 +1690,7 @@ async fn download_reports_progress_and_aborts_immediately_on_cancel_cleaning_tem
     use tokio::io::AsyncWriteExt;
 
     // 1. Progress callbacks fire during a multi-chunk download.
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let payload = vec![42u8; 256 * 1024];
     Mock::given(method("GET"))
         .and(path("/me/drive/items/DL1/content"))
@@ -1773,7 +1780,7 @@ async fn upload_session_reports_chunk_progress_and_supports_cancellation() {
     use bd_graph::CancelToken;
     use std::sync::Mutex;
 
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let upload_url = format!("{}/session/progress", server.uri());
     Mock::given(method("POST"))
         .and(path("/me/drive/items/PARENT:/big%2Ebin:/createUploadSession"))
@@ -1837,7 +1844,7 @@ async fn upload_session_reports_chunk_progress_and_supports_cancellation() {
 
 #[tokio::test]
 async fn shared_with_me_and_cross_drive_delta_children_and_download() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     let next_swm = format!("{}/swm-page-2", server.uri());
     Mock::given(method("GET"))
         .and(path("/me/drive/sharedWithMe"))
@@ -1943,7 +1950,7 @@ async fn shared_with_me_and_cross_drive_delta_children_and_download() {
 
 #[tokio::test]
 async fn socket_io_subscription_fetches_personal_and_sharepoint_endpoints() {
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("GET"))
         .and(path("/me/drive/root/subscriptions/socketIo"))
         .and(header("authorization", "Bearer jeton"))
@@ -1989,7 +1996,7 @@ async fn socket_io_subscription_fetches_personal_and_sharepoint_endpoints() {
 async fn socket_io_subscription_errors_without_notification_url_and_test_doubles_return_none() {
     use bd_graph::{FakeDrive, MemoryDrive, PushSubscriptionSource};
 
-    let server = MockServer::start().await;
+    let server = mock_server().await;
     Mock::given(method("GET"))
         .and(path("/me/drive/root/subscriptions/socketIo"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
