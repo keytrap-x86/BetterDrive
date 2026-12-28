@@ -20,6 +20,9 @@ ignore = [
     { id = "RUSTSEC-2026-0459", reason = "BetterDrive only opens its own local state database, not untrusted SQLite+WAL files" },
     # chrono is pulled in transitively by gpui-pre with no drop-in upgrade.
     { id = "RUSTSEC-2026-0543", reason = "chrono is a transitive dependency of gpui-pre with no drop-in replacement" },
+    # Remove with the matching bans when https://github.com/RustSec/advisory-db/pull/3841 lands.
+    # The upstream 5.19.1 backport is fixed, but RustSec currently lists only >=6.9.0.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.1 includes z-galaxy/zbus#2267, vulnerable versions are denied below", expiry = "2027-01-11", allow = ["accesskit_unix", "ashpd", "atspi-common", "atspi-proxies", "ksni", "oo7"] },
 ]
 
 [licenses]
@@ -55,6 +58,12 @@ wildcards = "allow"
 highlight = "all"
 workspace-default-features = "allow"
 external-default-features = "allow"
+
+# Enforce the fixed ranges from RustSec/advisory-db#3841 even with the older database.
+deny = [
+    { crate = "zbus:<5.19.1", reason = "RUSTSEC-2026-0724" },
+    { crate = "zbus:>=6.0.0, <6.9.0", reason = "RUSTSEC-2026-0724" },
+]
 
 # Explicit allowlist for unavoidable transitive duplicate crate versions.
 # Entries are pinned to the older transitive semver so newly introduced

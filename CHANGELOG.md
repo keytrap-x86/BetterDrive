@@ -14,6 +14,9 @@ taken from this file.
 
 Verification in progressive mode uses about one download in addition to the upload. Keep a separate backup of important files. [Read the Windows folder guide](https://github.com/keytrap-x86/BetterDrive/blob/v0.8.0/docs/windows-profile-folders.md).
 
+### Security
+- Updated the Linux D-Bus client to keep the connection working when a message contains an unknown header field or flag ([RUSTSEC-2026-0724](https://github.com/z-galaxy/zbus/issues/2264)).
+
 ## [0.7.2]
 
 ### Fixed
