@@ -196,6 +196,47 @@ unsafe fn find_managed_deny_aces(dacl: *const ACL, user_sid: PSID) -> Vec<u32> {
     matches
 }
 
+/// Read back the protected ACL on the same handle. An empty directory on
+/// a volume that ignores protection must never receive profile data.
+fn verify_staging_acl(handle: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Security::Authorization::GetSecurityInfo;
+    use windows_sys::Win32::Security::{GetSecurityDescriptorControl, IsValidAcl, SE_DACL_PROTECTED};
+
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let mut acl: *mut ACL = std::ptr::null_mut();
+    let (mut control, mut revision) = (0, 0);
+    // SAFETY: the directory handle stays open. GetSecurityInfo returns the
+    // ACL inside the descriptor, which we release after its last use.
+    let protected = unsafe {
+        let err = GetSecurityInfo(
+            handle.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut acl,
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        if err != ERROR_SUCCESS {
+            return Err(std::io::Error::from_raw_os_error(err as i32));
+        }
+        let ok = !sd.is_null()
+            && !acl.is_null()
+            && GetSecurityDescriptorControl(sd, &mut control, &mut revision) != 0
+            && control & SE_DACL_PROTECTED != 0
+            && IsValidAcl(acl) != 0
+            && (*acl).AceCount == 2;
+        LocalFree(sd as HLOCAL);
+        ok
+    };
+    if !protected {
+        return Err(std::io::Error::other("could not verify private staging permissions"));
+    }
+    Ok(())
+}
+
 /// Protect a newly created, empty staging directory before the app puts any
 /// personal data into it. A custom mount's parent may be a shared volume root.
 /// Only this user and LocalSystem need to access the new tree. Keep the handle
@@ -210,12 +251,15 @@ pub fn protect_profile_staging_dir(path: &Path) -> std::io::Result<std::fs::File
         SUB_CONTAINERS_AND_OBJECTS_INHERIT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, WRITE_DAC,
+        FILE_ALL_ACCESS, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, WRITE_DAC,
     };
 
+    // SetSecurityInfo can enumerate the directory when applying inheritable
+    // entries. FILE_GENERIC_READ includes FILE_LIST_DIRECTORY and READ_CONTROL
+    // for the ACL check. Attribute access alone is insufficient.
     let handle = std::fs::OpenOptions::new()
-        .access_mode(WRITE_DAC | FILE_READ_ATTRIBUTES)
+        .access_mode(WRITE_DAC | FILE_GENERIC_READ)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
@@ -267,7 +311,28 @@ pub fn protect_profile_staging_dir(path: &Path) -> std::io::Result<std::fs::File
             return Err(io::Error::from_raw_os_error(err as i32));
         }
     }
+    verify_staging_acl(&handle)?;
+    if std::fs::read_dir(path)?.next().is_some() {
+        return Err(io::Error::other("staging directory changed while applying permissions"));
+    }
     Ok(handle)
+}
+
+#[test]
+fn private_staging_supports_nested_copies_and_blocks_replacement_before_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let stage = dir.join(".betterdrive-import-test");
+    let published = dir.join("Documents");
+    std::fs::create_dir(&stage).unwrap();
+    let guard = protect_profile_staging_dir(&stage).expect("protect staging directory");
+    std::fs::create_dir(stage.join("photos")).unwrap();
+    std::fs::write(stage.join("photos/test.jpg"), b"fixture").unwrap();
+    assert!(std::fs::rename(&stage, &published).is_err());
+    drop(guard);
+    assert!(protect_profile_staging_dir(&stage).is_err());
+    std::fs::rename(&stage, &published).unwrap();
+    assert_eq!(std::fs::read(published.join("photos/test.jpg")).unwrap(), b"fixture");
 }
 
 /// Returns `true` if `dir` currently carries BetterDrive's managed read-only Deny ACE.
