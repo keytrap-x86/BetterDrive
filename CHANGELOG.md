@@ -14,6 +14,9 @@ taken from this file.
 - After taking over an existing OneDrive folder, BetterDrive recognizes a Desktop already inside that folder and skips a redundant migration.
 - BetterDrive saves manual Desktop icon positions and asks Explorer to restore them after a move, including a progressive move resumed after an interruption.
 
+### Security
+- Updated the Linux D-Bus dependencies to zbus 5.19.2 and 6.11.1 and zvariant 5.15.2 to address [RUSTSEC-2026-0740](https://rustsec.org/advisories/RUSTSEC-2026-0740.html) and [RUSTSEC-2026-0741](https://rustsec.org/advisories/RUSTSEC-2026-0741.html).
+
 ## [0.8.1]
 
 ### Security
