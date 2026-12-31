@@ -6,7 +6,7 @@ mod transfer;
 
 use std::path::Path;
 
-use bd_ffi::known_folders::online::Transfer;
+use bd_ffi::known_folders::{online::Transfer, Folder};
 use bd_ffi::prefs::Prefs;
 use rust_i18n::t;
 
@@ -104,6 +104,11 @@ impl Job<'_> {
         self.check_cancel()?;
         guard.unchanged()?;
         let mut record = catalog.reserve(record)?;
+        let layout = if record.folder == Folder::Desktop {
+            self.system.capture_desktop(&record.original)
+        } else {
+            None
+        };
         self.check_cancel()?;
         guard.unchanged()?;
         let (snapshot, mut inventory) = snapshot.save(&env.data_dir, &record)?;
@@ -112,8 +117,8 @@ impl Job<'_> {
             files: item.summary.files.saturating_sub(item.summary.local_only),
         };
         // Neither the remote writer nor the removal worker can run until the
-        // inventory, empty receipt database and association are all durable.
-        let mut receipts = Receipts::create(&env.data_dir, &record.movement)?;
+        // inventory, receipt database and association are all durable.
+        let mut receipts = Receipts::create(&env.data_dir, &record.movement, layout)?;
         journal.remember(record).map_err(journal_error)?;
         inventory.disable_cleanup(true);
         receipts.disable_cleanup(true);
@@ -175,6 +180,15 @@ impl Job<'_> {
         if let Some((_, watch)) = before {
             self.check_cancel()?;
             self.switch(&switching, Location::BetterDrive, &[watch])?;
+        }
+        // Also handles a restart after Windows switched but before we restored
+        // the icons. Consume once so cleanup retries preserve later user edits.
+        if record.folder == Folder::Desktop {
+            match receipts.take_desktop() {
+                Ok(Some(layout)) => self.system.restore_desktop(&record.target, layout),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "could not load desktop icon positions"),
+            }
         }
         drop((journal, roots));
         reader.rewind()?;

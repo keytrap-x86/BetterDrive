@@ -1949,6 +1949,43 @@ async fn shared_with_me_and_cross_drive_delta_children_and_download() {
 }
 
 #[tokio::test]
+async fn account_info_keeps_partial_quota_and_zero_remaining_specific_to_each_drive() {
+    let server = mock_server().await;
+    for (endpoint, quota, expected) in [
+        (
+            "/me/drive",
+            serde_json::json!({"total":500,"used":0}),
+            (Some(500), Some(0), None),
+        ),
+        (
+            "/drives/library",
+            serde_json::json!({"total":500,"remaining":0}),
+            (Some(500), None, Some(0)),
+        ),
+        (
+            "/drives/over",
+            serde_json::json!({"remaining":-10}),
+            (None, None, Some(0)),
+        ),
+        ("/drives/unknown", serde_json::Value::Null, (None, None, None)),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(endpoint))
+            .and(query_param("$select", "id,driveType,owner,quota,webUrl"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"quota":quota})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut graph = client(&server);
+        if let Some(id) = endpoint.strip_prefix("/drives/") {
+            graph = graph.for_drive(id);
+        }
+        let info = graph.account_info().await.unwrap();
+        assert_eq!((info.quota_total, info.quota_used, info.quota_remaining), expected);
+    }
+}
+
+#[tokio::test]
 async fn socket_io_subscription_fetches_personal_and_sharepoint_endpoints() {
     let server = mock_server().await;
     Mock::given(method("GET"))

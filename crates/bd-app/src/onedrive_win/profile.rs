@@ -18,10 +18,10 @@ use super::{
 };
 use crate::profile_import::{resolve_drive, Environment, LiveFolder};
 
-struct Apartment(bool);
+pub(super) struct Apartment(bool);
 
 impl Apartment {
-    fn enter() -> Result<Self, String> {
+    pub(super) fn enter() -> Result<Self, String> {
         // SAFETY: this worker uses COM objects synchronously on the calling thread only.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr == RPC_E_CHANGED_MODE {
@@ -72,24 +72,39 @@ fn stored_drive(data_dir: &Path) -> Result<(String, String), String> {
     Ok((id, drive.username.replace('!', "_")))
 }
 
-pub(crate) fn inspect(mounted: &crate::mounted_host::MountedHost) -> Result<Environment, String> {
+pub(crate) enum Purpose {
+    Measure,
+    Import,
+}
+
+pub(crate) fn inspect(mounted: &crate::mounted_host::MountedHost, purpose: Purpose) -> Result<Environment, String> {
     let data_dir = mounted.data_dir();
     let configured = mounted.folder_path();
     let serving = mounted.folder_enabled() && mounted.is_engine_running();
     let _apartment = Apartment::enter()?;
     let manager = manager()?;
     let unavailable = || t!("profile.unavailable").into_owned();
-    if data_dir
+    // Same drive and registration identity as bd-mount. A leftover directory
+    // with the right name is not proof that the right account is serving it.
+    let (root, drive_id, account) = if data_dir
         .join(bd_ffi::library::FILE)
         .try_exists()
         .map_err(|e| e.to_string())?
     {
-        return Err(unavailable());
-    }
-    // Same drive and registration identity as bd-mount. A leftover directory
-    // with the right name is not proof that the right account is serving it.
-    let binding = bd_ffi::known_folders::binding(data_dir).map_err(|e| e.to_string())?;
-    let (root, drive_id, account) = resolve_drive(&configured, stored_drive(data_dir), binding)?;
+        if !matches!(purpose, Purpose::Measure) {
+            return Err(unavailable());
+        }
+        let library = bd_ffi::library::load(data_dir).ok_or_else(unavailable)?;
+        let (id, account) = stored_drive(data_dir)?;
+        if id != library.drive_id || library.list_id.is_empty() {
+            return Err(unavailable());
+        }
+        let registration = format!("{account} {}", library.list_id).replace('!', "_");
+        (configured.clone(), id, Some(registration))
+    } else {
+        let binding = bd_ffi::known_folders::binding(data_dir).map_err(|e| e.to_string())?;
+        resolve_drive(&configured, stored_drive(data_dir), binding)?
+    };
     let registered = bd_cloudfiles::takeover::list_sync_roots().map_err(|e| e.to_string())?;
     let active = serving
         && account.is_some_and(|account| {

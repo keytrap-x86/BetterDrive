@@ -384,6 +384,14 @@ fn download_folder(
 }
 
 impl crate::profile_import::System for WindowsHost {
+    fn capture_desktop(&self, source: &std::path::Path) -> Option<crate::desktop_icons::Layout> {
+        crate::onedrive_win::desktop::capture(source)
+    }
+
+    fn restore_desktop(&self, target: &std::path::Path, layout: crate::desktop_icons::Layout) {
+        crate::onedrive_win::desktop::restore(target, layout);
+    }
+
     fn publish_online(
         &self,
         parent: &std::path::Path,
@@ -401,7 +409,13 @@ impl crate::profile_import::System for WindowsHost {
     }
 
     fn inspect(&self) -> Result<crate::profile_import::Environment, String> {
-        crate::onedrive_win::profile::inspect(&self.mounted)
+        use crate::onedrive_win::profile::{inspect, Purpose};
+        inspect(&self.mounted, Purpose::Import)
+    }
+
+    fn inspect_for_space(&self) -> Result<crate::profile_import::Environment, String> {
+        use crate::onedrive_win::profile::{inspect, Purpose};
+        inspect(&self.mounted, Purpose::Measure)
     }
 
     fn redirect(
@@ -760,6 +774,8 @@ impl Host for WindowsHost {
 
         // 4. Unregister OneDrive's Cloud Files sync root and scrub any leftover foreign
         //    placeholders (hydrated -> normal NTFS via CfRevertPlaceholder, dehydrated stubs -> removed).
+        // The Desktop path stays put but Explorer temporarily loses its cloud-only icons.
+        let desktop = crate::onedrive_win::desktop::capture_in(onedrive_folder);
         let opts = bd_cloudfiles::takeover::TakeoverOptions {
             allow_unregistered: true,
             ignore_locked: false,
@@ -840,6 +856,9 @@ impl Host for WindowsHost {
         on_progress(crate::host::TakeoverStageProgress::Mounting);
         if let Err(e) = self.start_engine() {
             return Err(rollback(e));
+        }
+        if let Some((path, layout)) = desktop {
+            crate::onedrive_win::desktop::restore(&path, layout);
         }
         let pins_queued = record.pinned_relative_paths.len();
         record.phase = "mounted".into();

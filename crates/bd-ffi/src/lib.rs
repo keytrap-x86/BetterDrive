@@ -11,6 +11,7 @@
 //! - `changes`  {anchor, limit?}     → {updated, deleted, anchor, more}
 //! - `status`                        → {signedIn, ready}
 //! - `account`  {cached?, expected_drive_id?} → drive details. An expected ID requires a live match.
+//!   `quotaRemaining`, `quotaTotal` and `quotaUsed` are byte counts or null when unavailable.
 //! - `login_begin` {client_id, scopes?, mode?} → {uri, code, expiresIn, mode}: PKCE browser URL (or device code fallback)
 //! - `login_finish`                  → waits for the confirmation (network, up to 10-15 min); {owner, kind}
 //! - `progress`                      → {reading}: items received by the read in progress, 0 when idle
@@ -3242,6 +3243,7 @@ impl Bridge {
                     "tenantId": tenant_id,
                     "quotaTotal": info.quota_total,
                     "quotaUsed": info.quota_used,
+                    "quotaRemaining": info.quota_remaining,
                     "quotaState": info.quota_state,
                 });
                 let _ = write_atomic_file(&path, value.to_string().as_bytes());
@@ -4583,7 +4585,10 @@ mod tests {
                 return (404, vec![], "{}".to_owned());
             }
             let reply = if path.starts_with("/me/drive?") {
-                json!({"id":"d","owner":{"user":{"email":"test@example.invalid"}},"quota":{"total":500,"used":100}})
+                json!({
+                    "id":"d","owner":{"user":{"email":"test@example.invalid"}},
+                    "quota":{"total":500,"used":100,"remaining":320}
+                })
             } else if path == "/me/drive/items/R/children" && req.starts_with("POST ") {
                 json!({"id":"cloud-desktop","name":"Desktop","folder":{},"parentReference":{"id":"R"}})
             } else {
@@ -4594,7 +4599,14 @@ mod tests {
         *bridge.graph.lock().unwrap() =
             Some(GraphClient::with_base(Arc::new(bd_auth::StaticToken("fixture".into())), &base).unwrap());
         let checked = json!({"op":"account","expected_drive_id":"d"});
-        assert_eq!(ask(&bridge, checked.clone())["ok"]["quotaUsed"], 100);
+        let live = ask(&bridge, checked.clone());
+        assert_eq!(live["ok"]["quotaUsed"], 100);
+        assert_eq!(live["ok"]["quotaTotal"], 500);
+        assert_eq!(live["ok"]["quotaRemaining"], 320);
+        assert_eq!(
+            ask(&bridge, json!({"op":"account","cached":true}))["ok"]["quotaRemaining"],
+            320
+        );
         assert_eq!(
             ask(
                 &bridge,
