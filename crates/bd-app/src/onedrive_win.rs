@@ -6,6 +6,7 @@
 //! needed to undo stopping OneDrive or migrating profile folders is stored in
 //! BetterDrive's data folder.
 
+pub(crate) mod desktop;
 pub(crate) mod profile;
 
 use std::ffi::OsString;
@@ -38,7 +39,8 @@ use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VAL
 use winreg::RegKey;
 
 use crate::host::{
-    DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveFound, ProfileFolder, SelectiveSyncExclusion,
+    path_components_lower, DetectedDrive, DetectedDriveKind, MigrationReport, OneDriveFound, ProfileFolder,
+    SelectiveSyncExclusion,
 };
 
 /// Passed by the uninstaller: revert active takeovers, restore migrated Known
@@ -499,12 +501,6 @@ fn expand(path: &str) -> PathBuf {
     PathBuf::from(text)
 }
 
-fn path_components_lower(path: &Path) -> Vec<String> {
-    path.components()
-        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-        .collect()
-}
-
 fn same_path(a: &Path, b: &Path) -> bool {
     path_components_lower(a) == path_components_lower(b)
 }
@@ -537,6 +533,7 @@ impl Drop for CoTaskMemGuard {
 }
 
 fn known_folder_path_api(guid: &GUID) -> Option<PathBuf> {
+    let _apartment = profile::Apartment::enter().ok()?;
     let mut raw: *mut u16 = std::ptr::null_mut();
     // SAFETY: `guid` is a valid reference and `raw` is a writable out-pointer; any non-null
     // buffer written by `SHGetKnownFolderPath` is immediately wrapped in `CoTaskMemGuard`.
@@ -1028,6 +1025,30 @@ pub fn find_status() -> Option<OneDriveFound> {
     find_with_scope(WinDiscoveryScope::StatusOnly)
 }
 
+fn pending_profile_folder(
+    id: &str,
+    current: PathBuf,
+    roots: &[(Option<String>, PathBuf)],
+    sync_roots: &[bd_cloudfiles::takeover::SyncRootRecord],
+) -> Option<ProfileFolder> {
+    let ((email, root), relative) = roots
+        .iter()
+        .filter_map(|entry| relative_inside(&current, &entry.1).map(|relative| (entry, relative)))
+        .min_by_key(|(_, relative)| relative.components().count())?;
+    // OneDrive retains UserFolder for rollback. The shell path itself stays unchanged
+    // during takeover, so only a single exact BetterDrive registration settles ownership.
+    let mut registrations = sync_roots.iter().filter(|r| same_path(&r.path, root));
+    if registrations.next().is_some_and(|r| r.is_betterdrive()) && registrations.next().is_none() {
+        return None;
+    }
+    Some(ProfileFolder {
+        id: id.to_owned(),
+        relative,
+        current,
+        account: email.clone(),
+    })
+}
+
 fn find_with_scope(scope: WinDiscoveryScope) -> Option<OneDriveFound> {
     exe()?;
     let include_drives = matches!(
@@ -1044,11 +1065,13 @@ fn find_with_scope(scope: WinDiscoveryScope) -> Option<OneDriveFound> {
     } else {
         Vec::new()
     };
-    let sync_roots = if include_drives {
-        bd_cloudfiles::takeover::list_sync_roots().unwrap_or_default()
-    } else {
+    // Status also needs live ownership for Known Folders. Listing registrations
+    // reads metadata only and never walks or hydrates the contents of a drive.
+    let _apartment = profile::Apartment::enter().ok();
+    let sync_roots = bd_cloudfiles::takeover::list_sync_roots().unwrap_or_else(|error| {
+        tracing::warn!(target: "bd::migration", %error, "could not verify Known Folder sync providers");
         Vec::new()
-    };
+    });
     let mut found = OneDriveFound {
         running: is_running,
         autostart: has_active_run_autostart() || has_enabled_startup_task(),
@@ -1137,19 +1160,9 @@ fn find_with_scope(scope: WinDiscoveryScope) -> Option<OneDriveFound> {
         let Some(current) = current_known_folder_path(kf, shell.as_ref()) else {
             continue;
         };
-        for (email, root) in &roots {
-            if let Some(relative) = relative_inside(&current, root) {
-                if !found.redirected.iter().any(|existing| existing == kf.id) {
-                    found.redirected.push(kf.id.to_owned());
-                }
-                found.redirected_folders.push(ProfileFolder {
-                    id: kf.id.to_owned(),
-                    relative,
-                    current,
-                    account: email.clone(),
-                });
-                break;
-            }
+        if let Some(folder) = pending_profile_folder(kf.id, current, &roots, &sync_roots) {
+            found.redirected.push(folder.id.clone());
+            found.redirected_folders.push(folder);
         }
     }
     // 1. Read user-level OneDrive `.ini` settings (strictly read-only) for bandwidth
@@ -2432,9 +2445,18 @@ pub fn migrated_folders(data_dir: &Path) -> Vec<String> {
 /// Prefers exact email matches; if no exact match exists (e.g. UPN vs mail alias)
 /// and only one OneDrive account owns redirected folders, selects them.
 fn select_folders_to_migrate<'a>(
-    redirected: &'a [ProfileFolder],
+    found: &'a OneDriveFound,
+    target_root: &Path,
     account_email: Option<&str>,
-) -> Vec<&'a ProfileFolder> {
+) -> Result<Vec<&'a ProfileFolder>, String> {
+    let redirected = &found.redirected_folders;
+    // A click can race a completed takeover. No shell change or undo record is needed.
+    if redirected.is_empty() {
+        return Ok(Vec::new());
+    }
+    if found.blocks_profile_target(target_root) {
+        return Err(rust_i18n::t!("error.folder_place_invalid").into_owned());
+    }
     if let Some(email) = account_email.filter(|e| !e.trim().is_empty()) {
         let exact: Vec<_> = redirected
             .iter()
@@ -2445,18 +2467,18 @@ fn select_folders_to_migrate<'a>(
             })
             .collect();
         if !exact.is_empty() {
-            return exact;
+            return Ok(exact);
         }
     }
     // Fall back when all redirected folders come from a single OneDrive account.
     let mut owners: Vec<&str> = redirected.iter().filter_map(|pf| pf.account.as_deref()).collect();
     owners.sort_by_key(|o| o.to_ascii_lowercase());
     owners.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    if owners.len() <= 1 {
+    Ok(if owners.len() <= 1 {
         redirected.iter().collect()
     } else {
         Vec::new()
-    }
+    })
 }
 
 fn is_ignored_local_name(name: &str) -> bool {
@@ -2830,16 +2852,7 @@ pub fn migrate_profile_folders(
     let Some(found) = find_status() else {
         return Ok(MigrationReport::default());
     };
-    // Sanity guard: never migrate into an existing OneDrive folder.
-    if found
-        .folders
-        .iter()
-        .any(|od| same_path(target_root, od) || relative_inside(target_root, od).is_some())
-    {
-        return Err(rust_i18n::t!("error.folder_place_invalid").into_owned());
-    }
-
-    let selected = select_folders_to_migrate(&found.redirected_folders, account_email);
+    let selected = select_folders_to_migrate(&found, target_root, account_email)?;
     if selected.is_empty() {
         return Ok(MigrationReport::default());
     }
@@ -2850,6 +2863,7 @@ pub fn migrate_profile_folders(
     let local = bd_ffi::known_folders::Journal::open(data_dir).map_err(crate::profile_import::journal_error)?;
     let mut records = read_migrated(data_dir)?;
     let mut report = MigrationReport::default();
+    let mut desktop = None;
 
     for pf in selected {
         if local.records().iter().any(|r| r.folder.id() == pf.id) {
@@ -2896,6 +2910,9 @@ pub fn migrate_profile_folders(
             continue;
         }
 
+        if pf.id == "Desktop" {
+            desktop = desktop::capture(&pf.current).map(|layout| (destination.clone(), layout));
+        }
         if let Err(e) = apply_and_persist_migration(
             &mut records,
             pf,
@@ -2913,6 +2930,9 @@ pub fn migrate_profile_folders(
     if !report.migrated.is_empty() {
         notify_shell_refresh();
     }
+    if let Some((target, layout)) = desktop {
+        desktop::restore(&target, layout);
+    }
     Ok(report)
 }
 
@@ -2920,6 +2940,7 @@ pub fn migrate_profile_folders(
 /// back to their recorded previous paths.
 pub fn restore_profile_folders(data_dir: &Path) -> Result<Vec<String>, String> {
     let local = bd_ffi::known_folders::Journal::open(data_dir).map_err(crate::profile_import::journal_error)?;
+    let mut desktop = None;
     for rec in read_migrated(data_dir)? {
         if local.records().iter().any(|r| r.folder.id() == rec.id) {
             return Err(rust_i18n::t!("profile.disconnect").into_owned());
@@ -2930,15 +2951,22 @@ pub fn restore_profile_folders(data_dir: &Path) -> Result<Vec<String>, String> {
             {
                 return Err(rust_i18n::t!("profile.changed").into_owned());
             }
+            if rec.id == "Desktop" {
+                desktop = desktop::capture(&rec.current).map(|layout| (rec.previous, layout));
+            }
         }
     }
-    restore_profile_folders_with(
+    let result = restore_profile_folders_with(
         data_dir,
         |src, dst| copy_unsynced_files(src, dst, None, None, 0),
         set_known_folder_path,
         notify_folder_changed,
         notify_shell_refresh,
-    )
+    );
+    if let Some((target, layout)) = desktop {
+        desktop::restore(&target, layout);
+    }
+    result
 }
 
 fn restore_profile_folders_with(
@@ -3045,6 +3073,56 @@ mod tests {
     }
 
     #[test]
+    fn adopted_desktop_needs_no_redirect_but_other_accounts_still_do() {
+        let personal = PathBuf::from(r"C:\Users\alice\OneDrive");
+        let work = PathBuf::from(r"C:\Users\alice\OneDrive - Acme");
+        let roots = vec![
+            (Some("alice@example.org".into()), personal.clone()),
+            (Some("alice@acme.com".into()), work.clone()),
+        ];
+        let registered = [bd_cloudfiles::takeover::SyncRootRecord {
+            provider: "BetterDrive".into(),
+            path: PathBuf::from(r"c:\users\alice\ONEDRIVE"),
+            ..Default::default()
+        }];
+        assert!(pending_profile_folder("Desktop", personal.join("Bureau"), &roots, &registered).is_none());
+        let mut found = OneDriveFound {
+            folders: vec![personal.clone(), work.clone()],
+            ..Default::default()
+        };
+        assert!(select_folders_to_migrate(&found, &personal, None).unwrap().is_empty());
+
+        let docs = pending_profile_folder("Documents", work.join("Documents"), &roots, &registered).unwrap();
+        assert_eq!(docs.account.as_deref(), Some("alice@acme.com"));
+        found.redirected_folders.push(docs);
+        assert!(select_folders_to_migrate(&found, &personal, None).is_err());
+        assert!(select_folders_to_migrate(&found, &work.join("Nested"), None).is_err());
+        let separate = Path::new(r"C:\Users\alice\BetterDrive");
+        assert_eq!(select_folders_to_migrate(&found, separate, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_a_unique_betterdrive_registration_at_the_account_root_counts() {
+        let root = PathBuf::from(r"C:\Users\alice\OneDrive");
+        let roots = [(None, root.clone())];
+        let registered = |provider: &str, path: &Path| bd_cloudfiles::takeover::SyncRootRecord {
+            provider: provider.into(),
+            path: path.to_owned(),
+            ..Default::default()
+        };
+        for registrations in [
+            vec![],
+            vec![registered("OneDrive", &root)],
+            vec![registered("BetterDrive", &root.join("Bureau"))],
+            vec![registered("BetterDrive", &root), registered("OneDrive", &root)],
+            vec![registered("BetterDrive", &root), registered("BetterDrive", &root)],
+        ] {
+            let desktop = pending_profile_folder("Desktop", root.join("Bureau"), &roots, &registrations).unwrap();
+            assert_eq!(desktop.relative, Path::new("Bureau"));
+        }
+    }
+
+    #[test]
     fn selects_matching_or_sole_owner_folders() {
         let folders = vec![
             ProfileFolder {
@@ -3060,10 +3138,15 @@ mod tests {
                 account: Some("eball@acme.com".into()),
             },
         ];
-        // Exact match:
-        assert_eq!(select_folders_to_migrate(&folders, Some("EBALL@acme.com")).len(), 2);
-        // Alias mismatch with single owner still succeeds:
-        assert_eq!(select_folders_to_migrate(&folders, Some("eric.ball@acme.com")).len(), 2);
+        let found = OneDriveFound {
+            redirected_folders: folders,
+            ..Default::default()
+        };
+        let target = Path::new(r"C:\Users\eball\BetterDrive");
+        // Exact match and alias mismatch with a single owner both succeed.
+        for email in ["EBALL@acme.com", "eric.ball@acme.com"] {
+            assert_eq!(select_folders_to_migrate(&found, target, Some(email)).unwrap().len(), 2);
+        }
     }
 
     #[test]

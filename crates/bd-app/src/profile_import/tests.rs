@@ -11,6 +11,10 @@ use super::*;
 mod completion;
 mod progressive;
 
+fn desktop_layout() -> Layout {
+    Layout(vec![("résumé.txt".into(), -128, 24)])
+}
+
 struct Fixture {
     _temp: tempfile::TempDir,
     home: PathBuf,
@@ -20,6 +24,8 @@ struct Fixture {
     replies: Mutex<Value>,
     calls: Mutex<Vec<String>>,
     switches: Mutex<Vec<Folder>>,
+    desktop_captures: Mutex<Vec<PathBuf>>,
+    desktop_restores: Mutex<Vec<(PathBuf, Layout)>>,
     fail_switch: AtomicBool,
     fail_hydrate: AtomicBool,
     cancel_on_switch: AtomicBool,
@@ -78,6 +84,8 @@ impl Fixture {
             })),
             calls: Mutex::default(),
             switches: Mutex::default(),
+            desktop_captures: Mutex::default(),
+            desktop_restores: Mutex::default(),
             fail_switch: AtomicBool::new(false),
             fail_hydrate: AtomicBool::new(false),
             cancel_on_switch: AtomicBool::new(false),
@@ -101,7 +109,7 @@ impl Fixture {
 
     fn preview(&self, ids: &[Folder]) -> Result<Preview, String> {
         let selection = ids.iter().map(|id| (*id, self.home.join(id.id()))).collect();
-        let Response::Preview(plan) = self.job().run(Request::Preview(selection))? else {
+        let Response::Preview(plan) = self.job().run(Request::Preview { selection, upload: 0 })? else {
             panic!("no preview")
         };
         Ok(plan)
@@ -217,6 +225,17 @@ impl System for Fixture {
         Ok(self.env.lock().unwrap().clone())
     }
 
+    fn capture_desktop(&self, source: &Path) -> Option<Layout> {
+        assert_eq!(self.live_path(Folder::Desktop), source);
+        self.desktop_captures.lock().unwrap().push(source.to_owned());
+        Some(desktop_layout())
+    }
+
+    fn restore_desktop(&self, target: &Path, layout: Layout) {
+        assert_eq!(self.live_path(Folder::Desktop), target);
+        self.desktop_restores.lock().unwrap().push((target.to_owned(), layout));
+    }
+
     fn redirect(&self, id: Folder, from: &Path, to: &Path) -> Result<(), String> {
         assert_eq!(self.live_path(id), from);
         assert!(to.is_dir());
@@ -296,6 +315,99 @@ impl EngineClient for Fixture {
         }
         json!({"ok":reply}).to_string()
     }
+}
+
+#[test]
+fn picker_sizes_are_read_only_and_quota_is_rechecked_before_heavy_work() {
+    let f = Fixture::new();
+    let docs = f.home.join("Documents");
+    let photos = f.home.join("Pictures");
+    fs::create_dir(docs.join("Reports")).unwrap();
+    fs::write(docs.join("Reports/report"), "12345").unwrap();
+    fs::write(docs.join("desktop.ini"), "abc").unwrap();
+    fs::write(photos.join("cover.png"), "1234").unwrap();
+    let selection = vec![(Folder::Documents, docs), (Folder::Pictures, photos)];
+    f.replies.lock().unwrap()["account"]["quotaRemaining"] = json!(8);
+    let mut updates = Vec::new();
+    let check = f
+        .job()
+        .check_space(&selection, &[], |p| updates.push(p.clone()))
+        .unwrap();
+    assert_eq!(updates[0].cloud_free, Some(8));
+    assert!(updates
+        .iter()
+        .any(|p| p.measuring && p.insufficient() && p.folders.len() == 1));
+    assert!(!check.measuring);
+    assert_eq!(check.folders, [(Folder::Documents, 8, 5), (Folder::Pictures, 4, 4)]);
+    assert_eq!((check.bytes, check.upload, check.cloud_free), (12, 9, Some(8)));
+    assert!(check.insufficient());
+    assert_eq!(*f.calls.lock().unwrap(), ["prefs", "account"]);
+
+    f.replies.lock().unwrap()["account"]["quotaRemaining"] = json!(9);
+    let check = f.job().check_space(&selection, &[], |_| {}).unwrap();
+    assert!(!check.insufficient());
+    let plan = f.preview(&[Folder::Documents, Folder::Pictures]).unwrap();
+    assert_eq!(plan.space_check(), check);
+    for request in [
+        Request::Preview {
+            selection,
+            upload: check.upload,
+        },
+        Request::Import(plan),
+    ] {
+        f.calls.lock().unwrap().clear();
+        f.replies.lock().unwrap()["account"]["quotaRemaining"] = json!(0);
+        assert!(f.job().run(request).is_err());
+        assert_eq!(*f.calls.lock().unwrap(), ["prefs", "account"]);
+    }
+    f.assert_untouched();
+}
+
+#[test]
+fn estimates_are_reusable_but_cannot_authorize_import_or_hide_a_changed_location() {
+    let f = Fixture::new();
+    let docs = f.home.join("Documents");
+    let selection = [
+        (Folder::Documents, docs.clone()),
+        (Folder::Desktop, f.home.join("Desktop")),
+    ];
+    fs::write(docs.join("a"), "12").unwrap();
+    f.replies.lock().unwrap()["account"] = json!({"driveId":"drive", "quotaTotal":3});
+    let estimate = f.job().check_space(&selection[..1], &[], |_| {}).unwrap();
+    assert_eq!(estimate.cloud_free, None);
+    fs::write(docs.join("a"), "12345").unwrap();
+    f.replies.lock().unwrap()["account"]["quotaUsed"] = json!(0);
+    let reused = f.job().check_space(&selection, &estimate.folders, |_| {}).unwrap();
+    assert_eq!((reused.upload, reused.cloud_free), (2, Some(3)));
+    assert!(f.job().check_space(&selection, &[], |_| {}).unwrap().insufficient());
+    assert!(f
+        .job()
+        .run(Request::Preview {
+            selection: selection.to_vec(),
+            upload: reused.upload
+        })
+        .is_err());
+    f.replies.lock().unwrap()["account"]["quotaTotal"] = json!(0);
+    let empty = f.job().check_space(&selection, &[], |_| {}).unwrap();
+    assert_eq!(empty.cloud_free, Some(0));
+    assert!(empty.insufficient());
+    f.replies.lock().unwrap()["account"]["quotaState"] = json!("exceeded");
+    assert!(f.job().check_space(&selection, &[], |_| {}).unwrap().full);
+    f.change_path(Folder::Documents, f.home.join("Desktop"));
+    assert!(f.job().check_space(&selection, &estimate.folders, |_| {}).is_err());
+    f.assert_untouched();
+}
+
+#[test]
+fn cancelling_a_size_check_stops_before_the_next_directory() {
+    let f = Fixture::new();
+    let selection = [(Folder::Documents, f.home.join("Documents"))];
+    let result = f
+        .job()
+        .check_space(&selection, &[], |_| f.cancel.store(true, Ordering::Release));
+    assert!(result.is_err());
+    assert_eq!(*f.calls.lock().unwrap(), ["prefs", "account"]);
+    f.assert_untouched();
 }
 
 #[test]
@@ -387,7 +499,14 @@ fn all_six_shell_paths_round_trip_independently_including_a_custom_location() {
             (row.folder, path)
         })
         .collect();
-    let Response::Preview(plan) = f.job().run(Request::Preview(selection.clone())).unwrap() else {
+    let Response::Preview(plan) = f
+        .job()
+        .run(Request::Preview {
+            selection: selection.clone(),
+            upload: 0,
+        })
+        .unwrap()
+    else {
         panic!("no review");
     };
     assert_eq!(plan.files, 6);
@@ -473,7 +592,10 @@ fn rejects_empty_duplicate_tampered_and_out_of_scope_requests() {
     assert!(f.preview(&[Folder::Videos, Folder::Videos]).is_err());
     assert!(f
         .job()
-        .run(Request::Preview(vec![(Folder::Desktop, f.data.clone())]))
+        .run(Request::Preview {
+            selection: vec![(Folder::Desktop, f.data.clone())],
+            upload: 0
+        })
         .is_err());
     let mut plan = f.preview(&[Folder::Downloads]).unwrap();
     plan.items[0].record.target = f.home.join("wrong");
@@ -618,6 +740,7 @@ fn links_cycles_and_replaced_ancestors_are_never_followed() {
     let dir = f.home.join("Desktop");
     let plan = f.preview(&[Folder::Desktop]).unwrap();
     symlink(&f.data, dir.join("secret")).unwrap();
+    assert!(f.job().check_space(&[(Folder::Desktop, dir)], &[], |_| {}).is_err());
     assert!(f.preview(&[Folder::Desktop]).is_err());
     assert!(f.job().run(Request::Import(plan)).is_err());
     symlink(&f.home, f.home.join("Documents/loop")).unwrap();
@@ -638,6 +761,11 @@ fn windows_locked_files_block_import_and_native_copy_preserves_alternate_streams
     let stream = b"[ZoneTransfer]\r\nZoneId=3\r\n";
     fs::write(f.home.join("Desktop/download.bin:Zone.Identifier"), stream).unwrap();
     let locked = fs::OpenOptions::new().read(true).share_mode(0).open(file).unwrap();
+    let quick = f
+        .job()
+        .check_space(&[(Folder::Desktop, f.home.join("Desktop"))], &[], |_| {})
+        .unwrap();
+    assert_eq!(quick.upload, 3);
     assert!(f.preview(&[Folder::Desktop]).is_err());
     drop(locked);
     let plan = f.preview(&[Folder::Desktop]).unwrap();
@@ -751,6 +879,36 @@ fn missing_or_replaced_drive_can_only_recover_the_originals() {
     f.job().run(Request::UseOriginal(record.clone())).unwrap();
     assert_eq!(f.live_path(Folder::Documents), record.original);
     assert!(record.target.is_dir());
+}
+
+#[test]
+fn desktop_icons_follow_successful_shell_changes_in_both_directions() {
+    let f = Fixture::new();
+    fs::write(f.home.join("Desktop/résumé.txt"), "hello").unwrap();
+    let plan = f.preview(&[Folder::Desktop, Folder::Documents]).unwrap();
+    assert!(f.desktop_captures.lock().unwrap().is_empty());
+    assert!(f.import(&plan).iter().all(|result| result.result.is_ok()));
+    let record = f.records().into_iter().find(|r| r.folder == Folder::Desktop).unwrap();
+    assert_eq!(
+        f.desktop_captures.lock().unwrap().as_slice(),
+        std::slice::from_ref(&record.original)
+    );
+    f.fail_switch.store(true, Ordering::Relaxed);
+    assert!(f.job().run(Request::UseOriginal(record.clone())).is_err());
+    assert_eq!(
+        *f.desktop_restores.lock().unwrap(),
+        [(record.target.clone(), desktop_layout())]
+    );
+    f.fail_switch.store(false, Ordering::Relaxed);
+    f.job().run(Request::Restore(record.clone())).unwrap();
+    assert_eq!(
+        *f.desktop_captures.lock().unwrap(),
+        [record.original.clone(), record.target.clone(), record.target.clone()]
+    );
+    assert_eq!(
+        *f.desktop_restores.lock().unwrap(),
+        [(record.target, desktop_layout()), (record.original, desktop_layout())]
+    );
 }
 
 #[test]

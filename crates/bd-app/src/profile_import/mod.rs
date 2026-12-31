@@ -6,6 +6,7 @@ mod confirmation;
 mod inventory;
 mod progressive;
 mod retire;
+mod space;
 mod tree;
 #[cfg(windows)]
 mod win_io;
@@ -19,9 +20,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bd_ffi::known_folders::{self, Folder, Journal, MoveState, Record};
 use rust_i18n::t;
 
+use crate::desktop_icons::Layout;
 use crate::host::{available_disk_space_at, TaskProgress};
 use crate::state::{human_size, EngineClient};
 use catalog::{Catalog, CatalogRead};
+pub(crate) use space::SpaceCheck;
 use tree::{inspect_tree, stage_tree, Location, Summary};
 
 #[derive(Clone)]
@@ -85,6 +88,14 @@ pub trait System: Send + Sync {
 
     /// Resolve live shell paths, policy and the serving account again on each operation.
     fn inspect(&self) -> Result<Environment, String>;
+    /// Also allow a SharePoint library for the read-only picker and quota check.
+    fn inspect_for_space(&self) -> Result<Environment, String> {
+        self.inspect()
+    }
+    fn capture_desktop(&self, _source: &Path) -> Option<Layout> {
+        None
+    }
+    fn restore_desktop(&self, _target: &Path, _layout: Layout) {}
     /// Compare the live path with 'from' immediately before setting it, then read it back.
     fn redirect(&self, folder: Folder, from: &Path, to: &Path) -> Result<(), String>;
     fn hydrate(&self, path: &Path, cancel: &AtomicBool, progress: &TaskProgress) -> Result<(), String>;
@@ -156,7 +167,10 @@ pub(crate) struct Outcome {
 #[derive(Clone, Debug)]
 pub(crate) enum Request {
     List,
-    Preview(Vec<(Folder, PathBuf)>),
+    Preview {
+        selection: Vec<(Folder, PathBuf)>,
+        upload: u64,
+    },
     Import(Preview),
     Resume(Record),
     FinishBackup(Record),
@@ -222,7 +236,7 @@ fn exists(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn same(a: &Path, b: &Path) -> bool {
+pub(crate) fn same(a: &Path, b: &Path) -> bool {
     fn key(component: std::path::Component<'_>) -> String {
         #[cfg(windows)]
         if let std::path::Component::Prefix(prefix) = component {
@@ -408,13 +422,25 @@ impl Job<'_> {
             Location::Local => (&record.target, &record.original),
             Location::BetterDrive => (&record.original, &record.target),
         };
+        // Progressive moves save positions before the first original disappears.
+        // Restoring to a local folder always uses the user's current arrangement.
+        let progressive = destination == Location::BetterDrive && record.movement.progressive();
+        let layout = if record.folder == Folder::Desktop && !progressive {
+            self.system.capture_desktop(from)
+        } else {
+            None
+        };
         tree::check_location(to, destination)?;
         #[cfg(windows)]
         let _target = win_io::hold_directory(to, destination)?;
         for guard in guards {
             guard.unchanged()?;
         }
-        self.system.redirect(record.folder, from, to)
+        self.system.redirect(record.folder, from, to)?;
+        if let Some(layout) = layout {
+            self.system.restore_desktop(to, layout);
+        }
+        Ok(())
     }
 
     fn check_cancel(&self) -> Result<(), String> {
@@ -425,13 +451,17 @@ impl Job<'_> {
     }
 
     pub(crate) fn run(&self, request: Request) -> Result<Response, String> {
-        let env = self.system.inspect()?;
+        let env = if matches!(request, Request::List) {
+            self.system.inspect_for_space()?
+        } else {
+            self.system.inspect()?
+        };
         if self.engine.data_dir() != Some(env.data_dir.as_path()) {
             return Err(changed());
         }
         if matches!(
             request,
-            Request::Preview(_)
+            Request::Preview { .. }
                 | Request::Import(_)
                 | Request::Restore(_)
                 | Request::Resume(_)
@@ -464,9 +494,9 @@ impl Job<'_> {
                 let incomplete = tree::incomplete_copies(&env, &records)?;
                 Ok(Response::List { rows, incomplete })
             }
-            Request::Preview(selection) => {
+            Request::Preview { selection, upload } => {
                 let records = known_folders::read(&env.data_dir).map_err(journal_error)?;
-                self.preview(&env, &records, &selection).map(Response::Preview)
+                self.preview(&env, &records, &selection, upload).map(Response::Preview)
             }
             Request::Import(preview) => self.import(&env, preview),
             Request::Resume(record) => self.resume(&env, &record),
@@ -507,11 +537,12 @@ impl Job<'_> {
         env: &Environment,
         records: &[Record],
         selection: &[(Folder, PathBuf)],
+        estimated_upload: u64,
     ) -> Result<Preview, String> {
         if selection.is_empty() || selection.len() > Folder::ALL.len() {
             return Err(changed());
         }
-        let catalog = Catalog::load(self.engine, env, CatalogRead::Refresh)?;
+        let catalog = Catalog::load(self.engine, env, CatalogRead::Review(estimated_upload))?;
         let mut items: Vec<Item> = Vec::new();
         let mut files = 0u64;
         let mut bytes = 0u64;
@@ -585,7 +616,7 @@ impl Job<'_> {
             .iter()
             .map(|item| (item.record.folder, item.record.original.clone()))
             .collect::<Vec<_>>();
-        let current = self.preview(env, journal.records(), &selection)?;
+        let current = self.preview(env, journal.records(), &selection, approved.space_check().upload)?;
         if approved.items != current.items || approved.account != current.account {
             return Err(changed());
         }

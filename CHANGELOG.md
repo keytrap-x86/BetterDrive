@@ -5,6 +5,15 @@ taken from this file.
 
 ## [Unreleased]
 
+## [0.8.2]
+
+### Added
+- **Windows folder size and quota preview.** As you select folders, BetterDrive shows their sizes, the amount to upload, and the space that would remain or the extra space needed. A known shortfall stops the import before detailed file checks. For a SharePoint library, use **Overview → Check folder sizes** for a read-only comparison.
+
+### Fixed
+- After taking over an existing OneDrive folder, BetterDrive recognizes a Desktop already inside that folder and skips a redundant migration.
+- BetterDrive saves manual Desktop icon positions and asks Explorer to restore them after a move, including a progressive move resumed after an interruption.
+
 ## [0.8.1]
 
 ### Security

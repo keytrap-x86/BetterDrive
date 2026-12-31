@@ -246,6 +246,40 @@ fn setup_offers_windows_folders_only_for_a_mounted_personal_or_work_drive() {
 }
 
 #[test]
+fn sharepoint_can_compare_folder_sizes_but_never_confirm_an_import() {
+    use super::profiles::Step;
+    use crate::profile_import::{Availability, Request, Row, SpaceCheck};
+    use bd_ffi::known_folders::Folder;
+
+    let host = Arc::new(MockTakeoverHost {
+        folder_enabled: Some(true),
+        folder_name: Some("Shared Documents".into()),
+        folder_path: None,
+        onedrive: None,
+        onedrive_stopped: false,
+        takeover_active: false,
+    });
+    let mut state = test_app_state(host.clone());
+    state.auth.signed_in = true;
+    state.auth.library = true;
+    state.bridge = Some(host);
+    state.migration.profiles.step = Step::Open;
+    assert!(matches!(state.profile_request(), Some(Request::List)));
+    let profile = &mut state.migration.profiles;
+    profile.step = Step::Choose;
+    profile.rows.push(Row {
+        folder: Folder::Documents,
+        path: Some("Documents".into()),
+        availability: Availability::Local,
+    });
+    profile.selected.push(Folder::Documents);
+    profile.space = Some(Ok(SpaceCheck::default()));
+    assert!(matches!(profile.next_request(), Some(Request::Preview { .. })));
+    assert!(state.profile_request().is_none());
+    assert!(!state.supports_profile_import());
+}
+
+#[test]
 fn finish_setup_takeover_failure_syncs_host_state_and_keeps_unboarded() {
     let expected_od = OneDriveFound {
         running: false,

@@ -4,14 +4,21 @@ At the end of setup, choose folders to import or select **Maybe later** to leave
 
 ## Before you confirm
 
-1. Choose any combination of Desktop, Documents, Pictures, Music, Videos and Downloads. Check the email address, especially if you use both personal and work accounts. SharePoint libraries are ineligible.
-2. Close programs writing to these folders. Choose **Review selection** to check the file count, size, destination, disk space and reported OneDrive capacity. Microsoft may omit capacity information. A quota check cannot reserve storage.
-3. Review any alternative name. If a folder or file already uses the name locally or on OneDrive, including a folder hidden by selective sync, BetterDrive proposes a separate location such as `Desktop (BetterDrive)`. It will not merge your personal files into an existing folder.
-4. Check the proposed mode. BetterDrive compares the space available on the destination volume with the size of the whole selection plus an estimate for metadata. If a local copy would exceed that budget it automatically selects **Progressive move**. If the mode changes between review and confirmation, the app shows the new plan for approval. A location or inventory change may require another review.
+1. Choose any combination of Desktop, Documents, Pictures, Music, Videos and Downloads. Check the email address, especially if you use both personal and work accounts. For a SharePoint library, **Overview → Check folder sizes** compares eligible local folders with the site's reported space. This comparison is read-only. Windows folder moves require a personal or work OneDrive.
+2. Compare **Total selected**, **To upload** and **Free in the cloud**. System and temporary files kept only on this PC count toward the total size. BetterDrive reads directory listings without opening each file and warns as soon as the upload exceeds the reported space. Large folders can still take time to count. Deselect folders or free up space if needed. Use **Check again** to refresh the sizes and quota after making changes.
+3. Close programs writing to these folders. Choose **Review selection** for the detailed file checks, destination and local disk space. BetterDrive checks the live quota again at review and confirmation. Microsoft may omit capacity information. If the screen shows **Unknown**, you can continue at the risk of running out of space. A quota check cannot reserve storage.
+4. Review any alternative name. If a folder or file already uses the name locally or on OneDrive, including a folder hidden by selective sync, BetterDrive proposes a separate location such as `Desktop (BetterDrive)`. It will not merge your personal files into an existing folder.
+5. Check the proposed mode. BetterDrive compares the space available on the destination volume with the size of the whole selection plus an estimate for metadata. If a local copy would exceed that budget it automatically selects **Progressive move**. If the mode changes between review and confirmation, the app shows the new plan for approval. A location or inventory change may require another review.
 
 Windows reads the new location through its [Known Folder API](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shsetknownfolderpath). Programs that use a fixed path or have a file open may still use the old location. Reopen them and check their save settings. BetterDrive leaves files created or changed at the old location there.
 
 Keep an independent backup of important data. Changes and deletions in BetterDrive sync across devices. Open **Overview → Import folders** to check progress. You can close the window and leave BetterDrive running in the tray.
+
+## Desktop location and icon positions
+
+After an in-place OneDrive takeover, check the Desktop path in **Overview → Import folders**. If Windows already points inside the folder BetterDrive took over, the path can still contain `OneDrive` and a localized name such as `Bureau`. No second move is needed.
+
+For a manual layout, leave Explorer running with **Auto arrange icons** off. BetterDrive records icon positions before the move and reapplies them as matching icons appear in the new location. Allow a few seconds for Explorer to refresh. A progressive move keeps the positions in the local progress database so it can resume after a restart. Missing or ambiguous icons may need manual placement. BetterDrive leaves automatic arrangement settings alone and cannot reconstruct positions lost before this feature was available.
 
 ## Progressive move on a low-space disk
 
@@ -80,6 +87,8 @@ if (Test-Path -LiteralPath $journal -ErrorAction Stop) {
 Use a disposable Windows 10 or 11 profile, a test drive and non-sensitive fixtures. Do not exercise shell redirection against a working profile.
 
 - Complete setup with **Maybe later**, restart and reopen the Overview button. Verify that every checkbox is empty. Repeat with one folder selected and check that other folders are unchanged.
+- Select a large Documents tree and toggle other folders. Check the running total and the warning when the combined upload exceeds the test quota. Confirm **Review selection** stays disabled while counting and during a shortfall. Free space, choose **Check again** and compare the final totals with review. Verify SharePoint offers only a comparison.
+- Arrange several shortcuts, folders, a Public Desktop shortcut and Recycle Bin across two monitors. Check positions after full-copy import, progressive import with a restart, restore and in-place takeover of a localized Desktop. Confirm the adopted Desktop no longer appears as pending. Repeat with automatic arrangement enabled and verify that the setting is unchanged.
 - On a separate small test volume, select a set of files larger than its available space. Include one file larger than the available space. Keep working space for metadata and never fill the system drive. Check the progressive review, the two locations, free space and online-only status. Confirm newly created files at the old location survive.
 - In progressive mode, interrupt a large upload, a verification read, the interval after the first original disappears, and the final shell switch in separate runs. Restart, check progress, verify the content of each file from another client, then restore on a volume with sufficient space. Repeat with a lost response, a changed remote version, a paused sync and an explicit stop. Check that the switch happens only at the end.
 - In full-copy mode, verify the original and new paths in Explorer and from an application using the Windows Known Folder API. Throttle the upload, create a file through the shell, interrupt connectivity and restart. Confirm all originals remain until the final upload is verified. Reconnect and verify that the matching originals disappear automatically.

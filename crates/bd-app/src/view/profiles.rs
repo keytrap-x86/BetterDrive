@@ -5,12 +5,12 @@ use bd_ffi::known_folders::{Folder, MoveState};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, progress::Progress, scroll::ScrollableElement as _, v_flex, Icon, Sizable as _};
 use gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, Div, FontWeight, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, relative, rems, AnyElement, Context, Div, FontWeight, IntoElement,
+    ParentElement as _, SharedString, Styled as _, Window,
 };
 use rust_i18n::t;
 
-use crate::profile_import::{Availability, ImportMode, Preview, Row};
+use crate::profile_import::{Availability, ImportMode, Preview, Row, SpaceCheck};
 use crate::state::profiles::{MoveTracker, Step};
 use crate::state::{group_thousands, human_size, profile_folder_label};
 use crate::theme::Tokens;
@@ -78,6 +78,148 @@ fn file_count(files: u64, bytes: u64) -> SharedString {
     })
 }
 
+fn space_figure(label: SharedString, value: String, palette: Tokens) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w(rems(7.5))
+        .justify_between()
+        .gap_0p5()
+        .child(caption(label, palette))
+        .child(
+            div()
+                .text_sm()
+                .font_family(Tokens::mono_font())
+                .font_weight(FontWeight::MEDIUM)
+                .child(value),
+        )
+}
+
+fn space_summary(check: Option<&SpaceCheck>, review: Option<&Preview>, library: bool, palette: Tokens) -> Div {
+    let selection = text(match review {
+        Some(plan) if plan.files == 1 => t!("profile.file_one"),
+        Some(plan) => t!("profile.files", files = group_thousands(plan.files)),
+        None => t!("profile.selection_size"),
+    });
+    let available = check.and_then(|c| if c.full { Some(0) } else { c.cloud_free });
+    let free = match check {
+        None => "—".into(),
+        Some(c) if c.full => t!("profile.cloud_full").into_owned(),
+        Some(_) => available
+            .map(human_size)
+            .unwrap_or_else(|| t!("profile.unknown").into_owned()),
+    };
+    let figures = h_flex()
+        .flex_wrap()
+        .items_stretch()
+        .gap_x_3()
+        .gap_y_2()
+        .child(space_figure(
+            selection,
+            check.map_or_else(|| "—".into(), |c| human_size(c.bytes)),
+            palette,
+        ))
+        .child(space_figure(
+            text(t!("profile.upload_size")),
+            check.map_or_else(|| "—".into(), |c| human_size(c.upload)),
+            palette,
+        ))
+        .child(space_figure(text(t!("profile.cloud_free")), free, palette))
+        .when_some(review, |row, plan| {
+            row.child(space_figure(
+                text(t!("profile.disk_free")),
+                human_size(plan.disk_free),
+                palette,
+            ))
+        });
+    let mut panel = card(palette).px_4().py_3().gap_2().child(figures);
+    let Some(check) = check.filter(|c| !c.measuring) else {
+        let short = check.is_some_and(SpaceCheck::insufficient);
+        let label = text(match check {
+            Some(c) if c.full => t!("profile.full_hint"),
+            Some(c) if short => t!(
+                "profile.measuring_shortfall",
+                size = human_size(c.upload.saturating_sub(c.cloud_free.unwrap_or_default()))
+            ),
+            _ => t!("profile.checking_space"),
+        });
+        return panel
+            .child(
+                Progress::new("profile-space-check")
+                    .xsmall()
+                    .color(if short { palette.danger } else { palette.primary })
+                    .loading(true)
+                    .accessibility_label(label.clone()),
+            )
+            .child(caption(label, palette).when(short, |c| c.text_color(palette.danger_text)));
+    };
+    let (icon, tone, message) = match available {
+        Some(_) if check.full && check.upload > 0 => (
+            IconName::CircleAlert,
+            palette.danger_text,
+            t!("profile.full_shortfall", size = human_size(check.upload)),
+        ),
+        Some(_) if check.full => (IconName::CircleAlert, palette.danger_text, t!("profile.full_hint")),
+        Some(free) if check.insufficient() => (
+            IconName::CircleAlert,
+            palette.danger_text,
+            t!(
+                "profile.shortfall",
+                size = human_size(check.upload.saturating_sub(free))
+            ),
+        ),
+        Some(free) => (
+            IconName::CircleCheck,
+            palette.success_text,
+            t!(
+                "profile.remaining",
+                size = human_size(free.saturating_sub(check.upload))
+            ),
+        ),
+        None => (
+            IconName::TriangleAlert,
+            palette.warning_text,
+            if library {
+                t!("profile.library_unknown")
+            } else {
+                t!("profile.unknown_hint")
+            },
+        ),
+    };
+    // Indigo is the upload that fits. The rest is spare space or a red shortfall.
+    // An unknown quota has no meaningful scale.
+    if let Some(free) = available.filter(|&free| free > 0 || check.upload > 0) {
+        let fraction = free.min(check.upload) as f64 / free.max(check.upload) as f64;
+        panel = panel.child(
+            div()
+                .h(px(5.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(if check.insufficient() {
+                    palette.danger
+                } else {
+                    palette.primary_soft
+                })
+                .child(div().h_full().w(relative(fraction as f32)).bg(palette.primary)),
+        );
+    }
+    if check.upload < check.bytes && review.is_none() {
+        panel = panel.child(caption(
+            text(t!("profile.local_size", size = human_size(check.bytes - check.upload))),
+            palette,
+        ));
+    }
+    panel.child(
+        h_flex()
+            .gap_1p5()
+            .items_start()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(tone)
+            .child(Icon::new(icon).xsmall().mt_0p5().flex_none())
+            .child(div().flex_1().min_w_0().child(text(message))),
+    )
+}
+
 fn plan_details(plan: &Preview, palette: Tokens) -> Div {
     let mut list = card(palette);
     for (index, item) in plan.items.iter().enumerate() {
@@ -134,34 +276,10 @@ fn plan_details(plan: &Preview, palette: Tokens) -> Div {
                 }),
         );
     }
-    let quota = plan
-        .cloud_free
-        .map(human_size)
-        .unwrap_or_else(|| t!("profile.unknown").into_owned());
     v_flex()
         .gap_3()
+        .child(space_summary(Some(&plan.space_check()), Some(plan), false, palette))
         .child(list)
-        .child(
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(file_count(plan.files, plan.bytes)),
-                )
-                .child(caption(
-                    text(t!(
-                        "profile.available",
-                        disk = human_size(plan.disk_free),
-                        cloud = quota
-                    )),
-                    palette,
-                )),
-        )
         .child(caption(
             text(if plan.mode == ImportMode::Progressive {
                 t!("profile.progressive_warning")
@@ -179,10 +297,12 @@ impl MainView {
 
     pub(super) fn profile_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let state = self.state.read(cx);
-        if self.motion.page != Page::Sync || !state.can_manage_profiles() {
+        if self.motion.page != Page::Sync || !state.can_view_profiles() {
             return None;
         }
-        let label = if state.auth.signed_in {
+        let label = if state.auth.library {
+            t!("profile.compare")
+        } else if state.auth.signed_in {
             t!("profile.button")
         } else {
             t!("profile.manage")
@@ -236,23 +356,45 @@ impl MainView {
             match reason {
                 None => {
                     let checked = selected.contains(&folder);
+                    let size = self
+                        .state
+                        .read(cx)
+                        .migration
+                        .profiles
+                        .space
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok())
+                        .and_then(|check| check.folders.iter().find(|(id, ..)| checked && *id == folder))
+                        .map(|(_, bytes, ..)| human_size(*bytes));
+                    let checkbox = animated_checkbox(
+                        ("profile-folder", index),
+                        checked,
+                        false,
+                        Some(name.into()),
+                        palette,
+                        window,
+                        cx,
+                        move |next, _, cx| state.update(cx, |s, cx| s.select_profile_folder(folder, next, cx)),
+                    );
                     line = line
-                        .child(div().w(px(160.)).child(animated_checkbox(
-                            ("profile-folder", index),
-                            checked,
-                            false,
-                            Some(name.into()),
-                            palette,
-                            window,
-                            cx,
-                            move |next, _, cx| {
-                                state.update(cx, |s, cx| {
-                                    s.migration.profiles.select(folder, next);
-                                    cx.notify();
-                                });
-                            },
-                        )))
-                        .child(caption(path, palette).flex_1().min_w_0().truncate());
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_x_2()
+                                .w(rems(15.5))
+                                .child(div().w(rems(10.)).child(checkbox))
+                                .when_some(size, |row, size| {
+                                    row.child(
+                                        caption(size, palette)
+                                            .font_family(Tokens::mono_font())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.active_text)
+                                            .whitespace_nowrap(),
+                                    )
+                                }),
+                        )
+                        .child(caption(path, palette).flex_1().min_w(rems(8.)).truncate());
                 }
                 Some(reason) => {
                     let availability = &entry.availability;
@@ -385,14 +527,15 @@ impl MainView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = self.state.read(cx);
-        if matches!(state.migration.profiles.step, Step::Open) && !state.busy && state.can_manage_profiles() {
+        if matches!(state.migration.profiles.step, Step::Open) && !state.busy && state.can_view_profiles() {
             self.state.update(cx, |s, cx| s.run_profile_step(cx));
         }
         let state = self.state.read(cx);
         let profile = &state.migration.profiles;
         let onboarding = profile.onboarding;
         let signed_in = state.auth.signed_in;
-        let can_manage = state.can_manage_profiles();
+        let can_manage = state.can_view_profiles();
+        let compare = state.auth.library;
         let account = match &profile.step {
             Step::Review(plan) => SharedString::from(plan.account.clone()),
             _ => state
@@ -400,7 +543,7 @@ impl MainView {
                 .account
                 .as_ref()
                 .map(|a| {
-                    if a.email.is_empty() {
+                    if a.email.is_empty() || (compare && !a.name.is_empty()) {
                         a.name.clone()
                     } else {
                         a.email.clone()
@@ -410,6 +553,8 @@ impl MainView {
         };
         let mut footer = h_flex().w_full().items_center().justify_between().flex_wrap().gap_2();
         let mut body = v_flex().gap_4();
+        let mut capacity = None;
+        let mut recheck = false;
         if let Some(task) = &profile.running {
             let progress = task.progress.snapshot();
             let cancelled = task.cancel.load(Ordering::Relaxed);
@@ -497,13 +642,22 @@ impl MainView {
             let mut primary = None;
             let mut back = false;
             let mut done = false;
-            let mut disabled = state.busy;
+            let busy = state.busy;
+            let mut disabled = busy;
             match &profile.step {
                 Step::Inactive => {
                     body = body
                         .child(step_intro(
-                            text(t!("profile.title")),
-                            text(t!("profile.enable_first")),
+                            text(if compare {
+                                t!("profile.compare")
+                            } else {
+                                t!("profile.title")
+                            }),
+                            text(if compare {
+                                t!("profile.library_enable")
+                            } else {
+                                t!("profile.enable_first")
+                            }),
                             palette,
                         ))
                         .when(state.status.failed, |c| {
@@ -512,10 +666,16 @@ impl MainView {
                     primary = Some(text(t!("folder.enable")));
                 }
                 Step::Choose => {
-                    disabled |= profile.selected.is_empty();
+                    disabled |= profile.selected.is_empty() || !profile.space_ready();
                     body = body.child(step_intro(
-                        text(t!("profile.title")),
-                        text(if signed_in {
+                        text(if compare {
+                            t!("profile.compare")
+                        } else {
+                            t!("profile.title")
+                        }),
+                        text(if compare {
+                            t!("profile.library_hint")
+                        } else if signed_in {
                             t!("profile.intro")
                         } else {
                             t!("profile.recovery")
@@ -543,13 +703,36 @@ impl MainView {
                         rows.retain(|row| {
                             matches!(row.availability, Availability::Imported(_) | Availability::Detached(_))
                         });
+                    } else if !profile.selected.is_empty() {
+                        let panel = match &profile.space {
+                            Some(Err(error)) => card(palette)
+                                .px_4()
+                                .py_3()
+                                .gap_2()
+                                .child(
+                                    caption(text(t!("profile.check_failed")), palette).text_color(palette.danger_text),
+                                )
+                                .child(caption(error.replace('\\', "\\\u{200b}"), palette)),
+                            Some(Ok(check)) => space_summary(Some(check), None, compare, palette),
+                            None => space_summary(None, None, compare, palette),
+                        };
+                        recheck = matches!(&profile.space, Some(Err(_)))
+                            || matches!(&profile.space, Some(Ok(c)) if !c.measuring);
+                        // Keep the figures in view while scrolling and leave the
+                        // checkboxes in place as the first result comes in.
+                        // Long errors and small windows need the scroll area.
+                        if super::Layout::from_window(window).short || matches!(&profile.space, Some(Err(_))) {
+                            body = body.child(panel);
+                        } else {
+                            capacity = Some(panel);
+                        }
                     }
                     body = body
                         .child(self.profile_choices(rows, profile.selected.clone(), palette, window, cx))
                         .when(onboarding && signed_in, |c| {
                             c.child(caption(text(t!("profile.later_hint")), palette))
                         });
-                    if signed_in {
+                    if signed_in && !compare {
                         primary = Some(text(t!("profile.preview")));
                     }
                 }
@@ -861,6 +1044,17 @@ impl MainView {
                         })),
                 )
             });
+            if recheck {
+                footer = footer.child(
+                    btn_secondary("profile-recheck-space")
+                        .icon(Icon::new(IconName::RefreshCw))
+                        .label(text(t!("profile.recheck_space")))
+                        .disabled_cursor(busy)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.refresh_profile_space(cx))),
+                        ),
+                );
+            }
             if done {
                 footer = footer.child(
                     wizard_primary("profile-done", palette)
@@ -925,6 +1119,9 @@ impl MainView {
                             .overflow_y_scrollbar()
                             .child(body.flex_none().px_1().pb_2()),
                     )
+                    .when_some(capacity, |column, panel| {
+                        column.child(div().flex_none().px_1().child(panel))
+                    })
                     .child(footer.flex_none().px_1()),
             )
             .into_any_element()

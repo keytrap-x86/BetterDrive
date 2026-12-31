@@ -421,9 +421,10 @@ impl MainView {
         redirected_owners: &[String],
         cx: &Context<Self>,
     ) -> Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> {
+        let found = self.app.read(cx).migration.onedrive.as_ref()?;
         let accounts = self.accounts.read(cx);
-        let mut exact_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
-        let mut fallback_target: Option<(std::path::PathBuf, std::path::PathBuf, Option<String>)> = None;
+        let mut fallback_target = None;
+        let mut skipped_target = false;
         for entity in &accounts.list {
             let s = entity.read(cx);
             if s.auth.library || s.sync.folder_enabled != Some(true) {
@@ -432,6 +433,12 @@ impl MainView {
             let (Ok(data_dir), Some(path)) = (s.host.data_dir(), s.host.folder_path()) else {
                 continue;
             };
+            // After excluding an adopted root, require an owner match so the remaining
+            // folders cannot fall back to an unrelated account.
+            if found.blocks_profile_target(&path) {
+                skipped_target = true;
+                continue;
+            }
             let email = s
                 .auth
                 .account
@@ -440,15 +447,14 @@ impl MainView {
                 .filter(|e| !e.is_empty());
             if let Some(em) = &email {
                 if redirected_owners.iter().any(|owner| owner.eq_ignore_ascii_case(em)) {
-                    exact_target = Some((data_dir, path, email));
-                    break;
+                    return Some((data_dir, path, email));
                 }
             }
             if fallback_target.is_none() {
                 fallback_target = Some((data_dir, path, email));
             }
         }
-        exact_target.or(fallback_target)
+        fallback_target.filter(|_| !skipped_target)
     }
 
     pub(super) fn page_index(page: Page) -> usize {

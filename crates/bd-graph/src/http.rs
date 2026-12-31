@@ -178,9 +178,10 @@ pub struct AccountInfo {
     pub drive_type: String,
     /// Drive root URL on OneDrive / SharePoint (used for Office co-authoring `UrlNamespace`).
     pub web_url: String,
-    /// Bytes; 0 when OneDrive does not say.
-    pub quota_total: u64,
-    pub quota_used: u64,
+    /// Graph can omit the quota or individual byte counts. Zero is a reported value.
+    pub quota_total: Option<u64>,
+    pub quota_used: Option<u64>,
+    pub quota_remaining: Option<u64>,
     /// "normal", "nearing", "critical" or "exceeded".
     pub quota_state: String,
 }
@@ -366,15 +367,18 @@ impl GraphClient {
         let v: serde_json::Value = serde_json::from_slice(&self.get(&url).await?)?;
         let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
         let user = &v["owner"]["user"];
+        let quota = &v["quota"];
         Ok(AccountInfo {
             id: text(&v["id"]),
             name: text(&user["displayName"]),
             email: text(&user["email"]),
             drive_type: text(&v["driveType"]),
             web_url: text(&v["webUrl"]),
-            quota_total: v["quota"]["total"].as_u64().unwrap_or(0),
-            quota_used: v["quota"]["used"].as_u64().unwrap_or(0),
-            quota_state: text(&v["quota"]["state"]),
+            quota_total: quota["total"].as_u64(),
+            quota_used: quota["used"].as_u64(),
+            // Graph reports a signed Int64. A negative balance leaves no writable space.
+            quota_remaining: quota["remaining"].as_i64().map(|bytes| bytes.max(0) as u64),
+            quota_state: text(&quota["state"]),
         })
     }
 

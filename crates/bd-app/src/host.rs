@@ -282,7 +282,23 @@ pub struct OneDriveFound {
     pub settings_import_unavailable: bool,
 }
 
+/// Component-wise comparison for Windows Known Folder paths, including localized names.
+pub(crate) fn path_components_lower(path: &std::path::Path) -> Vec<String> {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .collect()
+}
+
 impl OneDriveFound {
+    /// Old OneDrive roots stay off limits for new redirects, even after an in-place takeover.
+    pub(crate) fn blocks_profile_target(&self, target: &std::path::Path) -> bool {
+        let target = path_components_lower(target);
+        self.folders.iter().any(|root| {
+            let root = path_components_lower(root);
+            !root.is_empty() && target.starts_with(&root)
+        })
+    }
+
     /// Returns the selective sync folder exclusions that belong to the signed-in account.
     ///
     /// Matches by email (case-insensitive) and account kind so multi-account setups never

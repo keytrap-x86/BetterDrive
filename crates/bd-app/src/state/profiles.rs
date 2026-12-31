@@ -5,11 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bd_ffi::known_folders::{Folder, MoveState, Record};
+use futures::StreamExt as _;
 use gpui_kit::{AppContext as _, AsyncApp, Context, WeakEntity};
 use rust_i18n::t;
 
 use crate::host::{TaskProgress, TaskProgressSnapshot};
-use crate::profile_import::{Availability, ImportMode, Job, MoveReport, Outcome, Preview, Request, Response, Row};
+use crate::profile_import::{
+    Availability, ImportMode, Job, MoveReport, Outcome, Preview, Request, Response, Row, SpaceCheck,
+};
 
 use super::{AppState, FolderList, Status};
 
@@ -48,6 +51,11 @@ pub(crate) struct ProfileState {
     pub rows: Vec<Row>,
     pub incomplete: Vec<std::path::PathBuf>,
     pub selected: Vec<Folder>,
+    pub space: Option<Result<SpaceCheck, String>>,
+    // Keep completed sizes through a burst of edits, independently of the
+    // current worker. A refresh or a new set of Windows paths discards them.
+    pub(super) space_cache: Vec<(Folder, u64, u64)>,
+    pub(super) space_cancel: Option<Arc<AtomicBool>>,
     pub running: Option<Arc<Running>>,
     pub moves: MoveTracker,
 }
@@ -123,6 +131,7 @@ impl ProfileState {
         if self.running.is_some() {
             return;
         }
+        self.clear_space();
         if matches!(next, Step::Closed) {
             *self = Self {
                 recovery: self.recovery,
@@ -136,10 +145,23 @@ impl ProfileState {
         }
     }
 
-    pub fn select(&mut self, folder: Folder, checked: bool) {
+    fn clear_space(&mut self) {
+        self.space_cache.clear();
+        self.cancel_space();
+    }
+
+    fn cancel_space(&mut self) {
+        if let Some(cancel) = self.space_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.space = None;
+    }
+
+    fn select(&mut self, folder: Folder, checked: bool) {
         if self.running.is_some() || !matches!(self.step, Step::Choose) {
             return;
         }
+        self.cancel_space();
         self.selected.retain(|f| *f != folder);
         if checked
             && self
@@ -151,21 +173,53 @@ impl ProfileState {
         }
     }
 
+    fn selection(&self) -> Option<Vec<(Folder, std::path::PathBuf)>> {
+        if self.selected.is_empty() || !matches!(self.step, Step::Choose) {
+            return None;
+        }
+        let paths = self
+            .rows
+            .iter()
+            .filter(|r| self.selected.contains(&r.folder) && matches!(r.availability, Availability::Local))
+            .filter_map(|r| Some((r.folder, r.path.clone()?)))
+            .collect::<Vec<_>>();
+        (paths.len() == self.selected.len()).then_some(paths)
+    }
+
+    pub fn space_ready(&self) -> bool {
+        matches!(&self.space, Some(Ok(check)) if !check.measuring && !check.insufficient())
+    }
+
+    fn finish_space(&mut self, token: &Arc<AtomicBool>, result: Result<SpaceCheck, String>) {
+        if self
+            .space_cancel
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, token))
+        {
+            if let Ok(check) = &result {
+                for &(folder, bytes, upload) in &check.folders {
+                    if !self.space_cache.iter().any(|(id, ..)| *id == folder) {
+                        self.space_cache.push((folder, bytes, upload));
+                    }
+                }
+            }
+            if !matches!(&result, Ok(check) if check.measuring) {
+                self.space_cancel = None;
+            }
+            self.space = Some(result);
+        }
+    }
+
     pub fn next_request(&self) -> Option<Request> {
         if self.running.is_some() {
             return None;
         }
         match &self.step {
             Step::Open | Step::Failed(_) => Some(Request::List),
-            Step::Choose if !self.selected.is_empty() => {
-                let paths = self
-                    .rows
-                    .iter()
-                    .filter(|r| self.selected.contains(&r.folder) && matches!(r.availability, Availability::Local))
-                    .filter_map(|r| Some((r.folder, r.path.clone()?)))
-                    .collect::<Vec<_>>();
-                (paths.len() == self.selected.len()).then_some(Request::Preview(paths))
-            }
+            Step::Choose if self.space_ready() => Some(Request::Preview {
+                selection: self.selection()?,
+                upload: self.space.as_ref()?.as_ref().ok()?.upload,
+            }),
             Step::Review(approved) => Some(Request::Import(approved.clone())),
             Step::Restore(record) => Some(Request::Restore(record.clone())),
             Step::Resume(record) if !record.movement.progressive() => Some(Request::Resume(record.clone())),
@@ -189,6 +243,7 @@ impl ProfileState {
 
     fn finish(&mut self, result: Result<Response, String>) {
         self.running = None;
+        self.clear_space();
         self.step = match result {
             Ok(Response::List { rows, incomplete }) => {
                 self.incomplete = incomplete;
@@ -340,12 +395,11 @@ impl AppState {
     }
 
     pub(crate) fn supports_profile_import(&self) -> bool {
-        self.auth.signed_in && self.can_manage_profiles()
+        self.auth.signed_in && !self.auth.library && self.can_view_profiles()
     }
 
-    pub(crate) fn can_manage_profiles(&self) -> bool {
-        (self.auth.signed_in || self.migration.profiles.recovery)
-            && !self.auth.library
+    pub(crate) fn can_view_profiles(&self) -> bool {
+        (self.auth.signed_in || (!self.auth.library && self.migration.profiles.recovery))
             && self.bridge.is_some()
             && self.host.profile_import().is_some()
     }
@@ -370,29 +424,103 @@ impl AppState {
             self.migration.profiles.moves.interrupt();
         }
         self.migration.profiles.navigate(next);
+        if matches!(self.migration.profiles.step, Step::Choose) {
+            self.refresh_profile_space(cx);
+        }
         cx.notify();
     }
 
-    pub(crate) fn run_profile_step(&mut self, cx: &mut Context<Self>) {
-        if self.busy || !self.can_manage_profiles() {
+    pub(crate) fn select_profile_folder(&mut self, folder: Folder, checked: bool, cx: &mut Context<Self>) {
+        self.migration.profiles.select(folder, checked);
+        self.check_profile_space(cx);
+    }
+
+    pub(crate) fn refresh_profile_space(&mut self, cx: &mut Context<Self>) {
+        self.migration.profiles.clear_space();
+        self.check_profile_space(cx);
+    }
+
+    /// Keep the picker interactive. A quick series of clicks should only
+    /// issue one account request, and superseded results must never enable Review.
+    fn check_profile_space(&mut self, cx: &mut Context<Self>) {
+        let profile = &mut self.migration.profiles;
+        let previous = profile.space_cache.clone();
+        cx.notify();
+        let Some(selection) = profile.selection() else { return };
+        if !self.auth.signed_in || !self.can_view_profiles() {
             return;
         }
-        let request = if self.auth.signed_in {
+        let Some(engine) = self.bridge.clone() else { return };
+        let host = self.host.clone();
+        let token = Arc::new(AtomicBool::new(false));
+        self.migration.profiles.space_cancel = Some(token.clone());
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(Duration::from_millis(180)).await;
+            if token.load(Ordering::Acquire) {
+                return;
+            }
+            let cancel = token.clone();
+            let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            let task = cx.background_spawn(async move {
+                let system = host
+                    .profile_import()
+                    .ok_or_else(|| t!("error.not_on_this_system").into_owned())?;
+                Job {
+                    system,
+                    engine: engine.as_ref(),
+                    cancel: &cancel,
+                    progress: &TaskProgress::default(),
+                }
+                .check_space(&selection, &previous, |partial| {
+                    let _ = tx.unbounded_send(partial.clone());
+                })
+            });
+            while let Some(partial) = rx.next().await {
+                if token.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = this.update(cx, |s, cx| {
+                    s.migration.profiles.finish_space(&token, Ok(partial));
+                    cx.notify();
+                });
+            }
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.migration.profiles.finish_space(&token, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn profile_request(&self) -> Option<Request> {
+        if self.busy || !self.can_view_profiles() {
+            return None;
+        }
+        if self.auth.library {
+            // Libraries expose a size comparison only. Never accept import,
+            // recovery or shell redirect requests from this panel.
+            self.migration
+                .profiles
+                .next_request()
+                .filter(|r| matches!(r, Request::List))
+        } else if self.auth.signed_in {
             self.migration.profiles.next_request()
         } else {
             self.migration.profiles.recovery_request()
-        };
-        let Some(request) = request else {
-            return;
-        };
-        if !matches!(request, Request::List | Request::Preview(_)) {
+        }
+    }
+
+    pub(crate) fn run_profile_step(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.profile_request() else { return };
+        if !matches!(request, Request::List | Request::Preview { .. }) {
             self.migration.profiles.moves.interrupt();
         }
         let Some(engine) = self.bridge.clone() else { return };
         let host = self.host.clone();
         let label = match &request {
             Request::List | Request::Forget(_) => t!("profile.loading"),
-            Request::Preview(_) | Request::Resume(_) | Request::FinishBackup(_) => t!("profile.scanning"),
+            Request::Preview { .. } | Request::Resume(_) | Request::FinishBackup(_) => t!("profile.scanning"),
             Request::Import(plan) if plan.mode == ImportMode::Progressive => t!("profile.preparing_move"),
             Request::Import(_) => t!("profile.copying"),
             Request::Restore(_) => t!("profile.restoring"),
@@ -455,8 +583,11 @@ impl AppState {
                 }
                 this.migration.profiles.recovery = recovery;
                 this.migration.profiles.finish(result);
+                if matches!(this.migration.profiles.step, Step::Choose) {
+                    this.refresh_profile_space(cx);
+                }
                 this.resume_profile_moves(cx);
-                if !this.can_manage_profiles() && matches!(this.migration.profiles.step, Step::Open) {
+                if !this.can_view_profiles() && matches!(this.migration.profiles.step, Step::Open) {
                     this.migration.profiles.navigate(Step::Closed);
                 }
                 this.update_menu();
@@ -507,7 +638,9 @@ mod tests {
         assert!(state.selected.is_empty());
         state.select(Folder::Documents, true);
         state.select(Folder::Documents, true);
-        assert!(matches!(state.next_request(), Some(Request::Preview(paths)) if paths.len() == 1));
+        assert!(state.next_request().is_none());
+        state.space = Some(Ok(SpaceCheck::default()));
+        assert!(matches!(state.next_request(), Some(Request::Preview { selection, .. }) if selection.len() == 1));
         state.navigate(Step::Closed);
         assert!(state.next_request().is_none());
         assert!(state.selected.is_empty());
@@ -519,11 +652,71 @@ mod tests {
     }
 
     #[test]
+    fn partial_sizes_never_unlock_review_and_finished_folders_survive_rapid_edits() {
+        let mut state = ProfileState::open(false);
+        state.finish(Ok(choices()));
+        state.select(Folder::Documents, true);
+        let token = Arc::new(AtomicBool::new(false));
+        state.space_cancel = Some(token.clone());
+        let mut check = SpaceCheck {
+            measuring: true,
+            cloud_free: Some(40),
+            ..Default::default()
+        };
+        state.finish_space(&token, Ok(check.clone()));
+        assert!(state.next_request().is_none());
+        check.folders.push((Folder::Documents, 22, 20));
+        check.measuring = false;
+        state.finish_space(&token, Ok(check.clone()));
+        assert!(state.space_ready());
+        state.select(Folder::Documents, false);
+        state.select(Folder::Documents, true);
+        assert_eq!(state.space_cache, check.folders);
+        assert!(state.next_request().is_none());
+        state.navigate(Step::Closed);
+        assert!(state.space_cache.is_empty());
+    }
+
+    #[test]
+    fn stale_capacity_results_and_known_shortfalls_cannot_start_a_review() {
+        let mut state = ProfileState::open(false);
+        state.finish(Ok(choices()));
+        state.select(Folder::Documents, true);
+        let stale = Arc::new(AtomicBool::new(false));
+        state.space_cancel = Some(stale.clone());
+        state.select(Folder::Documents, false);
+        assert!(stale.load(Ordering::Acquire));
+        state.select(Folder::Documents, true);
+        let fresh = Arc::new(AtomicBool::new(false));
+        state.space_cancel = Some(fresh.clone());
+        state.finish_space(&stale, Ok(SpaceCheck::default()));
+        assert!(state.space.is_none());
+        assert!(state.next_request().is_none());
+        let mut check = SpaceCheck {
+            upload: 25,
+            cloud_free: Some(24),
+            ..Default::default()
+        };
+        state.finish_space(&fresh, Ok(check.clone()));
+        assert!(!state.space_ready());
+        assert!(state.next_request().is_none());
+        state.space = Some(Err("offline".to_owned()));
+        assert!(state.next_request().is_none());
+        check.cloud_free = Some(25);
+        state.space = Some(Ok(check));
+        assert!(matches!(
+            state.next_request(),
+            Some(Request::Preview { upload: 25, .. })
+        ));
+    }
+
+    #[test]
     fn changing_selection_after_review_requires_a_new_preview() {
         let mut state = ProfileState::open(false);
         state.finish(Ok(choices()));
         state.select(Folder::Documents, true);
-        assert!(matches!(state.next_request(), Some(Request::Preview(_))));
+        state.space = Some(Ok(SpaceCheck::default()));
+        assert!(matches!(state.next_request(), Some(Request::Preview { .. })));
         state.finish(Ok(Response::Preview(Preview {
             mode: crate::profile_import::ImportMode::Copy,
             account: "test@example.com".into(),
@@ -538,7 +731,9 @@ mod tests {
         state.select(Folder::Documents, false);
         assert!(state.next_request().is_none());
         state.select(Folder::Documents, true);
-        assert!(matches!(state.next_request(), Some(Request::Preview(_))));
+        assert!(state.next_request().is_none());
+        state.space = Some(Ok(SpaceCheck::default()));
+        assert!(matches!(state.next_request(), Some(Request::Preview { .. })));
         state.finish(Err("late change".into()));
         assert!(matches!(state.next_request(), Some(Request::List)));
         state.finish(Ok(Response::List {

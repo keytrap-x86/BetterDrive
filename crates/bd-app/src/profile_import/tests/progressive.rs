@@ -159,14 +159,18 @@ impl Transfer for Cloud {
 }
 
 fn prepare(f: &Fixture) -> (Record, Cloud) {
+    prepare_folder(f, Folder::Documents)
+}
+
+fn prepare_folder(f: &Fixture, folder: Folder) -> (Record, Cloud) {
     f.free.store(32768, Ordering::Relaxed);
-    let plan = f.preview(&[Folder::Documents]).unwrap();
+    let plan = f.preview(&[folder]).unwrap();
     assert_eq!(plan.mode, ImportMode::Progressive);
     let result = f.import(&plan).remove(0);
     assert_eq!(result.mode, ImportMode::Progressive);
     result.result.unwrap();
     let record = f.records().remove(0);
-    assert_eq!(f.live_path(Folder::Documents), record.original);
+    assert_eq!(f.live_path(folder), record.original);
     assert!(!record.target.exists());
     assert!(matches!(record.movement, MoveState::Progressive { .. }));
     assert!(record.movement.inventory_path(&f.data).unwrap().is_file());
@@ -392,6 +396,55 @@ fn stopped_move_leaves_confirmed_files_and_pending_originals_in_their_respective
 }
 
 mod graph;
+
+#[test]
+fn desktop_positions_survive_progressive_removal_and_restore_just_once_across_retries() {
+    for already_switched in [false, true] {
+        let f = Fixture::new();
+        let file = f.home.join("Desktop/résumé.txt");
+        fs::write(&file, "hello").unwrap();
+        let (record, cloud) = prepare_folder(&f, Folder::Desktop);
+        assert_eq!(
+            f.desktop_captures.lock().unwrap().as_slice(),
+            std::slice::from_ref(&record.original)
+        );
+        f.fail_switch.store(true, Ordering::Release);
+        assert!(f.job().progress_move(&record, &cloud).is_err());
+        assert!(!file.exists());
+        assert!(f.desktop_restores.lock().unwrap().is_empty());
+        f.fail_switch.store(false, Ordering::Release);
+        if already_switched {
+            // Crash immediately after Windows switched, before restoring icons.
+            f.change_path(Folder::Desktop, record.target.clone());
+        } else {
+            // A cleanup retry after replay must leave a newer arrangement alone.
+            f.cancel_on_switch.store(true, Ordering::Release);
+            assert!(f.job().progress_move(&f.records()[0], &cloud).is_err());
+            assert_eq!(f.desktop_restores.lock().unwrap().len(), 1);
+            f.cancel.store(false, Ordering::Release);
+        }
+        f.job().progress_move(&f.records()[0], &cloud).unwrap();
+        assert_eq!(*f.desktop_captures.lock().unwrap(), [record.original]);
+        assert_eq!(*f.desktop_restores.lock().unwrap(), [(record.target, desktop_layout())]);
+    }
+}
+
+#[test]
+fn old_or_damaged_icon_metadata_does_not_block_progressive_desktop_moves() {
+    for sql in [
+        "ALTER TABLE binding DROP COLUMN desktop",
+        "UPDATE binding SET desktop = x'ff'",
+    ] {
+        let f = Fixture::new();
+        fs::write(f.home.join("Desktop/résumé.txt"), "hello").unwrap();
+        let (record, cloud) = prepare_folder(&f, Folder::Desktop);
+        let path = record.movement.receipts_path(&f.data).unwrap();
+        rusqlite::Connection::open(path).unwrap().execute_batch(sql).unwrap();
+        f.job().progress_move(&record, &cloud).unwrap();
+        assert_eq!(f.live_path(Folder::Desktop), record.target);
+        assert!(f.desktop_restores.lock().unwrap().is_empty());
+    }
+}
 
 #[test]
 fn shell_switch_failure_does_not_repeat_transfers_or_delete_a_recreated_original() {

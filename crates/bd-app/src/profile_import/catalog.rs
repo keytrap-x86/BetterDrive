@@ -24,40 +24,79 @@ pub(super) struct Catalog<'a> {
 
 pub(super) enum CatalogRead {
     Refresh,
+    Review(u64),
     Cached,
     BeforeSwitch,
 }
 
+fn account_and_prefs(
+    engine: &dyn EngineClient,
+    env: &Environment,
+    mode: &CatalogRead,
+) -> Result<(Value, Prefs), String> {
+    let prefs: Prefs = serde_json::from_value(call(engine, "prefs", json!({}))?).map_err(|_| changed())?;
+    if prefs.paused {
+        return Err(t!("profile.paused").into_owned());
+    }
+    let saved =
+        Prefs::load_checked(&env.data_dir).map_err(|e| t!("profile.prefs", error = e.to_string()).into_owned())?;
+    if saved != prefs {
+        return Err(changed());
+    }
+    let query = match mode {
+        CatalogRead::Cached => json!({"cached":true}),
+        CatalogRead::Refresh | CatalogRead::Review(_) | CatalogRead::BeforeSwitch => {
+            json!({"expected_drive_id":env.drive_id})
+        }
+    };
+    let account = call(engine, "account", query)?;
+    if account["driveId"].as_str() != Some(&env.drive_id) {
+        return Err(changed());
+    }
+    Ok((account, prefs))
+}
+
+fn capacity(account: &Value) -> (Option<u64>, bool) {
+    if matches!(account["quotaState"].as_str(), Some("exceeded" | "full")) {
+        return (Some(0), true);
+    }
+    // The provider can report a different allowance from total minus used.
+    // Missing counters must never turn into an apparent zero-byte usage.
+    let remaining = account["quotaRemaining"].as_u64().or_else(|| {
+        let total = account["quotaTotal"].as_u64()?;
+        Some(total.saturating_sub(account["quotaUsed"].as_u64()?))
+    });
+    (remaining, false)
+}
+
+fn check_quota(free: Option<u64>, upload: u64) -> Result<(), String> {
+    if let Some(free) = free.filter(|free| upload > *free) {
+        return Err(t!("profile.quota", need = human_size(upload), free = human_size(free)).into_owned());
+    }
+    Ok(())
+}
+
+/// A checked live account read, without a drive delta refresh or destination lookups.
+pub(super) fn quota(engine: &dyn EngineClient, env: &Environment) -> Result<(Option<u64>, bool), String> {
+    let (account, _) = account_and_prefs(engine, env, &CatalogRead::Refresh)?;
+    Ok(capacity(&account))
+}
+
 impl<'a> Catalog<'a> {
     pub(super) fn load(engine: &'a dyn EngineClient, env: &Environment, mode: CatalogRead) -> Result<Self, String> {
-        let prefs: Prefs = serde_json::from_value(call(engine, "prefs", json!({}))?).map_err(|_| changed())?;
-        if prefs.paused {
-            return Err(t!("profile.paused").into_owned());
-        }
-        let saved =
-            Prefs::load_checked(&env.data_dir).map_err(|e| t!("profile.prefs", error = e.to_string()).into_owned())?;
-        if saved != prefs {
-            return Err(changed());
-        }
-        let query = match mode {
-            CatalogRead::Cached => json!({"cached":true}),
-            CatalogRead::Refresh | CatalogRead::BeforeSwitch => json!({"expected_drive_id":env.drive_id}),
-        };
-        let account = call(engine, "account", query)?;
-        if account["driveId"].as_str() != Some(&env.drive_id) {
-            return Err(changed());
-        }
-        if matches!(account["quotaState"].as_str(), Some("exceeded" | "full")) {
+        let (account, prefs) = account_and_prefs(engine, env, &mode)?;
+        let (cloud_free, full) = capacity(&account);
+        if full {
             return Err(t!("profile.quota_full").into_owned());
         }
-        if matches!(mode, CatalogRead::Refresh) {
+        // Quota may have fallen since selection or review. Check it before
+        // delta refresh and the first file open, then recheck the actual sum.
+        if let CatalogRead::Review(upload) = mode {
+            check_quota(cloud_free, upload)?;
+        }
+        if matches!(mode, CatalogRead::Refresh | CatalogRead::Review(_)) {
             call(engine, "refresh", json!({}))?;
         }
-        let cloud_free = account["quotaTotal"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .zip(account["quotaUsed"].as_u64())
-            .map(|(total, used)| total.saturating_sub(used));
         let root = call(engine, "root", json!({}))?;
         if root["canAdd"] != true || root["locked"] != false {
             return Err(t!("profile.readonly").into_owned());
@@ -91,10 +130,7 @@ impl<'a> Catalog<'a> {
     }
 
     pub(super) fn check_quota(&self, upload: u64) -> Result<(), String> {
-        if let Some(free) = self.cloud_free.filter(|free| upload > *free) {
-            return Err(t!("profile.quota", need = human_size(upload), free = human_size(free)).into_owned());
-        }
-        Ok(())
+        check_quota(self.cloud_free, upload)
     }
 
     pub(super) fn destination(&self, env: &Environment, id: Folder) -> Result<PathBuf, String> {

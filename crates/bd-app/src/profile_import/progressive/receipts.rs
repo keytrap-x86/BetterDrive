@@ -1,5 +1,5 @@
 //! Small, durable checkpoints. The immutable inventory is the only source
-//! of candidate paths. This database only answers how far each candidate got.
+//! of candidate paths. Icon positions are optional and never authorize removal.
 //! A committed server ID survives a crash before placeholder creation or
 //! removal. A finished path is never eligible for a second removal.
 use std::path::Path;
@@ -8,6 +8,7 @@ use bd_ffi::known_folders::MoveState;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use super::{changed, journal_error};
+use crate::desktop_icons::Layout;
 
 pub(super) enum Receipt {
     New,
@@ -35,14 +36,18 @@ impl Receipts {
         Ok(Self(db))
     }
 
-    pub(super) fn create(dir: &Path, movement: &MoveState) -> Result<tempfile::TempPath, String> {
+    pub(super) fn create(
+        dir: &Path,
+        movement: &MoveState,
+        layout: Option<Layout>,
+    ) -> Result<tempfile::TempPath, String> {
         let path = movement.receipts_path(dir).ok_or_else(changed)?;
         let file = bd_model::private_fs::open_private_new(&path).map_err(journal_error)?;
         drop(file);
         let cleanup = tempfile::TempPath::try_from_path(&path).map_err(journal_error)?;
         let db = Self::connect(&path)?;
         db.0.execute_batch(
-            "CREATE TABLE binding(seal TEXT PRIMARY KEY NOT NULL);
+            "CREATE TABLE binding(seal TEXT PRIMARY KEY NOT NULL, desktop BLOB);
              CREATE TABLE receipt(
                 path TEXT PRIMARY KEY NOT NULL,
                 remote TEXT UNIQUE,
@@ -53,10 +58,23 @@ impl Receipts {
         )
         .map_err(db_error)?;
         db.0.execute(
-            "INSERT INTO binding VALUES (?1)",
+            "INSERT INTO binding(seal) VALUES (?1)",
             [movement.seal().ok_or_else(changed)?],
         )
         .map_err(db_error)?;
+        if let Some(layout) = layout {
+            // A separate transaction keeps a failed layout write independent
+            // of the binding needed for file recovery.
+            let saved = serde_json::to_vec(&layout)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    db.0.execute("UPDATE binding SET desktop = ?1", [bytes])
+                        .map_err(db_error)
+                });
+            if let Err(error) = saved {
+                tracing::warn!(%error, "could not save desktop icon positions");
+            }
+        }
         Ok(cleanup)
     }
 
@@ -70,6 +88,21 @@ impl Receipts {
             return Err(changed());
         }
         Ok(db)
+    }
+
+    pub(super) fn take_desktop(&self) -> Result<Option<Layout>, String> {
+        let bytes = match self.0.query_row("SELECT * FROM binding", [], |row| {
+            row.get::<_, Option<Vec<u8>>>("desktop")
+        }) {
+            Ok(Some(bytes)) => bytes,
+            // In-flight moves from older builds have only the seal column.
+            Ok(None) | Err(rusqlite::Error::InvalidColumnName(_)) => return Ok(None),
+            Err(error) => return Err(db_error(error)),
+        };
+        self.0
+            .execute("UPDATE binding SET desktop = NULL", [])
+            .map_err(db_error)?;
+        serde_json::from_slice(&bytes).map(Some).map_err(|e| e.to_string())
     }
 
     pub(super) fn get(&self, path: &str) -> Result<Receipt, String> {
