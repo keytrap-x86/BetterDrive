@@ -32,7 +32,6 @@ rusqlite.workspace = true
 sys-locale = "0.3"
 serde.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 dirs.workspace = true
 flate2 = "1"
@@ -47,7 +46,6 @@ libc.workspace = true
 bd-cloudfiles.workspace = true
 bd-store.workspace = true
 bd-mount.workspace = true
-dirs.workspace = true
 tray-icon = "0.28"
 url.workspace = true
 winreg.workspace = true
@@ -70,7 +68,6 @@ notify-rust.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 bd-fuse.workspace = true
 bd-mount.workspace = true
-dirs.workspace = true
 gpui-kit = { version = "0.12", default-features = false, features = ["x11"] }
 notify-rust.workspace = true
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }

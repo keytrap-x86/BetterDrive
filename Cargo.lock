@@ -777,7 +777,6 @@ dependencies = [
  "sys-locale",
  "tempfile",
  "tracing",
- "tracing-subscriber",
  "tray-icon",
  "unicode-normalization",
  "url",
@@ -1017,7 +1016,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

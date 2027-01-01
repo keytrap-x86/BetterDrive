@@ -385,7 +385,6 @@ gpui_kit::assets::icon_assets!(
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
         match path {
-            "bd/cloud.svg" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/cloud.svg")))),
             "bd/app-icon.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/app-icon.png")))),
             "bd/app-icon-sm.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/app-icon-sm.png")))),
             "bd/wordmark-light.png" => Ok(Some(Cow::Borrowed(include_bytes!("../assets/wordmark-light.png")))),
